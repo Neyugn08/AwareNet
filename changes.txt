@@ -1,0 +1,443 @@
+Changes log for the gambling-risk classification pipeline
+=============================================================
+
+Chronological implementation log. See improvements.txt for the reasoning,
+observed scores, and root-cause analysis behind each change (cross-
+referenced below by P-number, e.g. "P2") — this file is just what was
+actually done to the code, in order, including anything later reverted or
+superseded.
+
+CURRENT STATE (content.js)
+-----------------------------
+- extractSegments(): single querySelectorAll('h1, h2, h3, p') pass
+  (filtered by EXCLUDED_ANCESTOR_SELECTOR: 'nav, header, footer, button,
+  aside, [role="button"]'), walked in document order. Each heading
+  immediately followed by a <p> merges with it into one segment (Round 3 /
+  P10); document.title, if present, is prepended to whichever unit comes
+  first (heading+paragraph pair or standalone element), rather than
+  classified on its own (Round 4 / P12a) — a heading with no following
+  paragraph, or a paragraph not preceded by an unconsumed heading, is
+  still classified on its own (title-prefixed if it's the first unit),
+  gated by isSubstantial() (MIN_SEGMENT_WORDS = 4). A title with no
+  content elements at all still pushes standalone. Falls back to
+  sentence-splitting document.body.innerText when <=1 segment was found
+  any other way.
+- NEUTRAL_LABEL = 'general content unrelated to gambling or casino games'
+  (must stay byte-identical to offscreen.js's copy).
+- FLAG_THRESHOLD = 0.65, HIGH_CONFIDENCE_THRESHOLD = 0.85,
+  NEUTRAL_MARGIN = 0.15, GAMBLING_KEYWORDS = /\b(bet|betting|casino|
+  slots?|jackpot|wager|free spins?|deposit bonus|poker|roulette|
+  blackjack|sportsbook|no deposit)\b/i ("odds" and "vip rewards" dropped
+  in Round 4 / P14a — both have common non-gambling uses).
+- segmentQualifies(score, sequence, neutralScore): score > FLAG_THRESHOLD
+  AND (score - neutralScore) >= NEUTRAL_MARGIN AND (score >=
+  HIGH_CONFIDENCE_THRESHOLD OR keyword match).
+- decideFlag(results): groups qualifying (label, score, sequence) hits by
+  label; a label flags the page if >=2 segments qualify, or 1 does at
+  HIGH_CONFIDENCE_THRESHOLD or above.
+- aggregate(results): per-(non-neutral)-label max score + sequence, used
+  only for the "no risk detected — top: X%" display when nothing flags.
+- LOW_CONFIDENCE_TRANSLATION_PATHS = Set(['local', 'original']) (Round 4 /
+  P13a): a result's translationPath (set by offscreen.js) in this set
+  means the classified text came from the lower-quality local fallback
+  translator or wasn't successfully translated at all.
+- renderBadge(best, flag, lowConfidenceCount), main():
+  renderBadge(aggregate(results), decideFlag(results), lowConfidenceCount)
+  where lowConfidenceCount is how many of this page's segments had a
+  LOW_CONFIDENCE_TRANSLATION_PATHS translationPath; appended to the badge
+  text as "(N segment(s) used lower-confidence translation)" when > 0,
+  regardless of whether the page flagged.
+
+CURRENT STATE (offscreen.js)
+--------------------------------
+- CANDIDATE_LABELS: [gambling-ad, social-casino, NEUTRAL_LABEL].
+- classifier(...) called with multi_label: true (see Round 2 for why this
+  isn't multi_label: false despite there being 3 labels).
+- translateIfNeeded(): built-in Chrome Translator/LanguageDetector API
+  preferred, local Xenova/opus-mt-mul-en fallback if unavailable or if a
+  language's on-device model isn't downloaded yet. isDegenerateTranslation
+  (empty output, or length ratio <0.3 or >3) guards both paths; the
+  built-in path throws on a degenerate result (falls through to local
+  fallback), the local path returns the original text on one (end of the
+  fallback chain). Every translation function now returns { text, path }
+  instead of a bare string (Round 4 / P13a) — path is one of 'none'
+  (already English), 'builtin', 'local', or 'original' (translation
+  failed/degenerate; original non-English text used as-is) — attached to
+  each classifier result as result.translationPath for content.js to read.
+- Local fallback model loaded with dtype: 'q8' and
+  session_options: { graphOptimizationLevel: 'disabled' } (works around a
+  known transformers.js/onnxruntime-web bug with this model's tied
+  embedding weights, unrelated to the classification-accuracy work below —
+  see the file's own comments for the ONNX-runtime detail).
+
+Round 1 — segment filtering + neutral label + multi-segment agreement
+(P1, P2 first attempt, P3, P4, P5, P7)
+=========================================================================
+Triggered by: sequence "Pre-Communicator" (a UI-label fragment) scoring
+0.83 / 0.72 on the two gambling labels at once.
+
+content.js
+- extractSegments(): added EXCLUDED_ANCESTOR_SELECTOR and isSubstantial()
+  (MIN_SEGMENT_WORDS = 4); applied to title, every heading/paragraph, and
+  every sentence-fallback chunk (P1).
+- aggregate(): now skips NEUTRAL_LABEL entries.
+- New segmentQualifies()/decideFlag(): FLAG_THRESHOLD 0.5 -> 0.65 (P3);
+  HIGH_CONFIDENCE_THRESHOLD = 0.85; GAMBLING_KEYWORDS regex, required for
+  scores between FLAG_THRESHOLD and HIGH_CONFIDENCE_THRESHOLD (P5);
+  decideFlag() requires >=2 qualifying segments, or 1 at
+  HIGH_CONFIDENCE_THRESHOLD (P4) — replacing the old "any single segment
+  above 0.5" rule.
+- renderBadge(best, flag) / main(): renderBadge now takes decideFlag()'s
+  result as a second argument.
+
+offscreen.js
+- CANDIDATE_LABELS: added NEUTRAL_LABEL as a third candidate (P2, first
+  attempt).
+- Classifier call: multi_label: true -> multi_label: false, so the three
+  labels would compete in one softmax (P2, first attempt — reverted in
+  Round 2 below).
+- New isDegenerateTranslation(original, translated): true if output is
+  empty/whitespace, or length ratio to input is <0.3 or >3 (P7).
+  translateWithBuiltInApi() now throws on a degenerate result instead of
+  silently returning it (routes into the existing fallback-to-local-model
+  catch block); translateWithLocalModel()'s prior empty-output check was
+  replaced with this same function.
+
+Round 2 — multi_label: false tanked recall; revert + explicit neutral
+margin (P2, corrected; supersedes Round 1's classifier-call change)
+=========================================================================
+Round 1's multi_label: false collapsed recall: the single most explicit
+gambling ad copy in the test set scored ~0.33-0.38 across all three
+labels, indistinguishable from genuinely benign text (see improvements.txt
+root cause B for the full diagnosis — multi_label: false only softmaxes
+each label's raw entailment logit, never consulting contradiction, and
+those logits sit close together for this model regardless of content).
+
+offscreen.js
+- Classifier call: multi_label: false -> multi_label: true (Round 1's
+  change reverted). NEUTRAL_LABEL's comment updated to explain why.
+
+content.js
+- New neutralScoreOf(result): looks up a segment's own NEUTRAL_LABEL score
+  from its {labels, scores} arrays.
+- New NEUTRAL_MARGIN = 0.15.
+- segmentQualifies(score, sequence) -> segmentQualifies(score, sequence,
+  neutralScore): now also requires score - neutralScore >= NEUTRAL_MARGIN,
+  doing explicitly what Round 1's softmax attempt tried to get for free.
+- decideFlag() computes neutralScore once per result and passes it to
+  segmentQualifies() for each non-neutral label.
+- FLAG_THRESHOLD / HIGH_CONFIDENCE_THRESHOLD left unchanged — calibrated
+  for multi_label: true's scoring range to begin with.
+
+Round 3 — heading+paragraph concatenation (P10)
+=========================================================================
+Follow-up finding: NEUTRAL_MARGIN doesn't cleanly separate short/
+title-style text — the true-positive short h1 ("Mega Jackpot Casino - Bet
+Now," margin 0.036) had a *smaller* margin than a true-negative short
+title ("Lawmakers Wrap Up This Year's Legislative Session," margin 0.037).
+Root cause: short text is unreliable regardless of topic (improvements.txt
+root cause A), not a threshold-tuning problem.
+
+content.js
+- extractSegments() rewritten: single querySelectorAll('h1, h2, h3, p')
+  pass (still filtered by EXCLUDED_ANCESTOR_SELECTOR) walked in document
+  order. Each non-<p> heading whose immediately-next content element is a
+  <p> is concatenated with it ("heading text" + " " + "paragraph text")
+  into one segment, gated by isSubstantial() on the combined text; that
+  paragraph is marked consumed so it isn't also pushed standalone. A
+  heading with no immediately-following paragraph still falls back to
+  standalone classification, gated on just its own text — same as Round
+  1's behavior. Paragraphs not preceded by an unconsumed heading are
+  still standalone, unchanged. document.title handling and the
+  sentence-split fallback are unchanged (title still not covered by this
+  — see improvements.txt P12).
+- Known, intentional scope limit: only pairs a heading with the literal
+  next content element — an (h1, h2, p) structure still classifies the h1
+  alone, since h2 (not the paragraph) is its immediate neighbor.
+
+offscreen.js and content.js's aggregate()/segmentQualifies()/decideFlag():
+unchanged — they operate on whatever segments extractSegments() produces,
+agnostic to how those segments were built.
+
+Confirmed working (see improvements.txt root cause A): merged segments
+from the "Mega Jackpot" and keyword-corroboration test pages now get
+large, clean margins (0.423 and 0.339) instead of the h1's own compressed
+~0.03-0.09 margin from before this round.
+
+Round 4 — title folding, translation-confidence signal, keyword tightening
+(P12a, P13a, P14a)
+=========================================================================
+Implements the recommended/cheapest option from each of the three
+proposal sets improvements.txt added in response to four new observations
+(title still short/weak on its own; a benign SaaS sentence scoring high on
+"gambling ad" by tone alone, saved only by the keyword gate; confirmation
+that longer merged text improves recall generally; a garbled Spanish
+machine translation causing a false negative).
+
+content.js
+- extractSegments() (P12a): document.title is no longer pushed as its own
+  segment. Instead, a `titleUsed` flag folds it into whichever unit is
+  first in document order — chosen as a three-way chain (title + heading +
+  paragraph) rather than the cheaper title+heading-only pairing, since the
+  chain gives the title the most grounding, which is the actual point.
+  isSubstantial() gates the combined text, not the title alone, so even a
+  very short title can now contribute to a segment it couldn't have
+  qualified as on its own.
+- GAMBLING_KEYWORDS (P14a): dropped "odds" and "vip rewards" — both flagged
+  in improvements.txt root cause D as having common non-gambling uses that
+  could let ordinary promotional copy slip through the keyword gate, which
+  is currently the only thing standing between that genre of text and a
+  false positive.
+- New LOW_CONFIDENCE_TRANSLATION_PATHS set, new renderBadge() third
+  parameter (lowConfidenceCount), and a lowConfidenceCount computation in
+  main()'s response handler (P13a): reads the translationPath now attached
+  to each offscreen.js result and appends a caveat to the badge text when
+  one or more of the page's segments relied on the local fallback
+  translator or on untranslated original text.
+
+offscreen.js
+- translateWithBuiltInApi(), translateWithLocalModel(), and
+  translateIfNeeded() (P13a): all now return { text, path } instead of a
+  bare string, where path is 'none' (no translation needed), 'builtin',
+  'local', or 'original' (every attempt failed/looked degenerate). The
+  CLASSIFY_TEXT message handler attaches the resolved path to each
+  classifier result as result.translationPath before sending it back.
+
+Round 5 — toolbar popup to trigger the built-in translation download
+=========================================================================
+User request: give the built-in Translator/LanguageDetector download a
+real way to get the user gesture it needs, instead of always falling back
+to the local model. Not tied to a P-number in improvements.txt (a UX/
+plumbing fix to the translation pipeline itself, not a classification-
+accuracy proposal) but closes the loop on the original "Translator API
+DOMException" fix from early in this project: that fix made the
+no-gesture case fail cleanly instead of throwing an opaque
+NotAllowedError; this gives the user an actual way to resolve it.
+
+manifest.json
+- Added an "action" key with default_popup: "popup.html" — a toolbar
+  button/popup, previously absent from this extension.
+
+popup.html / popup.js (new)
+- A small extension page (chrome-extension:// origin, same as the
+  offscreen document) with one button, "Enable on-device translation."
+  Reads chrome.storage.local's pendingTranslationDownloads (see
+  offscreen.js below) to list which language(s) are actually needed
+  (human-readable via Intl.DisplayNames), and on click calls
+  self.LanguageDetector.create() and self.Translator.create() for each —
+  the click supplies the transient user activation those calls require to
+  start a model download. Shows per-item downloadprogress. Clears each
+  item from storage as it completes. If nothing is pending yet (fresh
+  install, no non-English page visited), still offers to warm up the
+  language detector and explains that per-language translators appear
+  here after visiting a page in that language.
+
+offscreen.js
+- New PENDING_DOWNLOADS_KEY / markTranslationGestureNeeded() /
+  clearTranslationGestureNeeded(): getLanguageDetector() and
+  getChromeTranslator() now record into chrome.storage.local, on the
+  existing 'downloadable'/'downloading' branch, exactly what's needed (the
+  language detector itself, and/or which sourceLanguage) so popup.js knows
+  what to offer; cleared once availability check reports 'available'.
+- Both functions' memoized promise/map-entry is now reset (to null /
+  .delete()) specifically in the 'downloadable'/'downloading' branch
+  before throwing, so the failure is retryable on the next
+  translateIfNeeded() call instead of staying cached as a permanently
+  rejected promise for this offscreen document's entire (unbounded, see
+  background.js) lifetime — without this, downloading the model via the
+  popup wouldn't take effect until the offscreen document happened to be
+  recreated. The 'unavailable' branch (genuinely unsupported) is
+  unchanged and still caches, since no gesture can fix that.
+- Error messages for both no-gesture cases reworded to point at the fix:
+  "click the extension toolbar icon to enable on-device translation."
+
+content.js
+- renderBadge()'s existing lowConfidenceCount caveat (Round 4 / P13a) now
+  also says "click the toolbar icon to enable on-device translation" —
+  the badge was already surfacing when a page relied on the lower-quality
+  local fallback; it now points at the fix instead of just naming the
+  problem.
+
+README.md
+- "No whitelist, no settings UI, no popup yet" corrected — a popup now
+  exists, scoped to exactly this one purpose. Expanded the existing
+  gesture-limitation bullet to describe the storage-tracking +
+  popup-triggered-download mechanism instead of the old manual
+  workaround ("trigger it some other way, e.g.
+  chrome://on-device-translation-internals").
+
+Round 6 — fix Round 5 regression: storage bookkeeping broke the built-in
+translator it was supposed to help
+=========================================================================
+Reported by the user immediately after Round 5: the built-in translator
+stopped working entirely, with this error surfacing on the
+previously-successful path (right after a passing availability check, not
+the no-gesture branch):
+  "[offscreen] built-in Translator API failed, falling back to local
+   model: TypeError: Cannot read properties of undefined (reading
+   'local') at clearTranslationGestureNeeded ... at detectLanguage ...
+   at translateWithBuiltInApi ... at translateIfNeeded"
+Root cause: Round 5 added an `await clearTranslationGestureNeeded(...)`
+call on the success path of getLanguageDetector()/getChromeTranslator(),
+and that function's `chrome.storage.local.get(...)` call threw (most
+likely a stale/orphaned offscreen-document context colliding with an
+extension reload, though not confirmed by hand) — an exception from
+pure bookkeeping code took down the actual translation attempt with it,
+which is strictly worse than Round 5's stated goal.
+
+offscreen.js
+- markTranslationGestureNeeded() and clearTranslationGestureNeeded() both
+  wrapped in try/catch that logs and swallows instead of propagating.
+  This is popup-only bookkeeping; it must never be able to break a
+  translation attempt that would otherwise have succeeded, regardless of
+  what's wrong with chrome.storage at the time.
+
+Round 7 — fix Round 6's real root cause: offscreen documents can't use
+chrome.storage.local at all
+=========================================================================
+User reported the SAME "Cannot read properties of undefined (reading
+'local')" TypeError still happening after Round 6, now logged as a
+non-fatal warning (Round 6's fix worked as far as it went — it no longer
+broke the built-in translator) but originating from
+markTranslationGestureNeeded() this time, on the legitimate
+'downloadable' branch — meaning the underlying chrome.storage.local call
+was never actually going to work, in either function, regardless of
+try/catch. Root cause: offscreen documents have a materially narrower
+extension-API surface than other extension pages. chrome.runtime
+messaging works there (proven repeatedly — ENSURE_OFFSCREEN and
+CLASSIFY_TEXT both rely on it), but chrome.storage.local does not, and no
+amount of retry/error-handling on this side changes that.
+
+background.js
+- New PENDING_DOWNLOADS_KEY, markTranslationPending(), and
+  clearTranslationPending() — the exact chrome.storage.local logic that
+  used to live in offscreen.js, moved here instead. Service workers are a
+  normal, fully-privileged extension context, so chrome.storage.local
+  works here without issue.
+- onMessage listener: two new message types, MARK_TRANSLATION_PENDING and
+  CLEAR_TRANSLATION_PENDING (target: 'background'), calling the above.
+
+offscreen.js
+- markTranslationGestureNeeded()/clearTranslationGestureNeeded() no longer
+  touch chrome.storage.local at all. They now send a runtime message to
+  background.js (MARK_TRANSLATION_PENDING / CLEAR_TRANSLATION_PENDING)
+  and let it do the actual storage write. Still wrapped in try/catch
+  (Round 6's defensive stance kept) so even a messaging failure can't
+  break translation, but the underlying operation should now actually
+  succeed instead of merely failing silently.
+- PENDING_DOWNLOADS_KEY constant removed from this file (moved to
+  background.js, the only place that still reads/writes it directly).
+
+popup.js unchanged — it already reads/writes chrome.storage.local from a
+normal popup page context, which (unlike offscreen documents) does have
+full API access; nothing pointed at popup.js being part of the problem.
+
+Round 8 — P8: let keyword match bypass NEUTRAL_MARGIN
+=========================================================================
+User report, with the built-in translator now working (Round 7 fixed):
+a segment scoring social: 0.881, ad: 0.868, neutral: 0.787 — both
+gambling labels clearing HIGH_CONFIDENCE_THRESHOLD (0.85) outright, text
+containing "casino" — still rendered "no risk detected — top: 88%".
+Cause: segmentQualifies() applied NEUTRAL_MARGIN (score - neutralScore
+>= 0.15) unconditionally before ever checking HIGH_CONFIDENCE_THRESHOLD
+or GAMBLING_KEYWORDS; this segment's margin was only 0.094, so it was
+rejected regardless of how high or keyword-corroborated the raw score
+was. This is P8 from improvements.txt (already proposed, marked cheapest
+of the still-open root-cause-A proposals) — implemented now.
+
+content.js
+- segmentQualifies(score, sequence, neutralScore): restructured from one
+  unconditional-margin gate into two independent paths — (a) score >=
+  HIGH_CONFIDENCE_THRESHOLD AND clears NEUTRAL_MARGIN (today's old
+  behavior, kept for text with no keyword hit), OR (b)
+  GAMBLING_KEYWORDS.test(sequence), which does NOT require clearing
+  NEUTRAL_MARGIN. Both paths still require score > FLAG_THRESHOLD (the
+  function's first guard clause, unchanged). The "Lucky Coins" example
+  above now qualifies via path (b).
+- Comments on NEUTRAL_MARGIN and GAMBLING_KEYWORDS updated to describe
+  the two-path structure and the triggering example.
+
+Round 9 — auto-open the popup on install, pre-seeded for Vietnamese
+=========================================================================
+User request: the first target audience for this extension is Vietnamese
+speakers, so the translation-download popup (Round 5/7) should reach them
+proactively on install rather than waiting for them to discover the
+toolbar icon on their own after hitting a translation-quality badge
+caveat. Two parts: (1) open the popup automatically right after install,
+(2) have it already show something to enable at that point, since no
+page has been visited yet for offscreen.js to have recorded anything as
+pending.
+
+background.js
+- New chrome.runtime.onInstalled listener, gated on details.reason ===
+  'install' (NOT 'update' — that's what fires on every dev-reload via
+  chrome://extensions, so this won't spam-reopen a tab during
+  development). On a real install it calls the existing
+  markTranslationPending() directly (no message hop needed — this already
+  runs in the background service worker) with { languageDetector: true,
+  sourceLanguage: 'vi' }, then opens popup.html in a new tab via
+  chrome.tabs.create(). Chose a full tab over chrome.action.openPopup()
+  because the latter requires a user gesture Chrome won't consider
+  satisfied by onInstalled firing, and would likely just throw.
+- Direction note: the user's request said "en -> vi," but the pipeline
+  everywhere else translates page content INTO English for the
+  English-only classifier (Translator.create() always sets
+  targetLanguage: 'en' — see offscreen.js), so this seeds sourceLanguage:
+  'vi' (Vietnamese page text -> English), matching that existing
+  direction and the stated reason (Vietnamese-language pages are what
+  this audience will actually be browsing). Flagged to the user in case
+  "en -> vi" was meant literally.
+
+popup.html
+- Minor CSS: body margin changed from 0 to "40px auto 0" so the same
+  fixed-280px-wide panel isn't pinned to the top-left corner of an
+  otherwise blank tab when opened via chrome.tabs.create() above — this
+  page is now shown both as the real toolbar popup (unaffected by this
+  change; Chrome sizes that window to fit the content regardless) and as
+  a full tab on install.
+
+Not yet implemented
+----------------------
+Everything marked [OPEN] or [PARTIAL] in improvements.txt's status table
+is still open: P6 (fine-tune/replace the model), P9 (structural-role
+trust weighting — largely superseded by P8/P10/P12 now, see
+improvements.txt), P11 (don't trust the ad-vs-social sub-label),
+P13b/P13c (translation content-quality heuristic / decoding fix —
+beyond the P13a path-signal shipped in Round 4), P14b/P14c (hypothesis
+rewording / 4th "generic ad" label — beyond the
+P14a keyword tightening shipped in Round 4).
+
+Not yet verified
+-------------------
+- No automated test run or live browser load against test-pages/ for any
+  round above, including Round 4 — every threshold, margin, and
+  word-count constant here (FLAG_THRESHOLD, HIGH_CONFIDENCE_THRESHOLD,
+  NEUTRAL_MARGIN, MIN_SEGMENT_WORDS) is a reasoned starting value, not
+  tuned against a labeled set. Round 4's title-folding change in
+  particular hasn't been checked against a real page where the title
+  duplicates wording already in the first heading (e.g. "Riverside
+  Community Garden Club" as both <title> and <h1>) — combined text would
+  repeat that phrase, effect on score unverified.
+- Some of test-pages/*.html's inline HTML comments (written before Round
+  3) describe pre-concatenation single-segment mechanics — e.g.
+  test-explicit-solo-flag.html says "flag from this single paragraph
+  alone," but its h1 and p are now merged into one segment by Round 3.
+  Round 4 adds another layer to this (title now folds in too on top of
+  any heading+paragraph merge). Comments not yet updated to match either
+  round.
+- Round 5/7's popup flow is now confirmed working end-to-end by the user
+  (after Round 6 and Round 7 fixed two real bugs found along the way —
+  chrome.storage.local unavailable from offscreen documents, specifically)
+  — the built-in translator was reported working normally afterward, and
+  Round 8's bug report used a translationPath: "builtin" result as its
+  example, confirming that path is live in practice.
+- Round 9 (auto-open popup on install, seeded for Vietnamese) is
+  unverified — untested: whether chrome.runtime.onInstalled's reason is
+  actually 'install' (not some other value) for a fresh unpacked load in
+  the browser/version being used; whether markTranslationPending()
+  reliably completes before chrome.tabs.create() fires (both are awaited/
+  chained via .finally() here, but the service worker itself could still
+  be recycled mid-sequence, same class of risk noted for
+  ensureOffscreenDocument() elsewhere in this file); and whether the
+  seeded 'vi' entry actually gets picked up correctly by a popup opened
+  this way vs. one opened by clicking the toolbar icon normally.

@@ -1,0 +1,67 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Digital Risk Awareness</title>
+    <style>
+      body {
+        font: 13px system-ui, sans-serif;
+        width: 280px;
+        padding: 12px;
+        /* auto side-margins: harmless in the real toolbar popup (Chrome
+           sizes that window to exactly fit this fixed width anyway), but
+           keeps this from being pinned to the top-left corner of a blank
+           tab when opened directly on install (see background.js). */
+        margin: 40px auto 0;
+        color: #1f2937;
+      }
+      h1 {
+        font-size: 14px;
+        margin: 0 0 8px;
+      }
+      p {
+        margin: 0 0 10px;
+        line-height: 1.4;
+        color: #4b5563;
+      }
+      ul {
+        margin: 6px 0 10px;
+        padding-left: 18px;
+        color: #4b5563;
+      }
+      button {
+        width: 100%;
+        padding: 8px 10px;
+        font-size: 13px;
+        border: none;
+        border-radius: 6px;
+        background: #2563eb;
+        color: #fff;
+        cursor: pointer;
+      }
+      button:disabled {
+        background: #93c5fd;
+        cursor: default;
+      }
+      #status {
+        margin-top: 10px;
+        font-size: 12px;
+        color: #4b5563;
+        white-space: pre-line;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>On-device translation</h1>
+    <p>
+      Non-English pages are translated locally before being scanned for
+      gambling content. Chrome's built-in translator gives better results
+      than the fallback model, but its one-time model download needs a
+      real click to start — that's what this button is for.
+    </p>
+    <div id="pendingList"></div>
+    <button id="enableBtn">Enable on-device translation</button>
+    <div id="status"></div>
+    <script src="popup.js"></script>
+  </body>
+</html>

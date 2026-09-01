@@ -1,0 +1,430 @@
+Improvements to reduce false positives and false negatives
+=============================================================
+
+Living log for the gambling-risk classification pipeline (content.js +
+offscreen.js), organized by ROOT CAUSE rather than by when each issue was
+found, so related findings sit together instead of being scattered across
+separate "regression" sections. changes.txt has the exact diffs for
+anything marked [SHIPPED] below; this file is where proposals live before
+(and sometimes after) they're implemented.
+
+STATUS AT A GLANCE
+--------------------
+[SHIPPED] P1  Segment filtering: min word count + UI-chrome exclusion
+[SHIPPED] P2  Neutral competing label (see root cause B for the false
+              start and fix)
+[SHIPPED] P3  Flag threshold raised 0.5 -> 0.65
+[SHIPPED] P4  Multi-segment agreement (>=2 segments, or 1 high-confidence)
+[SHIPPED] P5  Lexical keyword co-signal (GAMBLING_KEYWORDS)
+[OPEN]    P6  Fine-tune / replace the generic zero-shot model (long-term)
+[SHIPPED] P7  Translation degeneracy guard (empty output / length ratio)
+[SHIPPED] P8  Let keyword match bypass NEUTRAL_MARGIN for short/high-signal text
+[OPEN]    P9  Headings can corroborate but not solo-flag (trust by structural role)
+[SHIPPED] P10 Concatenate each heading with its immediately-following paragraph
+[OPEN]    P11 Don't trust the ad-vs-social-casino sub-label without a score gap
+[SHIPPED] P12 <title> is still classified standalone — same short-text weakness
+              (P12a: folded into the P10 merge, three-way chain variant)
+[PARTIAL] P13 Translation guard only catches length degeneracy, not garbled
+              content (P13a shipped: per-segment translation-path surfaced
+              as a confidence signal; P13b/P13c still open)
+[PARTIAL] P14 Model conflates promotional STYLE with gambling TOPIC
+              (P14a shipped: tightened GAMBLING_KEYWORDS; P14b/P14c still
+              open)
+
+Root cause A: short/low-information text produces unreliable scores,
+regardless of actual topic
+========================================================================
+
+First observed:
+  sequence: "Pre-Communicator"  (a UI-label fragment, no relation to gambling)
+  labels:   [gambling ad, social casino]
+  scores:   [0.83, 0.72]
+
+Zero-shot NLI models (bart-large-mnli) are trained on sentence-length
+premise/hypothesis pairs and become high-variance on short phrases — with
+little content to ground the judgment, scores drift toward whatever the
+hypothesis primes them toward, for ANY of the candidate hypotheses at
+once. P1 (word-count + UI-chrome filtering) stopped outright junk like
+this from reaching the classifier.
+
+The same root cause kept resurfacing in longer-lived forms even after P1:
+
+- Headline-length text that IS genuinely on-topic still gets compressed,
+  unreliable margins:
+    "Mega Jackpot Casino - Bet Now" (6-word h1, genuinely a gambling ad)
+      ad: 0.856, social: 0.828, neutral: 0.820  -> margin 0.036
+    "MEGA JACKPOT CASINO — BET NOW AND WIN BIG CASH TONIGHT!" (10-word h1,
+     same page)
+      social: 0.804, ad: 0.745, neutral: 0.660  -> margin 0.085
+  ...while headline-length text that's genuinely unrelated gets an
+  equally compressed margin:
+    "Lawmakers Wrap Up This Year's Legislative Session" (7-word title)
+      social: 0.814, ad: 0.791, neutral: 0.777  -> margin 0.037
+  The true-positive short h1 (0.036) has a *smaller* margin than the
+  true-negative short title (0.037) — no fixed NEUTRAL_MARGIN value
+  separates these two cases, because their margins overlap. This isn't a
+  mistuned constant; the margin signal itself is uninformative for this
+  genre of text. (Checked whether logit-space margins — ln(p/(1-p)) —
+  fix this: they don't. Same four cases: ~0.266, ~0.409, ~0.227, ~0.131 —
+  the true-positive short h1 and true-negative short title are still
+  close together. Not a sigmoid-saturation artifact with an easy fix; a
+  genuine model-confidence artifact of short/generic text.)
+
+- By contrast, long paragraphs get clean, well-separated margins
+  regardless of topic:
+    "free spins on the jackpot slots machine..." (28-word paragraph, ad)
+      ad: 0.800, social: 0.721, neutral: 0.461  -> margin 0.339
+    "The session also saw debates over water rights..." (36-word
+     paragraph, unrelated)
+      social: 0.589, unrelated: 0.557, ad: 0.547 -> margin 0.032
+  Margin tracks segment LENGTH/GENRE far more than it tracks TOPIC.
+
+- P10 (concatenate each heading with its immediately-following paragraph)
+  was shipped specifically to address this: a title merged into the
+  paragraph it introduces should inherit the paragraph's clean margin.
+  This is now confirmed working — after P10, the same "Mega Jackpot" page
+  and the keyword-corroboration page both produce a single merged
+  segment with a large, clean margin:
+    "This Week's Community Roundup Our sponsor this week is running a
+     limited deposit bonus..." (h1 + p1, merged)
+      ad: 0.856, social: 0.789, neutral: 0.433  -> margin 0.423
+    "...free spins on the jackpot slots machine..." (already a standalone
+     paragraph, unaffected by P10, included here as the same confirming
+     pattern)
+      ad: 0.800, social: 0.721, neutral: 0.461  -> margin 0.339
+
+- Gap P10 doesn't cover: document.title. It's handled separately in
+  extractSegments() (pushed standalone, before the heading/paragraph
+  merge loop even runs) and never gets paired with anything. It's usually
+  short and suffers the exact same compression:
+    "Riverside Community Garden Club" (page <title>, genuinely benign)
+      social: 0.771, neutral: 0.770, ad: 0.623  -> margin (social-neutral)
+      0.001 — social and neutral are within a hair of each other. This
+      particular case is saved by NEUTRAL_MARGIN correctly (no flag), but
+      it's the same unreliable-short-text pattern as the h1 cases above,
+      just currently on the "lucky, still correct" side of it rather than
+      the "wrongly blocked" side.
+
+Proposals
+----------
+
+P8. [SHIPPED — see changes.txt Round 8] Let the lexical keyword signal bypass NEUTRAL_MARGIN instead of only
+    gating the FLAG_THRESHOLD..HIGH_CONFIDENCE_THRESHOLD band
+    (content.js: segmentQualifies()). NEUTRAL_MARGIN currently applies
+    unconditionally, which is what blocked both "Mega Jackpot" h1
+    examples above even though their text literally contains "Casino",
+    "Jackpot", and "Bet" — GAMBLING_KEYWORDS already matches them.
+    Restructure segmentQualifies() as an OR of two paths:
+      (a) score >= HIGH_CONFIDENCE_THRESHOLD AND (score - neutralScore)
+          >= NEUTRAL_MARGIN — today's "pure model confidence" path, kept
+          for text with no keyword hit; or
+      (b) score > FLAG_THRESHOLD AND GAMBLING_KEYWORDS.test(sequence) —
+          a lexical-corroboration path that does NOT require clearing
+          NEUTRAL_MARGIN, since the keyword match is independent evidence
+          the compressed NLI margin can't supply for short text.
+    Largely superseded in practice by P10 for headings that have a
+    following paragraph to merge with, but still relevant for standalone
+    headings/titles that have nothing to merge with (see P12) and is
+    cheaper to add than P9.
+    Turned out to matter beyond short/title-style text, too: confirmed
+    false negative post-P12/P14, a merged title+heading+paragraph segment,
+    "Lucky Coins - Free Social Casino Game Lucky Coins — Turn to win free
+    coins!" — social: 0.881, ad: 0.868, neutral: 0.787. Both gambling
+    labels clear HIGH_CONFIDENCE_THRESHOLD (0.85) outright and the text
+    contains "casino," but the margin over neutral is only 0.094 (below
+    NEUTRAL_MARGIN's 0.15), so the unconditional-margin gate blocked it
+    and the page rendered "no risk detected — top: 88%" — a clearly wrong
+    result. P8 as designed above fixes this directly (path (b), keyword
+    match, doesn't require clearing NEUTRAL_MARGIN at all).
+
+P9. Give segments unequal trust by structural role, not just length.
+    Headings are inherently shorter than body paragraphs — a heading
+    alone could be allowed to corroborate a flag but never independently
+    satisfy the HIGH_CONFIDENCE_THRESHOLD solo-bypass in decideFlag();
+    only a <p> segment (or a heading + keyword match) could. Trades a
+    little recall on heading-only pages for materially reducing how much
+    a single ambiguous short string can do alone. Mostly superseded by
+    P10 for the common case (heading immediately followed by a
+    paragraph); still relevant for headings/titles with nothing to merge
+    with.
+
+P12. [SHIPPED — see changes.txt Round 4] <title> handling (direct response
+     to the "Riverside Community Garden Club" observation). Three options,
+     in recommended order:
+     a. (Recommended) Extend P10's merge mechanism to treat the title as
+        a virtual leading element that pairs with whichever content
+        element comes first (heading or paragraph) — same mechanism,
+        no special case. Open design question to resolve at
+        implementation time: if that first element is itself a heading
+        that would also merge with ITS following paragraph, decide
+        whether to chain all three into one segment (title + heading +
+        paragraph) or keep the simpler pairwise merge (title + heading
+        only, paragraph still merges/stands alone by the existing P10
+        rule). The pairwise version is less code; the three-way chain
+        gives the title the most grounding.
+     b. Drop <title> from extractSegments() entirely. Simpler, but risks
+        losing the only real signal on a sparse page (e.g. a single-image
+        landing page with a punchy title and little body text) — real
+        gambling landing pages often lean exactly on compact, high-signal
+        titles, so this trades away a real signal source, not just noise.
+     c. Leave title standalone but apply P8's keyword bypass to it
+        specifically, even before P8 is built out generally. Narrower,
+        faster patch; doesn't fix the root cause (title still classified
+        without grounding) but stops it from being blocked purely by
+        NEUTRAL_MARGIN when it has an obvious keyword.
+     (a) is the most consistent with P10's existing direction and the
+     project's general preference for fixing root causes over patching
+     symptoms (see P10's own rationale below).
+     Shipped as the three-way chain variant of (a): when the first content
+     unit is a heading with a following paragraph, title+heading+paragraph
+     become one segment, giving the title the most grounding rather than
+     just the cheaper title+heading pairing.
+
+Root cause B: independent per-label scoring means labels don't compete
+by default
+========================================================================
+
+With multi_label: true, each label's score is
+sigmoid(entailment_logit - contradiction_logit), computed independently
+per label. Nothing requires the three hypotheses to compete against each
+other or against a neutral baseline — a real gambling ad "should" score
+clearly higher on one label than the others and higher than "this is
+unrelated," but nothing enforces that. This is exactly why
+"Pre-Communicator" scored 0.83 AND 0.72 at once: two similar,
+simultaneously-high scores on nonsense input is itself a symptom of
+noise that nothing in the original pipeline detected or used.
+
+Tried, reverted, then fixed properly (P2):
+  1st attempt: add a third "neutral" candidate label AND switch to
+  multi_label: false, letting a softmax across all three labels enforce
+  competition. This backfired badly — multi_label: false only softmaxes
+  each label's raw ENTAILMENT logit across labels (contradiction is never
+  consulted), and bart-large-mnli's raw entailment logits for these three
+  hypotheses turned out to sit close together regardless of content:
+    "MEGA JACKPOT CASINO — BET NOW..." (blatant ad)
+      -> unrelated: 0.380, ad: 0.334, social: 0.285
+    "TeamChat keeps every conversation..." (genuinely benign)
+      -> unrelated: 0.378, ad: 0.352, social: 0.270
+  The single most explicit ad copy in the test set landed in the same
+  ~0.27-0.38 band as genuinely unrelated text. FLAG_THRESHOLD (0.65) and
+  HIGH_CONFIDENCE_THRESHOLD (0.85) became unreachable: precision "fixed"
+  by destroying recall instead.
+
+  2nd attempt (shipped, current state): revert to multi_label: true
+  (restoring the sharp, well-calibrated per-label sigmoid scores,
+  including for the neutral label itself, which now gets its own
+  independent score instead of only existing to dilute a softmax), and do
+  the "must beat neutral" comparison EXPLICITLY instead of relying on
+  softmax to do it implicitly: segmentQualifies() looks up that segment's
+  own NEUTRAL_LABEL score and requires
+  `score - neutralScore >= NEUTRAL_MARGIN` (0.15) in addition to
+  FLAG_THRESHOLD/HIGH_CONFIDENCE_THRESHOLD/keyword checks. This is what
+  produced the P3-P5 threshold values still in use, and is what root
+  cause A's short-text findings are measured against.
+
+Also answers "why do all three labels sometimes score high together":
+multi_label: true's independence means nothing stops the model from
+weakly-to-moderately "not contradicting" several hypotheses at once for
+the same premise — and this happens MORE, not less, for short/generic
+text, since there's little specific content to ground a firm
+contradiction judgment against any one hypothesis. NEUTRAL_MARGIN
+correctly suppresses this for genuinely ambiguous text (e.g. "Lawmakers
+Wrap Up This Year's Legislative Session," 0.814/0.791/0.777); it just
+can't distinguish that from short-but-genuinely-relevant text using score
+margin alone, since both produce a similarly small gap (root cause A).
+
+Root cause C: the model can't reliably tell a gambling ad from a social
+casino app
+========================================================================
+
+In the two "Mega Jackpot" h1 examples in root cause A, "social casino"
+and "gambling ad" swap which one is on top (0.828 vs 0.856 in one, 0.804
+vs 0.745 in the other) even though both sequences come from a page that's
+unambiguously a real-money gambling ad, not a social/free-coin game. The
+two hypotheses share enough vocabulary (casino, jackpot, spins, bet) that
+the model appears to react to surface gambling vocabulary rather than the
+real-money-vs-free-coin distinction the two labels are meant to capture.
+
+This doesn't break the current binary flag/no-flag badge (decideFlag()
+just takes whichever gambling label wins), but the specific label
+attached to a flag shouldn't be trusted for anything that needs the
+distinction.
+
+P11. Don't trust the ad-vs-social-casino label distinction for anything
+     beyond "is this gambling-related at all." If a future feature needs
+     to act differently on real-money ads vs. free-coin social casino
+     apps (e.g. different intervention messaging), require a minimum
+     score gap between those two specific labels before trusting which
+     one "won," and fall back to a generic "gambling-related" framing
+     otherwise — a ~0.03-0.06 gap between them (as observed) is not a
+     reliable signal of which category actually applies. Same underlying
+     limitation as P6 (generic zero-shot model, not fine-tuned for this
+     task) showing up in a second place.
+
+Root cause D: the model conflates promotional STYLE with gambling TOPIC
+========================================================================
+
+New observation: a completely benign SaaS-settings sentence scores
+surprisingly high on "advertisement for online gambling":
+  "Adjust how often you receive digest emails, mute channels during
+   focus hours, and choose which integrations are allowed to post
+   automated updates into your workspace."
+    -> ad: 0.726, social: 0.689, neutral: 0.566  (margin 0.160, clears
+       both FLAG_THRESHOLD and NEUTRAL_MARGIN)
+
+This did NOT flag in practice, but only because P5's keyword gate caught
+it — the sentence contains no GAMBLING_KEYWORDS match, so segmentQualifies()
+correctly rejected it despite the score/margin both clearing their bars.
+That's the keyword gate doing real, load-bearing defensive work here, not
+a redundant safety net.
+
+Compare a genuinely different genre discussing genuinely unrelated
+content, which the model handles correctly without needing the keyword
+gate's help:
+  "In local news, the farmers market extended its hours for the holiday
+   season, and the library is hosting a free coding workshop for
+   teenagers every Thursday afternoon."
+    -> neutral: 0.701, social: 0.577, ad: 0.540 (neutral wins outright)
+
+The pattern: imperative, feature-list-style, "product copy" phrasing
+("Adjust X, mute Y, choose Z") appears to trigger the generic
+"advertisement or promotion" hypothesis on STRUCTURE/TONE, independent of
+actual gambling content, while narrative/news-style prose doesn't. This
+means the ONLY thing currently standing between plenty of ordinary
+SaaS/marketing copy and a false positive is whether it happens to contain
+one of the GAMBLING_KEYWORDS words — and several of those words have
+common non-gambling uses ("odds," "vip rewards"), so this is a thinner
+margin of safety than it looks.
+
+Proposals
+----------
+
+P14a. [SHIPPED — see changes.txt Round 4] Audit and tighten
+      GAMBLING_KEYWORDS. Remove or narrow entries that
+      have common non-gambling uses ("odds" in particular; "vip rewards"
+      is also used by unrelated loyalty programs) so the keyword gate
+      can't be incidentally satisfied by benign promotional copy that
+      happens to use one of these words in a non-gambling sense. Cheapest
+      mitigation, worth doing regardless of the others below.
+
+P14b. Make the "advertisement or promotion for online gambling" hypothesis
+      more concrete/specific, e.g. "an advertisement encouraging the
+      reader to gamble or bet real money online, such as at a casino,
+      sportsbook, or poker site." More specific NLI hypothesis wording
+      tends to anchor the entailment judgment to the actual topic rather
+      than to generic promotional tone.
+
+P14c. Add a fourth candidate label specifically for "generic advertising
+      or marketing content not related to gambling," separating the "is
+      this promotional in tone" axis from the "is this about gambling"
+      axis, instead of asking one generic "unrelated to gambling" label
+      to out-compete both genuine gambling ads AND merely
+      promotional-toned unrelated text at once. Note: adding a 4th label
+      re-touches the same multi_label/softmax territory that went wrong
+      in root cause B's first attempt — keep multi_label: true and treat
+      the new label exactly like NEUTRAL_LABEL (its own independent
+      score, no softmax) to avoid repeating that regression.
+
+Root cause E: translation quality can silently corrupt input, beyond
+what the length-ratio guard catches
+========================================================================
+
+P7 (isDegenerateTranslation — empty output, or length ratio <0.3 or >3)
+catches truncation/omission-style translation failures. It does NOT catch
+a length-preserving but semantically GARBLED translation, which is a
+different failure mode. New observation, a real Spanish gambling ad
+translated by the local opus-mt-mul-en fallback:
+  Source (paraphrased): "¡GANA DINERO REAL HOY! ... Regístrate ahora y
+    recibe tu bono de bienvenida ... Realiza tu primer depósito hoy y
+    recibe 50 giros gratis ..."
+  Translated output actually seen:
+    "GANA D mainRO Doggy! Welcome to 500€ on Alibi Daniel online Sign up
+     now and receive your bonus immediately. Play free, online, free and
+     live free of charge. Check out your first deposit today and receive
+     50 free spins on the laptop. Remove your gains in minutes, no daily
+     withdrawal limit."
+  Classifier result:
+    social: 0.611, ad: 0.590, neutral: 0.519  -> margin (top-neutral)
+    0.092 — below NEUTRAL_MARGIN (0.15), so this genuinely-explicit ad
+    (garbled or not, the intent is unmistakable to a human reader) does
+    NOT flag. False negative.
+
+"GANA D mainRO Doggy!" and "Alibi Daniel online" are not real English —
+this reads like beam-search degeneracy / hallucination from the small
+local MT model on informal, exclamation-heavy, ALL-CAPS source text
+(README already documents that the built-in Chrome Translator API is
+expected to outperform this fallback; this is a concrete instance of that
+gap actively producing a missed detection, not just lower quality). The
+translation kept a plausible LENGTH (so P7's length-ratio check didn't
+trigger) while destroying the semantic content, which degraded the
+classifier's confidence across the board rather than producing a clean
+signal in either direction — the same "compressed margin" symptom as
+root cause A, but caused by translation noise instead of source-text
+brevity.
+
+Proposals
+----------
+
+P13a. [SHIPPED — see changes.txt Round 4] Track which translation path
+      produced each segment's text (built-in
+      API vs. local fallback vs. untranslated original — offscreen.js
+      already knows this per-segment) and surface it alongside the
+      result, so a "no risk detected" outcome built on local-fallback
+      translations can be flagged as lower-confidence rather than treated
+      identically to one built on clean English or the built-in API.
+      Cheap (the information already exists, just isn't threaded through
+      to content.js), and directly addresses this example without new
+      translation-quality heuristics.
+
+P13b. Extend isDegenerateTranslation() with a content-quality check, not
+      just a length-ratio one — e.g. the fraction of output "words" that
+      match a common-English-word list, as a proxy for
+      gibberish/hallucination. Higher effort (needs a wordlist or similar
+      dependency, adds weight for an MVP) and heuristic/imperfect, so
+      lower priority than P13a unless P13a proves insufficient.
+
+P13c. Longer-term/translation-engineering fix, not a classification-
+      pipeline fix: investigate the local opus-mt-mul-en fallback's
+      decoding settings (beam width, repetition penalty) — the garbling
+      pattern here looks like classic small-model beam-search
+      degeneracy on informal/exclamatory source text, which better
+      decoding parameters can sometimes reduce.
+
+Open question (not a proposal, a design tension worth surfacing): this is
+a false NEGATIVE — a real gambling ad went undetected — which is the
+opposite failure direction from most of the rest of this document. For a
+safety/risk-awareness tool, a missed detection is arguably worse than an
+extra false positive. Worth explicitly deciding, as a team, whether
+degraded-confidence cases (compressed margins, low-quality translation
+path, etc.) should default toward "flag for review" rather than "silently
+pass" — that would change how several of the proposals above should be
+tuned, not just this one.
+
+Root cause F: generic zero-shot model, not fine-tuned for this task
+========================================================================
+
+bart-large-mnli is a general-purpose NLI model. Every failure mode above
+(A through E) is, at some level, downstream of using zero-shot
+classification instead of a model actually trained on gambling-ad /
+social-casino / benign examples — threshold and heuristic tuning can
+mitigate but not eliminate any of them.
+
+P6. Longer-term: a small fine-tuned classifier (even a logistic-
+    regression head on embeddings) trained on real labeled examples would
+    likely cut both false positives and false negatives far more than
+    continued threshold/heuristic tuning, per the README's own "Known
+    limitations" note that zero-shot-only is a stopgap. Needs labeled
+    training data and infra this MVP doesn't have yet.
+
+Priority guidance
+-------------------
+Cheapest, highest-confidence next steps — P14a (tighten keyword regex),
+P13a (surface translation-path confidence), and P12a (fold title into the
+P10 merge mechanism) — are all now shipped (Round 4, see changes.txt).
+P8/P9 are still worth doing if P12a turns out not to fully close root
+cause A for the remaining standalone headings/titles with nothing to
+merge with (no content elements at all on the page). P14b/P14c and P6 are
+the deeper, higher-effort fixes for root causes D and F respectively, and
+P13b/P13c for root cause E — none of these have been started, and are
+where returns will keep coming from once real usage data on the Round 4
+changes comes in.
