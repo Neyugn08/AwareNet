@@ -16,7 +16,7 @@ const enableBtn = document.getElementById('enableBtn');
 
 function languageName(code) {
   try {
-    return new Intl.DisplayNames(['en'], { type: 'language' }).of(code) || code;
+    return new Intl.DisplayNames(['vi'], { type: 'language' }).of(code) || code;
   } catch {
     return code;
   }
@@ -30,26 +30,30 @@ async function getPending() {
 async function renderPendingList() {
   const pending = await getPending();
   const items = [];
-  if (pending.languageDetector) items.push('Language detection');
-  pending.sourceLanguages.forEach((lang) => items.push(`${languageName(lang)} → English`));
+  if (pending.languageDetector) items.push('Nhận diện ngôn ngữ');
+  pending.sourceLanguages.forEach((lang) => items.push(`${languageName(lang)} → Tiếng Anh`));
 
   if (items.length === 0) {
     pendingListEl.innerHTML = '';
-    enableBtn.textContent = 'Enable on-device translation';
+    enableBtn.textContent = 'Bật dịch trên thiết bị';
   } else {
     pendingListEl.innerHTML =
-      "<p>Needed for pages you've visited recently:</p><ul>" +
+      '<p>Cần thiết cho các trang bạn vừa truy cập:</p><ul>' +
       items.map((item) => `<li>${item}</li>`).join('') +
       '</ul>';
-    enableBtn.textContent = `Enable (${items.length})`;
+    enableBtn.textContent = `Bật (${items.length})`;
   }
   return pending;
 }
 
 async function enableAll() {
   if (typeof self.LanguageDetector === 'undefined' || typeof self.Translator === 'undefined') {
+    // improvements.txt root cause O: the local fallback model this used
+    // to point to was removed — a browser without the built-in API now
+    // simply can't translate at all (see offscreen.js's translateIfNeeded()),
+    // not "will use something else instead."
     statusEl.textContent =
-      "This version of Chrome doesn't support the built-in translation API — the extension will keep using its local fallback model instead.";
+      'Phiên bản Chrome này không hỗ trợ API dịch tích hợp — tiện ích sẽ không thể kiểm tra các trang không phải tiếng Anh cho đến khi bạn cập nhật Chrome.';
     enableBtn.disabled = true;
     return;
   }
@@ -58,11 +62,11 @@ async function enableAll() {
   const pending = await getPending();
 
   try {
-    statusEl.textContent = 'Checking language detector…';
+    statusEl.textContent = 'Đang kiểm tra bộ nhận diện ngôn ngữ…';
     await self.LanguageDetector.create({
       monitor(m) {
         m.addEventListener('downloadprogress', (e) => {
-          statusEl.textContent = `Language detector: ${Math.floor(e.loaded * 100)}%`;
+          statusEl.textContent = `Bộ nhận diện ngôn ngữ: ${Math.floor(e.loaded * 100)}%`;
         });
       }
     });
@@ -72,8 +76,8 @@ async function enableAll() {
     });
 
     for (const lang of pending.sourceLanguages) {
-      const label = `${languageName(lang)} → English`;
-      statusEl.textContent = `Checking ${label} translator…`;
+      const label = `${languageName(lang)} → Tiếng Anh`;
+      statusEl.textContent = `Đang kiểm tra bộ dịch ${label}…`;
       await self.Translator.create({
         sourceLanguage: lang,
         targetLanguage: 'en',
@@ -92,9 +96,9 @@ async function enableAll() {
       });
     }
 
-    statusEl.textContent = '✓ Ready. Reload any open tabs to use on-device translation.';
+    statusEl.textContent = '✓ Đã sẵn sàng. Tải lại các tab đang mở để sử dụng tính năng dịch trên thiết bị.';
   } catch (err) {
-    statusEl.textContent = `Could not enable translation: ${err && err.message ? err.message : err}`;
+    statusEl.textContent = `Không thể bật dịch: ${err && err.message ? err.message : err}`;
   } finally {
     enableBtn.disabled = false;
     renderPendingList();
@@ -107,6 +111,6 @@ renderPendingList().then((pending) => {
   const hasPending = pending.languageDetector || pending.sourceLanguages.length > 0;
   if (!hasPending) {
     statusEl.textContent =
-      'No pending downloads right now. Click Enable any time to warm up the language detector, or visit a non-English page first so the extension knows which language to prepare.';
+      'Hiện chưa có gì cần tải. Bạn có thể nhấn Bật bất cứ lúc nào để chuẩn bị sẵn bộ nhận diện ngôn ngữ, hoặc ghé một trang không phải tiếng Anh trước để tiện ích biết cần chuẩn bị ngôn ngữ nào.';
   }
 });

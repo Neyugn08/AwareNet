@@ -2,18 +2,21 @@ Improvements to reduce false positives and false negatives
 =============================================================
 
 Living log for the gambling-risk classification pipeline (content.js +
-offscreen.js), organized by ROOT CAUSE rather than by when each issue was
-found, so related findings sit together instead of being scattered across
-separate "regression" sections. changes.txt has the exact diffs for
-anything marked [SHIPPED] below; this file is where proposals live before
-(and sometimes after) they're implemented.
+offscreen.js + background.js), organized by ROOT CAUSE rather than by
+when each issue was found. changes.txt has the exact diffs for anything
+marked [SHIPPED] below; this file is where proposals live before (and
+sometimes after) they're implemented.
+
+This file was condensed for length on 2026-09-06 — narrative
+walkthroughs and repeated score tables were trimmed to one representative
+example each; every root cause, proposal, decision, and non-obvious
+technical insight was kept. Nothing marked [SHIPPED] here was reverted.
 
 STATUS AT A GLANCE
 --------------------
 [SHIPPED] P1  Segment filtering: min word count + UI-chrome exclusion
-[SHIPPED] P2  Neutral competing label (see root cause B for the false
-              start and fix)
-[SHIPPED] P3  Flag threshold raised 0.5 -> 0.65
+[SHIPPED] P2  Neutral competing label (root cause B — false start + fix)
+[SHIPPED] P3  Flag threshold raised 0.5 -> 0.65 (later -> 0.75, see P8)
 [SHIPPED] P4  Multi-segment agreement (>=2 segments, or 1 high-confidence)
 [SHIPPED] P5  Lexical keyword co-signal (GAMBLING_KEYWORDS)
 [OPEN]    P6  Fine-tune / replace the generic zero-shot model (long-term)
@@ -22,409 +25,1091 @@ STATUS AT A GLANCE
 [OPEN]    P9  Headings can corroborate but not solo-flag (trust by structural role)
 [SHIPPED] P10 Concatenate each heading with its immediately-following paragraph
 [OPEN]    P11 Don't trust the ad-vs-social-casino sub-label without a score gap
-[SHIPPED] P12 <title> is still classified standalone — same short-text weakness
-              (P12a: folded into the P10 merge, three-way chain variant)
+[SHIPPED] P12 Fold <title> into the P10 merge (three-way chain variant)
 [PARTIAL] P13 Translation guard only catches length degeneracy, not garbled
-              content (P13a shipped: per-segment translation-path surfaced
-              as a confidence signal; P13b/P13c still open)
+              content (P13a shipped: translation-path surfaced as a
+              confidence signal, later superseded by P38; P13b/P13c open)
 [PARTIAL] P14 Model conflates promotional STYLE with gambling TOPIC
-              (P14a shipped: tightened GAMBLING_KEYWORDS; P14b/P14c still
-              open)
+              (P14a shipped: tightened GAMBLING_KEYWORDS; P14b/P14c open)
+[SHIPPED] P15 Extract <img> alt/title text as classifier segments
+[SHIPPED] P16 Ad-image pattern-match path (alt/title/src/class), bypassing
+              NLI + MIN_SEGMENT_WORDS entirely
+[SHIPPED] P17 Ad-banner pixel-dimension heuristic (weak corroborator only)
+[OPEN]    P18 Canvas-rendered game content — out of scope (OCR/image-
+              classification territory, flagged not proposed)
+[SHIPPED] P19 Leaf-text-node DOM extraction tier for SPA UI text
+[OPEN]    P20 Batch classifier() calls instead of one-segment-per-await
+[OPEN]    P21 Dedupe identical/near-identical segments before classifying
+[OPEN]    P22 Explore a WebGPU execution provider for the classifier
+[OPEN]    P23 Early-exit classification once decideFlag() is satisfiable
+[SHIPPED] P24 Non-ASCII override so built-in-API translation isn't
+              skipped when the detector's top guess is 'en'/'und'
+[SHIPPED] P25 Unify "needs translation" tests behind one shared pre-filter
+[OPEN]    P26 Consider LanguageDetector's full ranked candidate list
+[SHIPPED] P27 Log ad-signal scan results (previously silent)
+[SHIPPED] P28 Broaden ad detection beyond <img>: iframe src, div/ins ad-
+              slot containers
+[SHIPPED] P29 Two-tier ad signal: generic "is an ad" (corroboration only)
+              vs. gambling-specific brand/path (the flag signal)
+[SHIPPED] P30 Apply the word-count floor to POST-translation text (folded
+              into P31/P32)
+[SHIPPED] P31 Concatenate short segments up to a length cap instead of
+              classifying each alone (MAX_POOLED_SEGMENT_WORDS = 40)
+[SHIPPED] P32 Drop short post-translation segments that still can't be
+              pooled up to the floor
+[OPEN]    P33 (Not a proposal) Confirm root cause M's examples don't
+              mis-flag — NEUTRAL_MARGIN/keyword gates already catch them
+[OPEN]    P34 (Hypothesis, unconfirmed) game/fantasy vocabulary may
+              correlate with elevated "social casino" scores
+[SHIPPED] P35 "Borderline/low-confidence" distinction on the idle badge
+[OPEN]    P36 Re-verify root cause M against P14b/P14c once either ships
+[SHIPPED] P37 MutationObserver-based ad-signal rescan (lazy-loaded ads)
+[SHIPPED] P38 Remove the local translation fallback model; skip segments
+              the built-in API can't translate
+[SHIPPED] P39 Notify the user when translation is needed: toolbar badge +
+              on-page badge caveat
+[SHIPPED] P40 Strip typographic punctuation before the non-ASCII
+              "needs translation" test
+[SHIPPED] P41 Add "gambling"/"gamble" to GAMBLING_KEYWORDS; corroborate
+              flags across BOTH gambling labels combined, not per-label
+[SHIPPED] P42 Exclude script/style/etc. tags + a code/data-density guard
+              from the leaf-text and sentence-fallback extractors
+[SHIPPED] P43 Translate popup.html/popup.js into Vietnamese
+[OPEN]    P44 (Investigation, no code fix) Reported extension size growth
+              not reproduced in the unpacked package itself
+[SHIPPED] P45 Broaden AD_BRAND_PATTERN (win/bet suffixes; 2-3 digit suffix)
+[SHIPPED] P46 "Suspicious image-rehosting CDN" corroborating signal
+[SHIPPED] P47 Relax looksLikeAdBannerCreative()'s mandatory .gif/.webp
+              extension requirement
+[SHIPPED] P48 Cluster inference, "whole container" scope: one qualifying
+              ad implies every candidate sharing its container qualifies
+[SHIPPED] P49 Delete (outright, no placeholder) detected gambling ad
+              elements from the page itself
+[SHIPPED] P50 Parse width/height with parseInt, not Number
+[SHIPPED] P51 Generalize the suspicious-CDN host check to any lhN subdomain
+[SHIPPED] P52 Cap P48 cluster inference by container candidate count
+[SHIPPED] P53 Reduce CONTAINER_SEARCH_MAX_DEPTH (6 -> 3)
+[SHIPPED] P54 Always re-run removeAdElements() on every debounced rescan
+[SHIPPED] P55 Extend the ad-rescan MutationObserver's auto-disconnect
+              (15s -> 120000ms)
+[SHIPPED] P56 Remove extractAdSignals()'s undocumented 10-direct-match cap
+[SHIPPED] P57 Synchronous fast-path removal for newly-inserted ad elements
+[SHIPPED] P58c Reactive tab-revert/close (chrome.webNavigation.onCommitted)
+              for click-hijack redirects to gambling sites
+[DROPPED] P58a/P58b Overlay-anchor DOM detection + capture-phase click-
+              canceling — superseded by P58c/P62's reactive approach
+[SHIPPED] P59 Distinguish an ad-signal-only flag ("hosts gambling ads")
+              from one with real text evidence, in the badge
+[SHIPPED] P60 Close a hijack-created new tab with no legitimate prior
+              page; broadened webNavigation diagnostic logging
+[SHIPPED] P61 MutationObserver also watches attribute changes, not just
+              node insertions
+[SHIPPED] P62 Broadened P58c's trigger to server_redirect too, not just
+              client_redirect (a real hijack was never client_redirect)
+[ANSWERED] P63 Confirmed: extension was NOT responsible for a persisting
+              ad's disappearance — a shorter-attribute duplicate element
+              is what actually got removed (root cause FF)
+[OPEN]    P64 Deprioritized — if an ad lives inside an <iframe> the
+              content script never reaches, consider "all_frames": true
+              (real scope/performance trade-off)
+[ANSWERED] P65 Confirmed: a reported "redirect" was a non-gambling
+              (TikTok/coupon) hijack, correctly left alone by design
+[SHIPPED] P66 Ad-image detection uses its own ancestor-exclusion selector
+              (only <nav> excluded), separate from text extraction
+[DEPRIORITIZED] P67 CDN+generic-marker-without-brand qualifying path —
+              superseded in practice by P68
+[SHIPPED] P68 Fold a wrapping <a>'s href/id/class into the ad haystack,
+              plus a hostname-specific relaxed brand-pattern check
+[SHIPPED] P69 Remove the enclosing full-viewport popup overlay, not just
+              the ad creative inside it
+
+Field validation
+-------------------
+After Round 10, the user reported the extension "works pretty well
+detecting gambling sites... can flag with a pretty good recall rate" in
+real usage — recorded so later entries (mostly bug reports by nature)
+aren't misread as evidence the pipeline doesn't work.
 
 Root cause A: short/low-information text produces unreliable scores,
 regardless of actual topic
 ========================================================================
 
-First observed:
-  sequence: "Pre-Communicator"  (a UI-label fragment, no relation to gambling)
-  labels:   [gambling ad, social casino]
-  scores:   [0.83, 0.72]
+First observed: "Pre-Communicator" (a UI-label fragment) scored 0.83/0.72
+on the two gambling labels. Zero-shot NLI models become high-variance on
+short phrases — with little content to ground the judgment, scores drift
+toward whatever the hypothesis primes them toward. P1 (word-count + UI-
+chrome filtering) stopped outright junk like this from reaching the
+classifier.
 
-Zero-shot NLI models (bart-large-mnli) are trained on sentence-length
-premise/hypothesis pairs and become high-variance on short phrases — with
-little content to ground the judgment, scores drift toward whatever the
-hypothesis primes them toward, for ANY of the candidate hypotheses at
-once. P1 (word-count + UI-chrome filtering) stopped outright junk like
-this from reaching the classifier.
+The same root cause kept resurfacing: a genuinely-gambling 6-word h1
+("Mega Jackpot Casino - Bet Now") had a *smaller* margin over neutral
+(0.036) than a genuinely-unrelated 7-word title ("Lawmakers Wrap Up This
+Year's Legislative Session," margin 0.037) — no fixed NEUTRAL_MARGIN
+value separates these two cases, because their margins overlap; this
+isn't a mistuned constant, the margin signal itself is uninformative for
+short/generic text (checked logit-space margins too — same problem).
+Long paragraphs, by contrast, get clean, well-separated margins
+regardless of topic (a 28-word gambling paragraph: margin 0.339; a
+36-word unrelated paragraph: margin 0.032) — margin tracks segment
+LENGTH/GENRE far more than it tracks TOPIC.
 
-The same root cause kept resurfacing in longer-lived forms even after P1:
-
-- Headline-length text that IS genuinely on-topic still gets compressed,
-  unreliable margins:
-    "Mega Jackpot Casino - Bet Now" (6-word h1, genuinely a gambling ad)
-      ad: 0.856, social: 0.828, neutral: 0.820  -> margin 0.036
-    "MEGA JACKPOT CASINO — BET NOW AND WIN BIG CASH TONIGHT!" (10-word h1,
-     same page)
-      social: 0.804, ad: 0.745, neutral: 0.660  -> margin 0.085
-  ...while headline-length text that's genuinely unrelated gets an
-  equally compressed margin:
-    "Lawmakers Wrap Up This Year's Legislative Session" (7-word title)
-      social: 0.814, ad: 0.791, neutral: 0.777  -> margin 0.037
-  The true-positive short h1 (0.036) has a *smaller* margin than the
-  true-negative short title (0.037) — no fixed NEUTRAL_MARGIN value
-  separates these two cases, because their margins overlap. This isn't a
-  mistuned constant; the margin signal itself is uninformative for this
-  genre of text. (Checked whether logit-space margins — ln(p/(1-p)) —
-  fix this: they don't. Same four cases: ~0.266, ~0.409, ~0.227, ~0.131 —
-  the true-positive short h1 and true-negative short title are still
-  close together. Not a sigmoid-saturation artifact with an easy fix; a
-  genuine model-confidence artifact of short/generic text.)
-
-- By contrast, long paragraphs get clean, well-separated margins
-  regardless of topic:
-    "free spins on the jackpot slots machine..." (28-word paragraph, ad)
-      ad: 0.800, social: 0.721, neutral: 0.461  -> margin 0.339
-    "The session also saw debates over water rights..." (36-word
-     paragraph, unrelated)
-      social: 0.589, unrelated: 0.557, ad: 0.547 -> margin 0.032
-  Margin tracks segment LENGTH/GENRE far more than it tracks TOPIC.
-
-- P10 (concatenate each heading with its immediately-following paragraph)
-  was shipped specifically to address this: a title merged into the
-  paragraph it introduces should inherit the paragraph's clean margin.
-  This is now confirmed working — after P10, the same "Mega Jackpot" page
-  and the keyword-corroboration page both produce a single merged
-  segment with a large, clean margin:
-    "This Week's Community Roundup Our sponsor this week is running a
-     limited deposit bonus..." (h1 + p1, merged)
-      ad: 0.856, social: 0.789, neutral: 0.433  -> margin 0.423
-    "...free spins on the jackpot slots machine..." (already a standalone
-     paragraph, unaffected by P10, included here as the same confirming
-     pattern)
-      ad: 0.800, social: 0.721, neutral: 0.461  -> margin 0.339
-
-- Gap P10 doesn't cover: document.title. It's handled separately in
-  extractSegments() (pushed standalone, before the heading/paragraph
-  merge loop even runs) and never gets paired with anything. It's usually
-  short and suffers the exact same compression:
-    "Riverside Community Garden Club" (page <title>, genuinely benign)
-      social: 0.771, neutral: 0.770, ad: 0.623  -> margin (social-neutral)
-      0.001 — social and neutral are within a hair of each other. This
-      particular case is saved by NEUTRAL_MARGIN correctly (no flag), but
-      it's the same unreliable-short-text pattern as the h1 cases above,
-      just currently on the "lucky, still correct" side of it rather than
-      the "wrongly blocked" side.
+P10 (merge heading+paragraph) fixes this for the common case — confirmed
+working, merged segments get clean wide margins. Two gaps P10 doesn't
+cover: a standalone heading/title with nothing to merge with, and
+document.title itself (handled separately, never merged, until P12).
 
 Proposals
 ----------
+P8. [SHIPPED, Round 8] Let GAMBLING_KEYWORDS bypass NEUTRAL_MARGIN
+    instead of only gating the FLAG_THRESHOLD..HIGH_CONFIDENCE_THRESHOLD
+    band. segmentQualifies() restructured as an OR of two paths: (a) score
+    >= HIGH_CONFIDENCE_THRESHOLD AND clears NEUTRAL_MARGIN (today's "pure
+    model confidence" path), or (b) score > FLAG_THRESHOLD AND
+    GAMBLING_KEYWORDS.test(sequence) — no NEUTRAL_MARGIN requirement,
+    since a keyword match is independent evidence a compressed NLI margin
+    can't supply. Confirmed fixing a real false negative post-shipping:
+    "Lucky Coins - Free Social Casino Game... Turn to win free coins!"
+    (social: 0.881, ad: 0.868, neutral: 0.787 — both gambling labels clear
+    HIGH_CONFIDENCE_THRESHOLD but margin is only 0.094) now qualifies via
+    path (b).
 
-P8. [SHIPPED — see changes.txt Round 8] Let the lexical keyword signal bypass NEUTRAL_MARGIN instead of only
-    gating the FLAG_THRESHOLD..HIGH_CONFIDENCE_THRESHOLD band
-    (content.js: segmentQualifies()). NEUTRAL_MARGIN currently applies
-    unconditionally, which is what blocked both "Mega Jackpot" h1
-    examples above even though their text literally contains "Casino",
-    "Jackpot", and "Bet" — GAMBLING_KEYWORDS already matches them.
-    Restructure segmentQualifies() as an OR of two paths:
-      (a) score >= HIGH_CONFIDENCE_THRESHOLD AND (score - neutralScore)
-          >= NEUTRAL_MARGIN — today's "pure model confidence" path, kept
-          for text with no keyword hit; or
-      (b) score > FLAG_THRESHOLD AND GAMBLING_KEYWORDS.test(sequence) —
-          a lexical-corroboration path that does NOT require clearing
-          NEUTRAL_MARGIN, since the keyword match is independent evidence
-          the compressed NLI margin can't supply for short text.
-    Largely superseded in practice by P10 for headings that have a
-    following paragraph to merge with, but still relevant for standalone
-    headings/titles that have nothing to merge with (see P12) and is
-    cheaper to add than P9.
-    Turned out to matter beyond short/title-style text, too: confirmed
-    false negative post-P12/P14, a merged title+heading+paragraph segment,
-    "Lucky Coins - Free Social Casino Game Lucky Coins — Turn to win free
-    coins!" — social: 0.881, ad: 0.868, neutral: 0.787. Both gambling
-    labels clear HIGH_CONFIDENCE_THRESHOLD (0.85) outright and the text
-    contains "casino," but the margin over neutral is only 0.094 (below
-    NEUTRAL_MARGIN's 0.15), so the unconditional-margin gate blocked it
-    and the page rendered "no risk detected — top: 88%" — a clearly wrong
-    result. P8 as designed above fixes this directly (path (b), keyword
-    match, doesn't require clearing NEUTRAL_MARGIN at all).
+P9. Give segments unequal trust by structural role, not just length — a
+    heading alone could corroborate but never solo-flag via
+    HIGH_CONFIDENCE_THRESHOLD; only a real paragraph (or heading +
+    keyword) could. Mostly superseded by P10 for the common case; still
+    relevant for headings/titles with nothing to merge with.
 
-P9. Give segments unequal trust by structural role, not just length.
-    Headings are inherently shorter than body paragraphs — a heading
-    alone could be allowed to corroborate a flag but never independently
-    satisfy the HIGH_CONFIDENCE_THRESHOLD solo-bypass in decideFlag();
-    only a <p> segment (or a heading + keyword match) could. Trades a
-    little recall on heading-only pages for materially reducing how much
-    a single ambiguous short string can do alone. Mostly superseded by
-    P10 for the common case (heading immediately followed by a
-    paragraph); still relevant for headings/titles with nothing to merge
-    with.
-
-P12. [SHIPPED — see changes.txt Round 4] <title> handling (direct response
-     to the "Riverside Community Garden Club" observation). Three options,
-     in recommended order:
-     a. (Recommended) Extend P10's merge mechanism to treat the title as
-        a virtual leading element that pairs with whichever content
-        element comes first (heading or paragraph) — same mechanism,
-        no special case. Open design question to resolve at
-        implementation time: if that first element is itself a heading
-        that would also merge with ITS following paragraph, decide
-        whether to chain all three into one segment (title + heading +
-        paragraph) or keep the simpler pairwise merge (title + heading
-        only, paragraph still merges/stands alone by the existing P10
-        rule). The pairwise version is less code; the three-way chain
-        gives the title the most grounding.
-     b. Drop <title> from extractSegments() entirely. Simpler, but risks
-        losing the only real signal on a sparse page (e.g. a single-image
-        landing page with a punchy title and little body text) — real
-        gambling landing pages often lean exactly on compact, high-signal
-        titles, so this trades away a real signal source, not just noise.
-     c. Leave title standalone but apply P8's keyword bypass to it
-        specifically, even before P8 is built out generally. Narrower,
-        faster patch; doesn't fix the root cause (title still classified
-        without grounding) but stops it from being blocked purely by
-        NEUTRAL_MARGIN when it has an obvious keyword.
-     (a) is the most consistent with P10's existing direction and the
-     project's general preference for fixing root causes over patching
-     symptoms (see P10's own rationale below).
-     Shipped as the three-way chain variant of (a): when the first content
-     unit is a heading with a following paragraph, title+heading+paragraph
-     become one segment, giving the title the most grounding rather than
-     just the cheaper title+heading pairing.
+P12. [SHIPPED, Round 4] <title> handling. Shipped as the three-way-chain
+     variant of the recommended option: extend P10's merge to treat the
+     title as a virtual leading element, chaining title+heading+paragraph
+     into one segment when the first content unit is a heading with a
+     following paragraph — gives the title the most grounding, not just
+     the cheaper title+heading pairing.
 
 Root cause B: independent per-label scoring means labels don't compete
 by default
 ========================================================================
 
-With multi_label: true, each label's score is
-sigmoid(entailment_logit - contradiction_logit), computed independently
-per label. Nothing requires the three hypotheses to compete against each
-other or against a neutral baseline — a real gambling ad "should" score
-clearly higher on one label than the others and higher than "this is
-unrelated," but nothing enforces that. This is exactly why
-"Pre-Communicator" scored 0.83 AND 0.72 at once: two similar,
-simultaneously-high scores on nonsense input is itself a symptom of
-noise that nothing in the original pipeline detected or used.
+With multi_label: true, each label's score is independent
+sigmoid(entailment-contradiction) — nothing requires the three hypotheses
+to compete against each other or a neutral baseline, which is exactly why
+"Pre-Communicator" scored 0.83 AND 0.72 at once.
 
-Tried, reverted, then fixed properly (P2):
-  1st attempt: add a third "neutral" candidate label AND switch to
-  multi_label: false, letting a softmax across all three labels enforce
-  competition. This backfired badly — multi_label: false only softmaxes
-  each label's raw ENTAILMENT logit across labels (contradiction is never
-  consulted), and bart-large-mnli's raw entailment logits for these three
-  hypotheses turned out to sit close together regardless of content:
-    "MEGA JACKPOT CASINO — BET NOW..." (blatant ad)
-      -> unrelated: 0.380, ad: 0.334, social: 0.285
-    "TeamChat keeps every conversation..." (genuinely benign)
-      -> unrelated: 0.378, ad: 0.352, social: 0.270
-  The single most explicit ad copy in the test set landed in the same
-  ~0.27-0.38 band as genuinely unrelated text. FLAG_THRESHOLD (0.65) and
-  HIGH_CONFIDENCE_THRESHOLD (0.85) became unreachable: precision "fixed"
-  by destroying recall instead.
+Tried and reverted: adding a neutral label AND switching to
+multi_label: false (letting softmax enforce competition) backfired badly
+— multi_label: false only softmaxes each label's raw ENTAILMENT logit
+(contradiction never consulted), and bart-large-mnli's raw entailment
+logits for these three hypotheses sit close together regardless of
+content — the single most explicit ad copy in the test set landed in the
+same ~0.27-0.38 band as genuinely unrelated text. Thresholds became
+unreachable: precision "fixed" by destroying recall.
 
-  2nd attempt (shipped, current state): revert to multi_label: true
-  (restoring the sharp, well-calibrated per-label sigmoid scores,
-  including for the neutral label itself, which now gets its own
-  independent score instead of only existing to dilute a softmax), and do
-  the "must beat neutral" comparison EXPLICITLY instead of relying on
-  softmax to do it implicitly: segmentQualifies() looks up that segment's
-  own NEUTRAL_LABEL score and requires
-  `score - neutralScore >= NEUTRAL_MARGIN` (0.15) in addition to
-  FLAG_THRESHOLD/HIGH_CONFIDENCE_THRESHOLD/keyword checks. This is what
-  produced the P3-P5 threshold values still in use, and is what root
-  cause A's short-text findings are measured against.
-
-Also answers "why do all three labels sometimes score high together":
-multi_label: true's independence means nothing stops the model from
-weakly-to-moderately "not contradicting" several hypotheses at once for
-the same premise — and this happens MORE, not less, for short/generic
-text, since there's little specific content to ground a firm
-contradiction judgment against any one hypothesis. NEUTRAL_MARGIN
-correctly suppresses this for genuinely ambiguous text (e.g. "Lawmakers
-Wrap Up This Year's Legislative Session," 0.814/0.791/0.777); it just
-can't distinguish that from short-but-genuinely-relevant text using score
-margin alone, since both produce a similarly small gap (root cause A).
+Fixed properly (P2, shipped, current state): reverted to multi_label:
+true, and do the "must beat neutral" comparison EXPLICITLY —
+segmentQualifies() requires `score - neutralScore >= NEUTRAL_MARGIN`
+(0.15) in addition to the score thresholds/keyword checks. This is what
+produced the P3-P5 threshold values still in use.
 
 Root cause C: the model can't reliably tell a gambling ad from a social
 casino app
 ========================================================================
 
-In the two "Mega Jackpot" h1 examples in root cause A, "social casino"
-and "gambling ad" swap which one is on top (0.828 vs 0.856 in one, 0.804
-vs 0.745 in the other) even though both sequences come from a page that's
-unambiguously a real-money gambling ad, not a social/free-coin game. The
-two hypotheses share enough vocabulary (casino, jackpot, spins, bet) that
-the model appears to react to surface gambling vocabulary rather than the
-real-money-vs-free-coin distinction the two labels are meant to capture.
-
-This doesn't break the current binary flag/no-flag badge (decideFlag()
-just takes whichever gambling label wins), but the specific label
-attached to a flag shouldn't be trusted for anything that needs the
-distinction.
+On the same unambiguous real-money-gambling page, "social casino" and
+"gambling ad" swap which one scores higher between two segments — the
+two hypotheses share enough surface vocabulary (casino, jackpot, spins,
+bet) that the model reacts to gambling vocabulary rather than the real-
+money-vs-free-coin distinction the labels are meant to capture. Doesn't
+break the binary flag/no-flag badge, but the specific label attached to a
+flag shouldn't be trusted for anything that needs the distinction.
 
 P11. Don't trust the ad-vs-social-casino label distinction for anything
      beyond "is this gambling-related at all." If a future feature needs
-     to act differently on real-money ads vs. free-coin social casino
-     apps (e.g. different intervention messaging), require a minimum
-     score gap between those two specific labels before trusting which
-     one "won," and fall back to a generic "gambling-related" framing
-     otherwise — a ~0.03-0.06 gap between them (as observed) is not a
-     reliable signal of which category actually applies. Same underlying
-     limitation as P6 (generic zero-shot model, not fine-tuned for this
-     task) showing up in a second place.
+     to act differently on the two, require a minimum score gap between
+     them before trusting which one "won" (a ~0.03-0.06 gap, as observed,
+     isn't reliable) and fall back to a generic "gambling-related"
+     framing otherwise.
 
 Root cause D: the model conflates promotional STYLE with gambling TOPIC
 ========================================================================
 
-New observation: a completely benign SaaS-settings sentence scores
-surprisingly high on "advertisement for online gambling":
-  "Adjust how often you receive digest emails, mute channels during
-   focus hours, and choose which integrations are allowed to post
-   automated updates into your workspace."
-    -> ad: 0.726, social: 0.689, neutral: 0.566  (margin 0.160, clears
-       both FLAG_THRESHOLD and NEUTRAL_MARGIN)
-
-This did NOT flag in practice, but only because P5's keyword gate caught
-it — the sentence contains no GAMBLING_KEYWORDS match, so segmentQualifies()
-correctly rejected it despite the score/margin both clearing their bars.
-That's the keyword gate doing real, load-bearing defensive work here, not
-a redundant safety net.
-
-Compare a genuinely different genre discussing genuinely unrelated
-content, which the model handles correctly without needing the keyword
-gate's help:
-  "In local news, the farmers market extended its hours for the holiday
-   season, and the library is hosting a free coding workshop for
-   teenagers every Thursday afternoon."
-    -> neutral: 0.701, social: 0.577, ad: 0.540 (neutral wins outright)
-
-The pattern: imperative, feature-list-style, "product copy" phrasing
-("Adjust X, mute Y, choose Z") appears to trigger the generic
-"advertisement or promotion" hypothesis on STRUCTURE/TONE, independent of
-actual gambling content, while narrative/news-style prose doesn't. This
-means the ONLY thing currently standing between plenty of ordinary
-SaaS/marketing copy and a false positive is whether it happens to contain
-one of the GAMBLING_KEYWORDS words — and several of those words have
-common non-gambling uses ("odds," "vip rewards"), so this is a thinner
-margin of safety than it looks.
+A completely benign SaaS-settings sentence ("Adjust how often you receive
+digest emails, mute channels...") scored ad: 0.726 (clears both
+thresholds) — only GAMBLING_KEYWORDS' gate caught it (no keyword match),
+real load-bearing defense, not a redundant safety net. Genuinely
+different-genre unrelated text (narrative/news-style prose) scores
+correctly without needing the keyword gate's help. Pattern: imperative,
+feature-list-style "product copy" phrasing triggers the generic
+"advertisement" hypothesis on STRUCTURE/TONE alone, independent of actual
+gambling content — meaning the ONLY thing standing between plenty of
+ordinary marketing copy and a false positive is whether it happens to
+contain a keyword, and several keywords have common non-gambling uses.
 
 Proposals
 ----------
+P14a. [SHIPPED, Round 4] Audit and tighten GAMBLING_KEYWORDS — removed
+      "odds" and "vip rewards" (common non-gambling uses).
 
-P14a. [SHIPPED — see changes.txt Round 4] Audit and tighten
-      GAMBLING_KEYWORDS. Remove or narrow entries that
-      have common non-gambling uses ("odds" in particular; "vip rewards"
-      is also used by unrelated loyalty programs) so the keyword gate
-      can't be incidentally satisfied by benign promotional copy that
-      happens to use one of these words in a non-gambling sense. Cheapest
-      mitigation, worth doing regardless of the others below.
+P14b. Make the gambling-ad hypothesis wording more concrete/specific
+      (e.g. name real-money gambling explicitly) — more specific NLI
+      hypothesis wording tends to anchor entailment to actual topic
+      rather than generic promotional tone.
 
-P14b. Make the "advertisement or promotion for online gambling" hypothesis
-      more concrete/specific, e.g. "an advertisement encouraging the
-      reader to gamble or bet real money online, such as at a casino,
-      sportsbook, or poker site." More specific NLI hypothesis wording
-      tends to anchor the entailment judgment to the actual topic rather
-      than to generic promotional tone.
-
-P14c. Add a fourth candidate label specifically for "generic advertising
-      or marketing content not related to gambling," separating the "is
-      this promotional in tone" axis from the "is this about gambling"
-      axis, instead of asking one generic "unrelated to gambling" label
-      to out-compete both genuine gambling ads AND merely
-      promotional-toned unrelated text at once. Note: adding a 4th label
-      re-touches the same multi_label/softmax territory that went wrong
-      in root cause B's first attempt — keep multi_label: true and treat
-      the new label exactly like NEUTRAL_LABEL (its own independent
-      score, no softmax) to avoid repeating that regression.
+P14c. Add a fourth "generic advertising, not gambling" candidate label to
+      separate the "is this promotional" axis from "is this about
+      gambling" — keep multi_label: true and treat it like NEUTRAL_LABEL
+      (independent score, no softmax) to avoid repeating root cause B's
+      regression.
 
 Root cause E: translation quality can silently corrupt input, beyond
 what the length-ratio guard catches
 ========================================================================
 
-P7 (isDegenerateTranslation — empty output, or length ratio <0.3 or >3)
-catches truncation/omission-style translation failures. It does NOT catch
-a length-preserving but semantically GARBLED translation, which is a
-different failure mode. New observation, a real Spanish gambling ad
-translated by the local opus-mt-mul-en fallback:
-  Source (paraphrased): "¡GANA DINERO REAL HOY! ... Regístrate ahora y
-    recibe tu bono de bienvenida ... Realiza tu primer depósito hoy y
-    recibe 50 giros gratis ..."
-  Translated output actually seen:
-    "GANA D mainRO Doggy! Welcome to 500€ on Alibi Daniel online Sign up
-     now and receive your bonus immediately. Play free, online, free and
-     live free of charge. Check out your first deposit today and receive
-     50 free spins on the laptop. Remove your gains in minutes, no daily
-     withdrawal limit."
-  Classifier result:
-    social: 0.611, ad: 0.590, neutral: 0.519  -> margin (top-neutral)
-    0.092 — below NEUTRAL_MARGIN (0.15), so this genuinely-explicit ad
-    (garbled or not, the intent is unmistakable to a human reader) does
-    NOT flag. False negative.
+P7's degeneracy guard (empty output, or length ratio <0.3 or >3) doesn't
+catch a length-preserving but semantically GARBLED translation. A real
+Spanish gambling ad, machine-translated by the (since-removed, see root
+cause O) local fallback model, came out reading like beam-search
+degeneracy ("GANA D mainRO Doggy! Welcome to 500€ on Alibi Daniel
+online...") — plausible LENGTH, destroyed semantic content. Result:
+social: 0.611, ad: 0.590, neutral: 0.519 — margin 0.092, below
+NEUTRAL_MARGIN, so this genuinely-explicit ad did NOT flag. False
+negative.
 
-"GANA D mainRO Doggy!" and "Alibi Daniel online" are not real English —
-this reads like beam-search degeneracy / hallucination from the small
-local MT model on informal, exclamation-heavy, ALL-CAPS source text
-(README already documents that the built-in Chrome Translator API is
-expected to outperform this fallback; this is a concrete instance of that
-gap actively producing a missed detection, not just lower quality). The
-translation kept a plausible LENGTH (so P7's length-ratio check didn't
-trigger) while destroying the semantic content, which degraded the
-classifier's confidence across the board rather than producing a clean
-signal in either direction — the same "compressed margin" symptom as
-root cause A, but caused by translation noise instead of source-text
-brevity.
+Open question (design tension, not resolved): this is a false NEGATIVE,
+the opposite failure direction from most of this document — for a safety
+tool, arguably worse than an extra false positive. Worth deciding, as a
+policy, whether degraded-confidence cases should default toward "flag for
+review" rather than "silently pass."
 
 Proposals
 ----------
+P13a. [SHIPPED, Round 4; superseded by P38 in Round 12] Track and surface
+      translation path (built-in/local/original) as a confidence signal.
 
-P13a. [SHIPPED — see changes.txt Round 4] Track which translation path
-      produced each segment's text (built-in
-      API vs. local fallback vs. untranslated original — offscreen.js
-      already knows this per-segment) and surface it alongside the
-      result, so a "no risk detected" outcome built on local-fallback
-      translations can be flagged as lower-confidence rather than treated
-      identically to one built on clean English or the built-in API.
-      Cheap (the information already exists, just isn't threaded through
-      to content.js), and directly addresses this example without new
-      translation-quality heuristics.
+P13b. Extend the degeneracy guard with a content-quality check (e.g.
+      fraction of output words matching a common-English wordlist) —
+      higher effort, lower priority than P13a.
 
-P13b. Extend isDegenerateTranslation() with a content-quality check, not
-      just a length-ratio one — e.g. the fraction of output "words" that
-      match a common-English-word list, as a proxy for
-      gibberish/hallucination. Higher effort (needs a wordlist or similar
-      dependency, adds weight for an MVP) and heuristic/imperfect, so
-      lower priority than P13a unless P13a proves insufficient.
-
-P13c. Longer-term/translation-engineering fix, not a classification-
-      pipeline fix: investigate the local opus-mt-mul-en fallback's
-      decoding settings (beam width, repetition penalty) — the garbling
-      pattern here looks like classic small-model beam-search
-      degeneracy on informal/exclamatory source text, which better
-      decoding parameters can sometimes reduce.
-
-Open question (not a proposal, a design tension worth surfacing): this is
-a false NEGATIVE — a real gambling ad went undetected — which is the
-opposite failure direction from most of the rest of this document. For a
-safety/risk-awareness tool, a missed detection is arguably worse than an
-extra false positive. Worth explicitly deciding, as a team, whether
-degraded-confidence cases (compressed margins, low-quality translation
-path, etc.) should default toward "flag for review" rather than "silently
-pass" — that would change how several of the proposals above should be
-tuned, not just this one.
+P13c. Investigate the local fallback's decoding settings (beam width,
+      repetition penalty) — moot now that the local model is gone
+      (root cause O).
 
 Root cause F: generic zero-shot model, not fine-tuned for this task
 ========================================================================
 
-bart-large-mnli is a general-purpose NLI model. Every failure mode above
-(A through E) is, at some level, downstream of using zero-shot
-classification instead of a model actually trained on gambling-ad /
-social-casino / benign examples — threshold and heuristic tuning can
-mitigate but not eliminate any of them.
+Every failure mode above is, at some level, downstream of zero-shot
+classification instead of a model trained on real gambling/social-casino/
+benign examples.
 
 P6. Longer-term: a small fine-tuned classifier (even a logistic-
-    regression head on embeddings) trained on real labeled examples would
-    likely cut both false positives and false negatives far more than
-    continued threshold/heuristic tuning, per the README's own "Known
-    limitations" note that zero-shot-only is a stopgap. Needs labeled
-    training data and infra this MVP doesn't have yet.
+    regression head on embeddings) would likely cut both false positives
+    and negatives far more than continued threshold tuning. Needs labeled
+    training data this MVP doesn't have yet.
 
-Priority guidance
--------------------
-Cheapest, highest-confidence next steps — P14a (tighten keyword regex),
-P13a (surface translation-path confidence), and P12a (fold title into the
-P10 merge mechanism) — are all now shipped (Round 4, see changes.txt).
-P8/P9 are still worth doing if P12a turns out not to fully close root
-cause A for the remaining standalone headings/titles with nothing to
-merge with (no content elements at all on the page). P14b/P14c and P6 are
-the deeper, higher-effort fixes for root causes D and F respectively, and
-P13b/P13c for root cause E — none of these have been started, and are
-where returns will keep coming from once real usage data on the Round 4
-changes comes in.
+Root cause G: gambling ads rendered as pure images carry no text the
+pipeline ever sees
+========================================================================
+
+Real gambling-ad banners (e.g. `<img alt="net88 popup ads" src=".../400x400-2-cta-1.gif">`,
+`<img title="go88" width="720" height="80">`, `<img alt="rikvip">`) were
+completely invisible — extractSegments() never read <img> at all, and
+even where alt/title text existed it was 1-3 words: below
+MIN_SEGMENT_WORDS, and exactly the near-zero-information text root cause
+A says NLI can't judge reliably (brand names like "go88"/"rikvip" aren't
+real English words either). User's own read: digit-suffixed brand names
+(68/88/89/99-style, a common Vietnamese betting-brand convention), "vip"
+as a brand component, and "cta"/"ads"/"banner"/"popup" in the src path
+cover most of these reliably.
+
+Proposals
+----------
+P15. [SHIPPED, Round 10] Extract <img> alt/title as extractSegments()
+     segments, reusing the NLI pipeline unchanged — needed alongside P16,
+     not instead of it (all examples are below MIN_SEGMENT_WORDS alone).
+
+P16. [SHIPPED, Round 10] New pattern-matching path, bypassing
+     MIN_SEGMENT_WORDS and the NLI classifier entirely (root cause A says
+     NLI is the wrong tool for text this short/brandy). Check alt+title+
+     src+className against a brand-name pattern (word + digit/vip
+     suffix) AND an ad-path marker in src — require BOTH together before
+     treating a match as flag-worthy, since the brand pattern alone is
+     broad enough to false-positive on legitimate product names
+     ("iphone15," "office365").
+
+P17. [SHIPPED, Round 10] Weak corroborating signal only: standard ad-
+     banner pixel dimensions + a .gif/.webp extension — too weak alone,
+     folded in as extra weight alongside P16.
+
+Root cause H: canvas-rendered game content is invisible to DOM text
+extraction — and current extraction is narrower than it needs to be even
+for the recoverable parts
+========================================================================
+
+Some Facebook social-casino games render into <canvas> only once a round
+starts; surrounding UI chrome stays in the regular DOM. Canvas itself has
+no text nodes — genuinely out of scope without OCR/image classification.
+But extractSegments() only queried h1/h2/h3/p/title — modern SPAs
+(Facebook Instant Games included) render ALL UI text into <div>/<span>
+with no semantic tags at all, so the DOM-visible, non-canvas parts may
+ALSO have been invisible, for a separate and more fixable reason.
+
+Proposals
+----------
+P18. Canvas/OCR: out of scope for this MVP (substantial architecture
+     change, new dependency, privacy/perf implications) — flagged, not
+     proposed.
+
+P19. [SHIPPED, Round 10] Broaden DOM text extraction via a "leaf" text-
+     node walk instead of growing the tag list ad hoc (div/span are used
+     for everything in a modern SPA — adding them directly would pull in
+     far more noise than h1-h3/p ever did): elements with non-empty own
+     text and no non-inline element children, regardless of tag,
+     filtered by EXCLUDED_ANCESTOR_SELECTOR and isSubstantial(). A bigger
+     structural change than most items here, but directly responsive to
+     this observation.
+
+Root cause I: classification is slow
+========================================================================
+
+Segments classify strictly sequentially — up to 20 per page, each a full
+translate round trip + a bart-large-mnli forward pass via ONNX Runtime
+Web/WASM, no batching/caching/early-exit anywhere.
+
+Proposals (none started — classification-speed work has been repeatedly,
+explicitly deferred by the user across many rounds)
+----------
+P20. Check whether the classifier accepts an array of sequences in one
+     call instead of N sequential calls — try first, likely large payoff
+     for near-zero risk.
+P21. Dedupe identical/near-identical segment text before classifying.
+P22. Explore a WebGPU execution provider instead of/alongside WASM —
+     exploratory, payoff depends on hardware/Chrome flags.
+P23. Early-exit once decideFlag()'s conditions are already satisfiable —
+     the most valuable item here, also the most architecturally involved
+     (decision logic would need to move into, or communicate with,
+     offscreen.js's mid-batch loop).
+
+Root cause J: language detection picks ONE dominant language for an
+entire segment, silently leaving minority-language substrings untranslated
+========================================================================
+
+A mixed Vietnamese/English segment ("Thể Loại:Slice of Life, School,
+Romance, Comedy," — "Thể Loại:" is Vietnamese for "Genre:") was detected
+as English at 0.985 confidence — detectLanguage() only reads the single
+top-ranked guess, so the Vietnamese prefix stayed untranslated. Five
+near-identical examples showed the same pattern; one scored ad: 0.838
+(volatile — possibly the untranslated prefix confusing the classifier,
+possibly the comma-separated-list shape triggering root cause D's
+promotional-tone effect; not confirmed which).
+
+Proposals
+----------
+P24. [SHIPPED, Round 10] Add a non-ASCII override to the built-in-API
+     translation path: even when the detector's top guess is 'en'/'und',
+     translate anyway if the segment contains non-ASCII characters.
+     Directly fixes the reported example (Vietnamese diacritics are non-
+     ASCII) without touching detection logic.
+
+P25. [SHIPPED, Round 10] Unify the built-in-API and (then-still-present)
+     local-fallback paths behind one shared looksNonEnglish() pre-filter,
+     run before calling LanguageDetector at all — also skips detection/
+     translation entirely for pure-ASCII text (minor perf win, root
+     cause I).
+
+P26. Consider LanguageDetector's full ranked candidate list, not just the
+     top guess, particularly given Vietnamese is this extension's
+     explicit first-target audience. Deferred pending real mixed-language
+     usage data on whether P24 alone is sufficient.
+
+Root cause K: ad-image detection (P16/P17) found nothing against a real
+ad-heavy page
+========================================================================
+
+Two compounding problems: (1) extractAdImageSignals() had NO logging at
+all, so "found nothing" and "silent either way" were indistinguishable
+from the console; (2) real scope/vocabulary gaps — only <img> was
+scanned (many ad networks use cross-origin <iframe>, whose src domain and
+wrapping container ARE visible even though contents aren't); the
+"suspicious class attributes" the user saw may use generic ad-network
+vocabulary (adsbygoogle, doubleclick.net, etc.) the gambling-specific
+patterns were never designed to catch; and the design deliberately
+requires BOTH a brand match AND a path match together, so a generic ad
+slot with no gambling branding visible will never qualify on purpose
+(avoids flagging every ad-supported site).
+
+Proposals
+----------
+P27. [SHIPPED, Round 11] Log scan results (matches and near-misses) to
+     the page's own console — the most basic fix, should have shipped
+     with Round 10.
+
+P28. [SHIPPED, Round 11] Broaden scanning beyond <img>: <iframe> src, and
+     ad-slot container tags/classes (div, ins — e.g. AdSense's literal
+     `<ins class="adsbygoogle">`).
+
+P29. [SHIPPED, Round 11] Split into two explicit tiers: (1) a GENERIC
+     "is this an ad slot" signal (broadened vocabulary) — corroboration/
+     visibility only, never sufficient alone (most ads aren't gambling);
+     (2) the existing gambling-specific brand/path pattern, unchanged, as
+     the actual flag signal.
+
+Root cause L: the word-count floor is applied to pre-translation source
+text, not the (often shorter) text actually sent to the classifier
+========================================================================
+
+Segments well under MIN_SEGMENT_WORDS were still reaching the classifier
+("9th floor twist," 3 words, translationPath: "builtin") — every
+extraction path DOES gate on word count, but translateIfNeeded() runs
+AFTER extraction and can shrink a segment below the floor (a terse non-
+English phrase can translate down to 2-3 English words). Neither example
+currently mis-flags (NEUTRAL_MARGIN/keyword gates hold), but this is
+wasted compute and a latent risk: a translated 2-3-word fragment
+containing a keyword would qualify via P8's bypass path despite being
+exactly the short/ungrounded text root cause A says shouldn't be trusted.
+
+Proposals
+----------
+P30. [SHIPPED, subsumed into P31/P32, Round 11] Apply the word-count
+     floor to POST-translation text too, inside offscreen.js.
+
+P31. [SHIPPED, Round 11, MAX_POOLED_SEGMENT_WORDS = 40 as the initial
+     value] Concatenate short segments (user's own proposal) with each
+     other — in document order, up to a total-length cap — before
+     classifying, instead of sending each alone. Needs a second
+     concatenation pass in offscreen.js after translation resolves, since
+     root cause L's examples shrink AFTER translation. 40-60 words was an
+     explicit placeholder, not derived from real MNLI-training-length
+     research.
+
+P32. [SHIPPED, Round 11, as poolShortSegments()'s fallback path] Lighter
+     alternative: drop post-translation segments too short to pool up to
+     the floor, instead of classifying them.
+
+Root cause M: some long-form narrative/synopsis text still scores
+surprisingly close to (or above) neutral on gambling labels, inconsistently
+========================================================================
+
+Several 15-30-word anime/light-novel synopsis segments scored
+uncomfortably close to a gambling label despite zero gambling content
+("The main character Hayato transfers schools..." — ad: 0.793, neutral:
+0.784, margin 0.009), while other similar-length/genre synopses classified
+cleanly. None currently mis-flag (NEUTRAL_MARGIN + keyword gates hold),
+but the raw score volatility itself erodes confidence and is latent risk
+if thresholds are ever loosened. Tentative, unconfirmed hypothesis: the
+most extreme cases share fantasy/game-adjacent vocabulary (warrior,
+knight, elf) that may share surface vocabulary with the "social casino
+GAME" hypothesis — evidence is mixed (one fantasy-vocabulary
+counter-example classified cleanly).
+
+Proposals
+----------
+P33. Not a code proposal — confirmation that all examples are already
+     correctly unflagged by existing gates. No regression.
+
+P34. Track the game/fantasy-vocabulary hypothesis without acting on it —
+     evidence too mixed to act on yet.
+
+P35. [SHIPPED, Round 11] Surface a "borderline/low-confidence" badge
+     state (amber) when the idle "no risk detected" top score came within
+     NEUTRAL_MARGIN of flagging, instead of reading identically to a
+     clean, wide-margin "no." Display only — no flag/no-flag logic
+     change.
+
+P36. Re-verify root cause M once P14b/P14c ship — a more concrete
+     hypothesis might reduce game/fantasy-vocabulary attraction as a side
+     effect, preferable to adding a dedicated label per confusable genre
+     (doesn't scale).
+
+Root cause N: ad-signal detection is a single scan racing against
+asynchronously (lazy-)loaded ad creatives
+========================================================================
+
+User report: the ad detector "only worked once" — flagged a genuinely
+ad-filled page once, found nothing on a refresh of the SAME page (ruled
+out a logging-only explanation: the badge's actual score changed too).
+extractAdSignals() is deterministic — the real explanation is TIMING: ad
+networks inject creatives asynchronously (`loading="lazy"`ed real
+examples), well after content.js's one-shot document_idle scan, varying
+run to run with network/cache state.
+
+P37. [SHIPPED, Round 12] Re-check ad signals (not the full classify
+     pipeline) via a MutationObserver, debounced (~500ms), self-limiting
+     (see P55 for the later timeout extension). Re-renders the badge
+     using newly-found signals without re-hitting the classifier.
+
+Root cause O: the local translation fallback model added weight and
+silently masked "you need to enable translation" instead of surfacing it
+========================================================================
+
+User request: remove the local Xenova/opus-mt-mul-en fallback — heavy,
+always lower quality than the built-in API, and its quality ceiling was
+the ultimate cause of root cause E's garbled-translation false negative.
+
+P38. [SHIPPED, Round 12] Removed entirely. translateIfNeeded() now
+     returns `{ text: null, path: 'unsupported' | 'unavailable' }` when
+     translation is needed but the built-in API can't currently provide
+     it; such segments are skipped (not classified), counted in
+     untranslatableCount.
+
+P39. [SHIPPED, Round 12] Notify prominently, without forcing a popup
+     open: (a) a stronger on-page badge caveat ("N segment(s) need
+     on-device translation — click the toolbar icon"); (b) a toolbar-icon
+     red "!" badge whenever anything is pending, reacting to
+     chrome.storage.onChanged so it stays correct regardless of who wrote
+     the change.
+
+Root cause P: the non-ASCII "needs translation" test over-triggers on
+ordinary English typographic punctuation
+========================================================================
+
+"Join the hottest online casino today and claim your $500 wel[come
+bonus]" — ordinary English — got flagged as "non-ASCII" and force-
+translated as Vietnamese (the P24 override). looksNonEnglish() was
+`/[^\x00-\x7F]/` — ANY non-ASCII byte counts, and ordinary English copy
+is full of non-ASCII typographic punctuation (smart quotes, em-dashes,
+trademark signs) that has nothing to do with language.
+
+P40. [SHIPPED, Round 12] Strip a defined set of English-typography
+     punctuation before the non-ASCII test. Only genuine non-Latin/
+     diacritic content counts as "needs translation" now. Residual,
+     unconfirmed gap: a genuinely mixed-language segment (real non-
+     English WORDS, not just punctuation) could still trigger the same
+     blanket override — no concrete example seen yet.
+
+Root cause Q: a raw script/JSON payload leaked into a "text" segment and
+was translated + classified, dramatically slowing classification down
+========================================================================
+
+Logged `[offscreen:translate]` lines showed a genuine Next.js streaming-
+hydration `<script>self.__next_f.push(...)</script>` payload being
+translated AND classified as page prose. extractLeafTextSegments() (P19)
+walked every descendant element with no tag exclusions; a `<script>` tag
+has no child ELEMENTS, so it looked like a valid text "leaf." `.innerText`
+normally excludes display:none (script's default), but that's overridable
+by page CSS, so relying on it alone wasn't safe.
+
+P42. [SHIPPED, Round 13] Two layers: a NON_TEXT_TAGS set (SCRIPT, STYLE,
+     NOSCRIPT, TEMPLATE, SVG, IFRAME) excluded outright in both the
+     element itself and its children; a looksLikeCodeOrData() heuristic
+     (structural-punctuation density above 5%) applied in both the leaf-
+     text and sentence-split fallback extractors, catching the leak even
+     if it somehow reaches a genuinely visible element.
+
+Root cause R: GAMBLING_KEYWORDS was missing "gambling" itself, and
+decideFlag() required 2 SAME-label hits even though the label distinction
+itself is known to be unreliable
+========================================================================
+
+A real page containing the literal word "gambling" wasn't flagged: (1)
+"gambling"/"gamble" simply weren't in GAMBLING_KEYWORDS (unlike "odds"/
+"vip rewards," neither has a common non-gambling meaning, so adding them
+doesn't reopen root cause D's dual-use concern); (2) even fixed, the page
+still wouldn't flag — one segment qualified as "ad," a different one as
+"social casino," and decideFlag() required 2 hits on the SAME label. This
+is root cause C surfacing concretely: the label distinction is known
+unreliable, so requiring same-label agreement was too strict.
+
+P41. [SHIPPED, Round 13] Added "gambling"/"gamble" to the keyword list;
+     restructured decideFlag() to pool ALL qualifying hits across BOTH
+     gambling labels for the ">=2 or solo confidence" corroboration
+     check, while still displaying whichever single hit scored highest
+     (P11's "don't trust the specific label" guidance made concrete).
+
+Root cause S: the popup is English-only despite Vietnamese being this
+extension's explicit primary audience
+========================================================================
+
+P43. [SHIPPED, Round 13] Translated popup.html/popup.js to Vietnamese;
+     `<html lang="vi">`; Intl.DisplayNames requests Vietnamese-locale
+     language names. Also fixed a stale reference to the (by then
+     removed) local fallback model in an error message.
+
+Root cause T: reported extension size growth (35MB -> 46MB) — investigated,
+not reproduced in the files this project controls
+========================================================================
+
+The actual unpacked folder measures ~36MB, dominated by libs/ort-wasm/
+(vendored ONNX Runtime wasm, untouched by any round). No code change
+across any round accounts for an ~11MB delta. Most likely explanation:
+Chrome's own per-origin cached model-weight storage (IndexedDB/
+CacheStorage), not part of the package and not controllable from this
+codebase.
+
+P44. (Investigation, no fix) — would need on-device inspection
+     (chrome://extensions storage breakdown) to pin down further, not
+     something inspectable from the repo alone.
+
+Root cause U: a real, common class of gambling-brand ad images is still
+undetected — Google-CDN-proxied, no file extension, brand-only alt text
+========================================================================
+
+8 real examples (e.g. `<img src="https://lh3.googleusercontent.com/...=s0"
+alt="win79">`, similarly "hitclub," "gemwin," "zowin," "rikvip," "vsbet,"
+"yo88," "go88") all served from lh3.googleusercontent.com (a generic
+Google image-proxy CDN, NOT an ad network — legitimately used for Google
+Photos/Blogger embeds) with a `=s0`-style size parameter instead of a
+file extension. Three compounding gaps: (1) AD_BRAND_PATTERN only
+recognized "vip" or repeated 8/9 suffixes — misses "win79" (non-repeated
+digits), "vsbet"/"gemwin"/"zowin" (end in bet/win, not a recognized
+suffix), and "hitclub" (nothing recognizable at all); (2) AD_PATH_PATTERN
+needs "/ads/"/"banner"/"popup"/"-cta-"/"promo" — none of these proxied
+URLs have any; (3) looksLikeAdBannerCreative() hard-required a literal
+.gif/.webp extension — these URLs have none, blocking even the 2
+examples (yo88, go88) with genuinely banner-shaped 720x80 dimensions.
+
+Proposals
+----------
+P45. [SHIPPED, Round 14, user confirmed the trade-off] Broaden
+     AD_BRAND_PATTERN: add "win"/"bet" suffixes, generalize the digit
+     suffix to any 2-3 digits. Explicit trade-off: widens false-positive
+     surface (reopens the "iphone15"/"office365" risk root cause G
+     avoided) — only acceptable paired with P46 tightening corroboration
+     back up. "hitclub" still matches nothing — left to P48's cluster
+     inference.
+
+P46. [SHIPPED, Round 14] New corroborating signal: a known image-hosting/
+     proxy CDN list (starting with lh3.googleusercontent.com) that can
+     substitute for AD_PATH_PATTERN/dimension-match, same "never alone"
+     role as other corroborators — qualifies only when paired with the
+     brand pattern.
+
+P47. [SHIPPED, Round 14] Relax the .gif/.webp requirement to optional:
+     dimensions alone can corroborate when there's no recognizable
+     extension.
+
+Root cause V: "one gambling ad implies the rest are too" — user's own
+proposed heuristic
+========================================================================
+
+User's idea: "spot one gambling ad, treat the rest of the ads on the page
+as gambling too — normal websites won't have a single gambling ad in the
+first place." Well-motivated (real gambling ad networks place several
+creatives together sharing a container).
+
+P48. [SHIPPED, Round 14, user chose "whole container" over same-
+     immediate-parent] After the existing per-element qualification pass,
+     group candidates by nearest shared ancestor (within
+     CONTAINER_SEARCH_MAX_DEPTH); any group containing >=1 qualifying
+     element treats every OTHER candidate sharing that ancestor as
+     qualifying too, same confidence — not a lesser signal, per the
+     user's own framing. This is what catches brand-pattern-less
+     siblings like "hitclub."
+
+Root cause W: ad images are only ever reported, never acted on
+========================================================================
+
+User's idea: replace/remove detected ad elements instead of just badging
+them — a badge is "redundant" once ads are already visible. Materially
+different from every other proposal in this document: this modifies page
+content the user is looking at, not just reports on it. A false positive
+here is now visibly disruptive, and P48 compounds this (one wrong match
+cascades to hiding several sibling images).
+
+P49. [SHIPPED, as outright deletion — Round 14; user chose deletion over
+     this proposal's own recommended placeholder-with-reveal option]
+     Applies to every qualifying signal including P48-inferred siblings,
+     and to late-discovered ads found by the P37 rescan (user confirmed
+     both explicitly). Scoped strictly to ad elements — text-flagged NLI
+     segments are never touched.
+
+Root cause X: two parsing/matching bugs left real gambling ads
+undetected even after Round 14
+========================================================================
+
+"haywin" and "group" (both `width="300px" height="250px"`, served from
+lh3/lh6.googleusercontent.com) still undetected. Two independent bugs:
+(1) width/height carry a literal "px" suffix — `Number("300px")` is NaN,
+so the dimension check silently failed regardless of the actual valid
+dimensions; (2) the second image used lh6, not lh3 — the CDN host list
+was a Set containing only the exact string "lh3.googleusercontent.com."
+Both needed fixing together (either alone still leaves "haywin"
+unflagged).
+
+P50. [SHIPPED, Round 15] parseInt(value, 10) instead of Number(value) —
+     parseInt stops at the first non-digit character.
+
+P51. [SHIPPED, Round 15] Replaced the exact-string Set with
+     `/^lh\d+\.googleusercontent\.com$/i`, covering any numbered
+     lh-subdomain.
+
+Root cause Y: P48's "whole container" cluster scope produced a real
+false positive — two anime movie posters, unrelated to any ad
+========================================================================
+
+Two real movie-poster images (Sword Art Online, "Sứa Không Thể Bơi Trong
+Đêm") got wrongly removed. Neither matched ANY individual signal (checked
+directly — no brand pattern, no path marker, no generic marker, dimension
+ratio ~0.69 fits neither banner shape) — the only way either could
+qualify is P48's cluster inference: some OTHER element within 6 ancestor
+levels matched (correctly or not), and the "whole container" scope swept
+in every image sharing that ancestor. A movie grid can have dozens-to-
+hundreds of poster thumbnails; P48 as shipped didn't distinguish that
+shape from a real ad block's 2-8 creatives — exactly the risk this
+document flagged when P48 shipped, now confirmed in practice.
+
+P52. [SHIPPED, Round 15] Cap cluster inference by container SIZE: if a
+     container holds more candidates than a real ad block plausibly would
+     (cap ~15, generous for real ad stacks, well below a content grid),
+     skip cluster expansion for it entirely.
+
+P53. [SHIPPED, Round 15] Complementary: reduce CONTAINER_SEARCH_MAX_DEPTH
+     from 6 to 3 — shrinks how far up the DOM the search reaches by
+     default, independent of container size. Recommended doing both
+     together; either alone judged insufficient.
+
+Root cause Z: detected ads reappear after removal — the removal itself
+wasn't the bug, the rescan logic silently stopped reacting
+========================================================================
+
+Real adcenter.cx ads (matching the strongest existing rule outright)
+"resurface immediately after being deleted." The site actively re-inserts
+a replacement after removal (a known anti-adblock technique) colliding
+with two weaknesses: (1) the rescan only acted when
+`fresh.signals.length > latestImageSignals.length` — a strictly-greater
+comparison against a RUNNING TOTAL, so removing N and reinserting N
+never re-triggers it, and removal was only ever called from inside that
+branch; (2) the observer hard-disconnected after 15s (fine for one-time
+lazy-load, not for an adversarial re-injection loop).
+
+P54. [SHIPPED, Round 15] The primary fix: call removeAdElements()
+     unconditionally on every debounced rescan (it's idempotent — safe
+     and cheap), decoupled from the count comparison, which now only
+     gates the badge re-render.
+
+P55. [SHIPPED, Round 15] Extended the observer's disconnect from 15s to
+     120000ms (~2 min) — outlasts most realistic re-injection attempts,
+     explicitly not a full fix for a truly indefinite loop.
+
+Root cause AA: extractAdSignals()'s undocumented 10-direct-match cap
+silently drops real ads that appear later in DOM order
+========================================================================
+
+User re-reported the SAME haywin/group examples as still undeleted even
+after P50/P51. Re-checked "haywin" by hand: it should already qualify via
+TWO independent paths under current code — no cluster inference even
+needed. Found the real cause: `if (signals.length >= 10) break;` inside
+extractAdSignals()'s direct-match loop — an undocumented `break` (not
+`continue`), silently abandoning the scan of ALL remaining candidates
+once 10 direct matches were found. On an ad-heavy real page, 10+ other
+ad-like elements plausibly precede "haywin" in DOM order, eating the cap
+before the scan reaches it — this ALSO explains "group" without any other
+change (if "haywin" never enters directMatches, cluster inference never
+runs from it).
+
+P56. [SHIPPED, Round 16] Removed the `break` — scan every candidate,
+     uncapped, matching P48's own "every member accounted for"
+     philosophy. No real performance concern (candidates already
+     implicitly bounded elsewhere).
+
+Root cause BB: a newly-inserted ad is visible for up to ~500ms before
+the debounced rescan catches it
+========================================================================
+
+The cm88 catfish banner (a Next.js Image component, mounted by client-
+side hydration after content.js's one-shot scan) "persists longer than
+expected." watchForLateAds()'s observer callback is a THROTTLE, not a
+true debounce — the first mutation starts a 500ms timer, everything
+before it fires is ignored, so a freshly-inserted ad can sit visible for
+up to 500ms (longer, repeatedly, if the page mutates in a steady stream).
+Shortening the interval was considered and rejected: each full rescan
+also re-runs the relatively expensive div/ins ad-slot scan.
+
+P57. [SHIPPED, Round 16] Added a synchronous fast path inside the
+     MutationObserver callback, running on EVERY mutation batch (before
+     the 500ms debounced rescan, not instead of it): checks
+     mutation.addedNodes for <img>/<iframe> via the same direct-match
+     logic (factored into evaluateAdCandidate(), shared with
+     extractAdSignals() to avoid drift), removes immediately. Only covers
+     direct matches on freshly-added elements — P48 cluster inference
+     still needs the full candidate list and stays on the debounced pass.
+
+Root cause CC: full-page click-hijack redirects to gambling sites — a new
+threat category, revised twice as real evidence came in
+========================================================================
+
+User report: some sites redirect the WHOLE PAGE to a gambling site on any
+click anywhere, regardless of what was clicked. Also independently
+verified: gambling operator sites rarely advertise a DIFFERENT gambling
+brand on their own pages (relevant to root cause DD below).
+
+First assumption (wrong): "click anywhere" was assumed to require a JS
+click handler forcing `window.location`, since a real `<a href>` only
+ever navigates when the anchor ITSELF is clicked. Proposed 3 mitigations
+(P58a: detect+remove full-viewport overlay `<a>` elements; P58b: a
+capture-phase click-canceling listener — flagged as having a much larger
+false-positive blast radius than ad removal, since it blocks the user's
+OWN navigation; P58c: reactive `chrome.webNavigation.onCommitted`
+tab-revert/close, gated on the 'client_redirect' transition qualifier).
+P58c shipped; P58a/b were dropped as unnecessary, reasoning that the
+report only made sense via a JS handler, which P58c's client_redirect
+scoping already covers.
+
+That reasoning was WRONG, disproven by a real captured example: the
+actual hijack was `transitionType: 'link'` + `transitionQualifiers:
+['server_redirect']`, landing on a URL with `utm_medium=popunder` — a
+classic "popunder" pattern: a REAL full-page overlay `<a href>` pointing
+at an ad-tracking URL, which then HTTP-redirects to the gambling site. A
+real anchor click, never going to trigger client_redirect no matter how
+long diagnostic logging ran. This was case 1 (overlay anchor) all along,
+not case 2 — but the fix didn't need to fall back to P58a/b's proactive
+DOM-scanning; broadening the reactive mechanism covered it too (P62).
+
+Follow-up gaps found and fixed along the way: the hijack sometimes opens
+a NEW tab (no prior "safe" URL to revert to — P60 added a close-the-tab
+fallback for that case, and 'about:blank' is also treated as "nothing
+real to revert to"); diagnostic logging was broadened to every frame, not
+just the main one (P60).
+
+User later confirmed, on a real gambling redirect, that the blocking
+"worked just fine" — end-to-end confirmation, not just reasoning from
+Chrome's documented behavior.
+
+Proposals
+----------
+P58c. [SHIPPED, Round 17] chrome.webNavigation.onCommitted, main frame
+      only: reverts via chrome.tabs.update() to the last known-safe URL
+      for that tab (chosen over chrome.tabs.goBack(), since a redirect
+      using history.replaceState() first could leave "back" landing
+      somewhere wrong), or closes the tab if there's no real prior page.
+      Requires the new "webNavigation" permission.
+
+P58a/P58b. [DROPPED] Overlay-anchor DOM detection + capture-phase click
+      canceling — deemed unnecessary once P58c/P62's reactive approach
+      was confirmed to cover the actual reported case; P58b's false-
+      positive blast radius (blocking the user's own navigation) was the
+      main reason not to build it speculatively.
+
+P60. [SHIPPED, Round 17 follow-up] Close-the-tab fallback for a hijack
+     with no legitimate prior page (new tab, or only 'about:blank' seen);
+     broadened diagnostic logging to every frame.
+
+P62. [SHIPPED, Round 17 follow-up] Broadened the trigger from
+     "client_redirect only" to "client_redirect OR server_redirect." Kept
+     SOME qualifier requirement (not matching any 'link' navigation
+     outright) so a plain link click straight to a URL with no redirect
+     at all — where the destination was already visible — is left alone,
+     an intentional choice this extension has no business overriding.
+     Known, accepted residual trade-off: an intentional click on a
+     visible "sponsored" link routed through an affiliate tracking
+     redirect to a gambling-pattern domain would also get reverted/
+     closed — webNavigation's metadata can't distinguish that from a
+     hijack.
+
+Scope-expansion question (raised by the user, not a proposal): should
+this become a general anti-hijack/anti-dark-pattern feature, not
+gambling-specific — motivated by testing that Cốc Cốc (a major Vietnamese
+browser) doesn't block this redirect at all? Assessment: reasonable in
+spirit, but `matchesGamblingPattern` is doing most of the "is this
+actually malicious" work here — going general loses that filter, since
+most redirect-shaped navigations (OAuth, payment gateways, share flows)
+are completely legitimate. Would need a genuinely different signal (the
+overlay CLICK itself — an oversized/invisible full-viewport element
+intercepting an unrelated click — rather than judging by destination).
+Recommended treating this as a distinct future feature with its own
+design pass, not blending into the current mechanism. User's decision:
+leave it for later.
+
+Remaining known risk: the diagnostic logging added to narrow this down is
+still TEMPORARY (should be removed once fully confirmed); no capture yet
+has shown the revert/close branch ITSELF firing on a real hijack (only
+that the trigger condition matches as expected).
+
+Root cause DD: "if a page has a gambling ad, it's probably NOT a gambling
+site — skip classifying it" (user's own idea, explicitly flagged uncertain)
+========================================================================
+
+Assessment: recommended AGAINST implementing as stated. The underlying
+observation (gambling operators rarely advertise a different brand on
+their own pages) is plausible, but two concerns: (1) it inverts risk in
+exactly the wrong direction — the actual gambling operator's own site is
+the single most important thing this extension should flag, and if it
+incidentally carries ANY matching ad (a generic ad network snippet, a
+sister-product cross-promotion), this rule would skip classifying its
+text entirely — a false-negative blind spot on the highest-value target;
+(2) extractAdSignals() never verifies the detected ad points OFF-DOMAIN
+— there's no check that it's a genuine third-party placement vs. the
+site's own self-promotional banner using the same brand-suffix
+vocabulary.
+
+P59. [SHIPPED, Round 17 — the safer alternative, adopted in place of
+     skipping classification] decideFlag() tags each qualifying hit by
+     source ('text' vs 'ad'); the returned flag carries an `adOnly`
+     boolean (true only when NONE of the qualifying hits are text-
+     sourced). renderBadge() shows "gambling-related ad detected — this
+     page itself may not be a gambling site" instead of the normal label
+     wording when adOnly. Any page with even one qualifying text hit
+     keeps the normal wording. Text classification itself is unaffected —
+     still runs on every page regardless of ad signals.
+
+Root cause EE: the ad-rescan MutationObserver only ever watched node
+insertions, not attribute changes — an ad becoming identifiable AFTER
+insertion could sit undetected indefinitely
+========================================================================
+
+The cm88 banner, reported again with more precise timing: injected <1s
+later than other (instantly-removed) ads, but took 17-20s to actually be
+deleted — too large a gap for either the P57 fast path or the P54
+debounced rescan unless the element wasn't identifiable AT insertion
+time. watchForLateAds()'s observer only watched `childList`, never
+`attributes`. If an ad is inserted as a bare placeholder (a common lazy-
+load pattern) and only gets its real src/alt populated moments later, the
+observer never re-fires for that change — it would only get swept up
+whenever some UNRELATED childList mutation elsewhere happened to trigger
+the next rescan, by coincidence.
+
+P61. [SHIPPED, Round 17 follow-up] Added `attributes: true` with
+     `attributeFilter` on the exact attributes the qualification logic
+     reads (src/alt/title/width/height/class/id); extended the fast path
+     to handle `mutation.type === 'attributes'` on `mutation.target`
+     directly.
+
+Root cause FF: the cm88 banner STILL took 17-20s to disappear even after
+P61 — RESOLVED: this extension was never responsible for it
+========================================================================
+
+User confirmed NO removal log appeared in the page's own console before
+or at the moment the persisting banner disappeared — this extension is
+NOT responsible for its disappearance (the "ad network rotates it out on
+its own schedule" theory was correct). A second clue: an img with the
+IDENTICAL alt/src WAS logged as removed, but with a much SHORTER
+attribute set than the persisting one (which additionally carried
+loading="lazy", data-nimg="1", a Tailwind class, style="color:
+transparent" — unmistakably a Next.js Image component). Two elements,
+identical content, different fingerprints, only one ever removed: the
+likely explanation is a DUPLICATE DOM insertion — a lightweight preload/
+cache-warming `<img>` caught easily, and a SEPARATE, later, fully-styled
+render this extension's scan never reaches at all. Reframed this from a
+TIMING bug to a DETECTION-COVERAGE bug — see root cause GG.
+
+P64. Deprioritized (not the leading explanation once GG below emerged) —
+     if the banner truly lives inside an <iframe> the content script
+     never reaches, `"all_frames": true` would be the fix, but that
+     would run the FULL script (including NLI classification) in every
+     iframe on every page — a real scope/performance trade-off, not a
+     quick flip.
+
+Root cause GG: EXCLUDED_ANCESTOR_SELECTOR — designed for TEXT extraction
+— is reused verbatim for AD-IMAGE detection, likely excluding real ad
+placements wholesale; plus a confirmed regex gap for ads with no brand
+name anywhere
+========================================================================
+
+Three more still-undetected images, including one with class="ads-
+banner" id="img-_preload-ads-1" and no alt text at all. Checked "haywin"
+by hand against fully-current code: it should ALREADY qualify as a
+direct match via two independent signal paths — so its continued
+non-removal (and the persisting cm88 banner from FF) pointed at
+`extractAdSignals()`'s candidate collection never reaching these
+elements at all. Found: `EXCLUDED_ANCESTOR_SELECTOR`
+('nav, header, footer, button, aside, [role="button"]') was designed
+(per its own comment) for TEXT classification — but reused unchanged for
+ad-image detection too. Sidebar/header/footer ad placements, or ads
+wrapped in a clickable `<button>`-like container, are extremely common —
+all silently excluded from ad scanning regardless of pattern-matching
+quality.
+
+Separately, CONFIRMED by pure regex analysis (no DOM access needed): the
+"ads-banner"/"img-_preload-ads-1" element cannot qualify under ANY
+current path regardless of ancestor — no brand-name text anywhere means
+cdnMatch (despite genuinely being on a P51-matching CDN host) computes to
+false, since it's gated behind brandMatch (`brandMatch && src ?
+hasSuspiciousImageCdnHost(src) : false`). There's no "suspicious CDN +
+generic marker, no brand name" qualifying path at all.
+
+Proposals
+----------
+P66. [SHIPPED, user's explicit choice] Ad-image detection gets its own,
+     more permissive ancestor selector: `AD_EXCLUDED_ANCESTOR_SELECTOR =
+     'nav'` — still excludes real site navigation, no longer excludes
+     aside/header/footer/button-wrapped content. `[role="button"]` folded
+     in with the literal `<button>` tag it's the ARIA equivalent of.
+     Text extraction's original selector is untouched.
+
+P67. [DEPRIORITIZED, not implemented] "Suspicious CDN + generic marker,
+     no brand required" qualifying path — superseded in practice by P68:
+     the motivating example turned out to carry a brand signal on its
+     WRAPPING ANCHOR instead, once its full structure was seen. Left open
+     in case a future example genuinely has no brand signal anywhere
+     (img OR wrapping anchor). The false-positive concern (the CDN host
+     is generic, non-gambling-specific) still applies if revisited.
+
+P68. [SHIPPED] User's own discovery — a real ad's full structure:
+       <a class="ads-banner" href="https://uk88chinhhang.com/animevietsubapp-popup">
+         <img class="ads-banner" src="https://lh3.googleusercontent.com/...=s0">
+       </a>
+     The <img> carries no brand signal at all; the WRAPPING ANCHOR's
+     href does ("uk88" + a "-popup" path segment). evaluateAdCandidate()
+     now folds the nearest ancestor `<a>`'s href/id/class into the
+     candidate's haystack (a no-op when unwrapped). This alone was
+     verified NOT sufficient by hand and with a throwaway regex test:
+     AD_BRAND_PATTERN does not actually match "uk88chinhhang.com" — \b
+     treats letters and digits as the SAME "word" character class, so the
+     pattern's trailing \b fails wherever a brand+suffix token is glued
+     directly onto more text with no separator ("uk88" immediately
+     followed by "chinhhang," not a space) — plausibly a deliberate
+     evasion technique (padding a brand token with filler text
+     specifically defeats naive \b matching), not a coincidence. Fixed
+     with a SECOND, narrower pattern (same alternation, trailing \b
+     dropped) tested ONLY against the wrapping anchor's parsed hostname —
+     safe there specifically because a hostname label is one continuous
+     token by nature, unlike flowing text elsewhere (dropping the
+     boundary there would cause real false positives, e.g. "the reviews
+     are better" matching "review"+"bet"). Confirmed by hand this
+     qualifies the example via (brandMatch && pathMatch). Very likely
+     ALSO retroactively fixes the earlier "img-_preload-ads-1" report
+     (same id-naming template, "-ads-1" vs "-ads-2"), though its own href
+     was never directly seen. Residual, accepted trade-off consistent
+     with prior similar decisions: a coincidental brand-like hostname
+     prefix on an unrelated site could now false-positive too.
+
+Root cause HH: deleting the ad creative alone left an empty but still
+fully-blocking full-viewport popup overlay behind
+========================================================================
+
+Same ad family as GG's P68 fix, fuller structure this time: a
+`<div id="_preload-ads-1" style="...position: fixed; width: 100vw;
+height: 100vh; z-index: 99984; background-color: rgba(0,0,0,0.5)...">`
+wraps the `<a>`/`<img>` plus a close (×) button. After the `<img>` was
+removed (P68 working as intended), this dimmed, full-viewport backdrop
+was still sitting on the page, still blocking interaction with
+everything underneath — it never carried any ad signal of its own, so it
+was never going to qualify on its own merits. User explicitly flagged
+this as low-priority/skippable if risky.
+
+P69. [SHIPPED — narrowest version of the signal judged safe enough to
+     ship rather than skip] Walk up from a removed element's ancestors
+     (capped at depth 6) for one whose OWN inline style (not
+     getComputedStyle, which could pick up unrelated page-wide CSS) has
+     `position: fixed` AND both width/height pinned to the full viewport
+     (100vw|100% / 100vh|100%) — deliberately the narrowest signal that
+     still matches the reported structure; weaker signals considered and
+     rejected (z-index alone: legitimate sticky headers use it
+     constantly; "modal"/"popup" in a class name: too easy to
+     coincidentally match real site UI). If found, removes THAT ancestor
+     instead of just the original element. Residual risk, explicitly
+     accepted: a false-positive ad match sitting inside a LEGITIMATE
+     full-viewport overlay (a real cookie-consent banner, an age gate)
+     would now take that whole overlay with it too — judged acceptable
+     given how rare the exact style combination is on genuine site UI,
+     and that upstream ad qualification already requires independent
+     corroborating signals before reaching this point at all.
+
+Known unresolved risks and priorities (as of the last update)
+-------------------------------------------------------------
+- Nothing in this document has been run against an automated test suite
+  or a labeled dataset — every threshold/margin/cap is a reasoned
+  starting value. See changes.txt's "Not yet verified" section for the
+  specific, current list of what hasn't been confirmed against a real
+  page yet.
+- P48's cluster inference (root cause V/Y) remains the single largest
+  false-positive blast radius in the extension, even after P52/P53's
+  tightening — a wrong brand-pattern match can still cascade to deleting
+  every image/iframe sharing a container, irreversibly (P49).
+- Root cause CC's redirect protection is confirmed working on a real
+  gambling redirect, but the TEMPORARY diagnostic logging is still in
+  place pending a capture that shows the revert/close branch itself
+  firing (not just the trigger condition matching).
+- Deferred, not forgotten: classification speed (P20-P23, deliberately
+  excluded from every round at the user's request), model fine-tuning
+  (P6), the ad-vs-social-casino label-trust gap (P11), general (non-
+  gambling-specific) anti-hijack protection (raised under root cause CC,
+  left for later at the user's request).

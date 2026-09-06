@@ -3,7 +3,7 @@
   "name": "Digital Risk Awareness — MVP Shell",
   "version": "0.1.0",
   "description": "MVP shell: detects gambling ads and social casino content using a local, multilingual zero-shot classifier. No network calls except the one-time model download; nothing leaves the device.",
-  "permissions": ["storage", "offscreen"],
+  "permissions": ["storage", "offscreen", "webNavigation"],
   "host_permissions": ["<all_urls>"],
   "action": {
     "default_popup": "popup.html",

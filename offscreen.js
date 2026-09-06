@@ -1,13 +1,21 @@
 // offscreen.js — translation + classification.
 //
-// Translation now prefers Chrome's built-in, on-device Translator API
-// (plus LanguageDetector to figure out each segment's source language),
-// since it needs no extra model download of our own and should translate
-// Vietnamese noticeably better than the small OPUS-MT model we tried
-// first. That local model (Xenova/opus-mt-mul-en) is kept as an automatic
-// fallback for Chrome versions where the built-in API isn't available —
-// only loaded if actually needed, so it costs nothing when the built-in
-// API works.
+// Translation uses ONLY Chrome's built-in, on-device Translator API (plus
+// LanguageDetector to figure out each segment's source language). A small
+// local fallback model (Xenova/opus-mt-mul-en) used to sit behind this as
+// an automatic fallback for browsers where the built-in API isn't
+// available or a language isn't downloaded yet — removed (improvements.txt
+// root cause O / P38) at the user's explicit request: it added real weight
+// (a whole second ML model bundle) for a fallback that was always going
+// to be lower quality anyway, and quietly masked the "you need to enable
+// on-device translation" problem instead of surfacing it. Now: if a
+// segment needs translation and the built-in API can't do it right now
+// (not present on this Chrome, or its model isn't downloaded), that
+// segment is skipped rather than fed to the English-only classifier
+// untranslated or through a worse translator — see translateIfNeeded()
+// and the untranslatableCount this file reports back to content.js, which
+// surfaces it prominently (badge text + the toolbar icon's own badge, set
+// by background.js) rather than silently degrading.
 //
 // Availability of self.Translator / self.LanguageDetector varies by
 // Chrome version and rollout stage. Everything below feature-detects
@@ -21,7 +29,6 @@ env.allowLocalModels = false;
 env.backends.onnx.wasm.wasmPaths = chrome.runtime.getURL('libs/ort-wasm/');
 
 const CLASSIFIER_MODEL_ID = 'Xenova/bart-large-mnli'; // well-calibrated English-only zero-shot model
-const LOCAL_TRANSLATION_MODEL_ID = 'Xenova/opus-mt-mul-en'; // fallback only
 // NEUTRAL_LABEL must stay in sync with the copy hardcoded in content.js —
 // that's how content.js knows which of the returned labels to exclude when
 // picking a "top" gambling label, and how it looks up this label's own
@@ -46,6 +53,99 @@ const CANDIDATE_LABELS = [
   'a social casino or free-coin casino-style game',
   NEUTRAL_LABEL
 ];
+
+// Must match MIN_SEGMENT_WORDS in content.js (improvements.txt P30) — that
+// filter only sees PRE-translation length; a short non-English phrase can
+// translate down to fewer words than this (e.g. "9th floor twist," 3
+// words post-translation, translationPath: "builtin" — the original was
+// presumably longer before translation shrank it). Used below as the
+// final "still too short even after pooling" floor, not as a standalone
+// check on its own — see poolShortSegments().
+const MIN_POST_TRANSLATION_WORDS = 4;
+// Segments below this are eligible to be pooled with their neighbors
+// (improvements.txt P31) — deliberately higher than
+// MIN_POST_TRANSLATION_WORDS: this targets root cause A's broader
+// "unreliable, not just literally below the floor" range, per the user's
+// own suggested 6-8 word starting point (picked the upper end).
+const SHORT_SEGMENT_WORD_THRESHOLD = 8;
+// Total word cap for a pooled segment — explicit placeholder pending real
+// research into bart-large-mnli/MultiNLI's typical training premise
+// length (see improvements.txt P31), not derived from that research yet.
+// This project's own empirical data so far is a mixed signal (clean
+// margins observed around 28-36 words, but root cause M shows even
+// 15-25-word text isn't uniformly reliable either) — 40 is a reasonable
+// starting point between those, not a settled value.
+const MAX_POOLED_SEGMENT_WORDS = 40;
+
+function wordCount(text) {
+  return text.split(/\s+/).filter(Boolean).length;
+}
+
+// A pooled segment's translationPath: 'builtin' if ANY of its parts was
+// actually translated, else 'none' (every part was already English).
+// Simpler than the old worst-of-several-paths ranking this used to need —
+// now that the local-model/degenerate-fallback paths ('local', 'original')
+// can no longer occur among classified results at all (untranslatable
+// segments are skipped entirely — see translateIfNeeded()), there's no
+// "worse" path left to rank against 'builtin'/'none'.
+function pooledTranslationPath(paths) {
+  return paths.includes('builtin') ? 'builtin' : 'none';
+}
+
+// Pools adjacent short (post-translation) segments together up to
+// MAX_POOLED_SEGMENT_WORDS instead of classifying each alone or dropping
+// them outright (improvements.txt P31/P32). Runs POST-translation —
+// unlike content.js's own P10/P12 heading/paragraph merges, which run
+// pre-translation on the original page text — specifically because
+// translation itself can shrink word count below the reliable range (root
+// cause L); a segment already long enough pre-translation can still need
+// pooling once translated. `translated` is [{ text, path }] in the same
+// order segments arrived in (extractSegments()'s output order — mostly,
+// but not perfectly, DOM order; see changes.txt for the known caveat
+// about content.js's img-alt-text segments not being interleaved with the
+// heading/paragraph ones).
+function poolShortSegments(translated) {
+  const pooled = [];
+  let bucket = null; // { texts: [], paths: [], words: number }
+
+  function flushBucket() {
+    if (!bucket) return;
+    if (bucket.words >= MIN_POST_TRANSLATION_WORDS) {
+      pooled.push({
+        text: bucket.texts.join(' '),
+        path: pooledTranslationPath(bucket.paths),
+        pooled: bucket.texts.length > 1
+      });
+    }
+    // else (P32): still under the hard floor even after pooling
+    // everything available to it (e.g. the last short segment on the
+    // page, with nothing left to pool with) — drop it, same as a plain
+    // post-translation word-count check would have.
+    bucket = null;
+  }
+
+  for (const item of translated) {
+    const words = wordCount(item.text);
+    if (words >= SHORT_SEGMENT_WORD_THRESHOLD) {
+      // Long enough to stand alone — flush whatever was mid-pool first,
+      // so a long segment never silently absorbs unrelated short ones
+      // around it, then push this one through unpooled.
+      flushBucket();
+      pooled.push({ text: item.text, path: item.path, pooled: false });
+      continue;
+    }
+    if (!bucket) bucket = { texts: [], paths: [], words: 0 };
+    if (bucket.texts.length > 0 && bucket.words + words > MAX_POOLED_SEGMENT_WORDS) {
+      flushBucket();
+      bucket = { texts: [], paths: [], words: 0 };
+    }
+    bucket.texts.push(item.text);
+    bucket.paths.push(item.path);
+    bucket.words += words;
+  }
+  flushBucket();
+  return pooled;
+}
 
 function makeProgressLogger(label) {
   const lastLoggedPct = {};
@@ -84,7 +184,7 @@ function getClassifier() {
   return classifierPromise;
 }
 
-// ---------- Chrome built-in Translator / LanguageDetector (preferred) ----------
+// ---------- Chrome built-in Translator / LanguageDetector ----------
 
 function hasBuiltInTranslationApis() {
   return typeof self.Translator !== 'undefined' && typeof self.LanguageDetector !== 'undefined';
@@ -99,7 +199,9 @@ function hasBuiltInTranslationApis() {
 // available here too, immediately. This just needs to know WHAT to
 // download: whenever getLanguageDetector()/getChromeTranslator() below hit
 // the no-gesture wall, they record what was needed so the popup can list
-// it and offer a one-click fix.
+// it and offer a one-click fix — and background.js also lights up the
+// toolbar icon's own badge from that same record (improvements.txt root
+// cause O / P37), so the notification isn't only visible on-page.
 //
 // That recording does NOT happen via chrome.storage.local directly from
 // here: offscreen documents turn out to have a much narrower extension-API
@@ -225,16 +327,35 @@ function isDegenerateTranslation(original, translated) {
 }
 
 // Each translation path returns { text, path } instead of just text — path
-// is a confidence signal content.js surfaces on the badge (improvements.txt
-// P13a): 'none' (already English, nothing to translate), 'builtin' (Chrome's
-// on-device API — the trusted path), 'local' (small opus-mt fallback model —
-// documented as lower quality, and shown to sometimes produce
-// length-preserving but semantically garbled output), or 'original' (every
-// translation attempt failed/looked degenerate; still non-English text was
-// classified as-is).
+// is a confidence signal content.js reads (improvements.txt P13a): 'none'
+// (already English, nothing to translate) or 'builtin' (Chrome's on-device
+// API). translateIfNeeded() below returns { text: null, path: '...' }
+// instead when translation was needed but not possible — see there.
 async function translateWithBuiltInApi(text) {
-  const sourceLanguage = await detectLanguage(text);
-  if (sourceLanguage === 'en' || sourceLanguage === 'und') return { text, path: 'none' };
+  let sourceLanguage = await detectLanguage(text);
+  if (sourceLanguage === 'en' || sourceLanguage === 'und') {
+    // We only ever get here once translateIfNeeded's looksNonEnglish()
+    // pre-filter has already confirmed this text contains non-ASCII
+    // content (see that function's comment, improvements.txt P25) — so
+    // the detector's top guess being English/undetermined for the WHOLE
+    // string doesn't mean there's nothing to translate. It means a
+    // minority-language portion (e.g. a short Vietnamese prefix ahead of
+    // English list items: "Thể Loại:Slice of Life, School, Romance,
+    // Comedy," detected as English at 0.98 confidence) got outvoted by
+    // LanguageDetector.detect(), which only reports its single best guess
+    // for the entire segment (improvements.txt P24). This extension's
+    // first target audience is Vietnamese speakers (see changes.txt
+    // Round 9), so default the override to Vietnamese specifically
+    // rather than guessing further — considering the detector's full
+    // ranked candidate list instead of hardcoding 'vi' (improvements.txt
+    // P26) is the more general version of this fix, deferred as
+    // higher-effort/more speculative until this simpler override proves
+    // insufficient in practice.
+    console.log(
+      `[offscreen:translate] "${text.slice(0, 60)}" has non-ASCII content but top-detected as "${sourceLanguage}" — overriding source language to "vi"`
+    );
+    sourceLanguage = 'vi';
+  }
   const translator = await getChromeTranslator(sourceLanguage);
   const translated = await translator.translate(text);
   if (isDegenerateTranslation(text, translated)) {
@@ -246,65 +367,52 @@ async function translateWithBuiltInApi(text) {
   return { text: translated, path: 'builtin' };
 }
 
-// ---------- local model translator (fallback only) ----------
-
-let localTranslatorPromise = null;
-function getLocalTranslator() {
-  if (!localTranslatorPromise) {
-    console.log('[offscreen:local-translate] loading fallback translation model…');
-    localTranslatorPromise = pipeline('translation', LOCAL_TRANSLATION_MODEL_ID, {
-      dtype: 'q8',
-      // opus-mt-mul-en ties its encoder/decoder embedding weights
-      // (model.shared.weight). At the default 'all' optimization level,
-      // onnxruntime-web's graph optimizer rewrites that tied weight's
-      // DequantizeLinear+MatMul into a fused MatMulNBits op and expects a
-      // per-output scale tensor this q8 export doesn't carry, so session
-      // creation fails with "Missing required scale ... TransposeDQWeights
-      // ForMatMulNBits". Disabling graph optimization skips that fusion
-      // pass entirely, so the model loads as exported (a known
-      // transformers.js/onnxruntime-web interaction, not specific to this
-      // extension — see huggingface/transformers.js#1707).
-      session_options: { graphOptimizationLevel: 'disabled' },
-      progress_callback: makeProgressLogger('local-translate')
-    });
-  }
-  return localTranslatorPromise;
-}
+// Typographic punctuation that shows up constantly in ordinary English web
+// copy — smart quotes, em/en dashes, ellipsis, trademark/registered/
+// copyright symbols, non-breaking spaces, bullets — but says nothing
+// about the text's actual language. Treating any of these as "non-English"
+// was a real bug (improvements.txt root cause P / P40): a purely-English segment
+// like "Join the hottest online casino today and claim your $500 wel[come
+// bonus...]" got misdetected as needing translation purely because of one
+// of these characters somewhere past this log line's 60-char preview, and
+// then had its source language forcibly overridden to Vietnamese
+// (translateWithBuiltInApi's override above) — feeding genuinely English
+// ad copy through a vi->en translator for no reason, which can degrade or
+// garble text that didn't need translating at all. Stripped out before the
+// actual non-ASCII test, so only real non-Latin/diacritic content counts.
+const NON_LANGUAGE_PUNCTUATION = /[‘’“”–—…™®© •·]/g;
 
 function looksNonEnglish(text) {
-  return /[^\x00-\x7F]/.test(text);
-}
-
-async function translateWithLocalModel(text) {
-  if (!looksNonEnglish(text)) return { text, path: 'none' };
-  const translator = await getLocalTranslator();
-  const output = await translator(text);
-  const translated = output && output[0] && output[0].translation_text;
-  if (!isDegenerateTranslation(text, translated)) {
-    console.log(`[offscreen:local-translate] "${text}" -> "${translated}"`);
-    return { text: translated, path: 'local' };
-  }
-  console.warn('[offscreen:local-translate] returned empty/degenerate output, using original text');
-  return { text, path: 'original' };
+  return /[^\x00-\x7F]/.test(text.replace(NON_LANGUAGE_PUNCTUATION, ''));
 }
 
 // ---------- orchestrator ----------
 
+// Returns { text, path }. text is null when translation was needed but
+// isn't currently possible — the caller (the message handler below) skips
+// that segment entirely (doesn't classify it untranslated, doesn't fall
+// back to a worse local model — see this file's top-of-file comment,
+// improvements.txt root cause O) and counts it toward untranslatableCount,
+// which content.js surfaces to the user.
 async function translateIfNeeded(text) {
-  if (hasBuiltInTranslationApis()) {
-    try {
-      return await translateWithBuiltInApi(text);
-    } catch (err) {
-      console.warn('[offscreen] built-in Translator API failed, falling back to local model:', err);
-    }
-  } else {
-    console.log('[offscreen] built-in Translator/LanguageDetector API not present on this Chrome — using local model fallback');
+  // Shared pre-filter (improvements.txt P25): skip language detection AND
+  // translation entirely for pure-ASCII text.
+  if (!looksNonEnglish(text)) return { text, path: 'none' };
+
+  if (!hasBuiltInTranslationApis()) {
+    console.warn(
+      '[offscreen] built-in Translator/LanguageDetector API not present on this Chrome — cannot translate this segment, skipping it'
+    );
+    return { text: null, path: 'unsupported' };
   }
   try {
-    return await translateWithLocalModel(text);
+    return await translateWithBuiltInApi(text);
   } catch (err) {
-    console.warn('[offscreen] local model translation also failed, classifying original text:', err);
-    return { text, path: 'original' };
+    console.warn(
+      '[offscreen] built-in translation unavailable (model not downloaded yet, or a runtime error) — skipping this segment:',
+      err
+    );
+    return { text: null, path: 'unavailable' };
   }
 }
 
@@ -317,25 +425,52 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     try {
       const segments = (message.payload && message.payload.segments) || [];
       if (segments.length === 0) {
-        sendResponse({ ok: true, results: [] });
+        sendResponse({ ok: true, results: [], untranslatableCount: 0 });
         return;
       }
 
       const classifier = await getClassifier();
       console.log(`[offscreen] classifying ${segments.length} segment(s)…`);
-      const results = [];
+
+      const translated = [];
+      let untranslatableCount = 0;
       for (const raw of segments) {
         const original = (raw || '').slice(0, 500);
         if (!original.trim()) continue;
-        const { text: textForClassification, path: translationPath } = await translateIfNeeded(original);
+        const { text, path } = await translateIfNeeded(original);
+        if (text === null) {
+          untranslatableCount++;
+          continue;
+        }
+        translated.push({ text, path });
+      }
+      if (untranslatableCount > 0) {
+        console.log(
+          `[offscreen] ${untranslatableCount} segment(s) needed translation but the built-in API couldn't provide it — skipped, not classified`
+        );
+      }
+
+      // P31/P32: pool short (post-translation) segments together, or drop
+      // them if pooling still leaves them under the hard floor — see
+      // poolShortSegments()'s own comment.
+      const pooled = poolShortSegments(translated);
+      if (pooled.length !== translated.length) {
+        console.log(
+          `[offscreen] pooled/dropped short segments: ${translated.length} translated -> ${pooled.length} to classify`
+        );
+      }
+
+      const results = [];
+      for (const item of pooled) {
         // multi_label: true — see the NEUTRAL_LABEL comment above for why
         // this isn't multi_label: false despite there being 3 labels now.
-        const r = await classifier(textForClassification, CANDIDATE_LABELS, { multi_label: true });
-        r.translationPath = translationPath; // P13a — read by content.js as a confidence signal
+        const r = await classifier(item.text, CANDIDATE_LABELS, { multi_label: true });
+        r.translationPath = item.path; // P13a — read by content.js as a confidence signal
+        if (item.pooled) r.pooled = true; // P31 — read by content.js as a second, distinct confidence caveat
         results.push(r);
       }
       console.log('[offscreen] segment results:', results);
-      sendResponse({ ok: true, results });
+      sendResponse({ ok: true, results, untranslatableCount });
     } catch (err) {
       console.error('[offscreen] classification error:', err);
       sendResponse({ ok: false, error: String(err) });
