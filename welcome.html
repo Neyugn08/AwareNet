@@ -1,0 +1,75 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Digital Risk Awareness</title>
+    <style>
+      body {
+        font: 14px system-ui, sans-serif;
+        max-width: 420px;
+        margin: 60px auto 0;
+        padding: 0 20px;
+        color: #1f2937;
+        text-align: center;
+      }
+      h1 {
+        font-size: 18px;
+        margin: 0 0 18px;
+      }
+      .choices {
+        display: flex;
+        gap: 12px;
+        justify-content: center;
+        margin-bottom: 14px;
+      }
+      button {
+        flex: 1;
+        padding: 16px 10px;
+        font-size: 14px;
+        border: 1px solid #d1d5db;
+        border-radius: 8px;
+        background: #fff;
+        cursor: pointer;
+      }
+      button:hover {
+        border-color: #2563eb;
+        background: #eff6ff;
+      }
+      .flag {
+        display: block;
+        font-size: 28px;
+        margin-bottom: 6px;
+      }
+      #hint {
+        font-size: 12px;
+        color: #6b7280;
+        line-height: 1.5;
+      }
+      #afterChoice {
+        margin-top: 10px;
+        font-size: 13px;
+        color: #166534;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Choose your language / Chọn ngôn ngữ</h1>
+    <div class="choices">
+      <button id="chooseVi" type="button">
+        <span class="flag">🇻🇳</span>
+        <span>Tiếng Việt</span>
+      </button>
+      <button id="chooseEn" type="button">
+        <span class="flag">🇬🇧</span>
+        <span>English</span>
+      </button>
+    </div>
+    <p id="hint">
+      Áp dụng cho biểu tượng cảnh báo và cửa sổ bật lên của tiện ích.<br />
+      Applies to the extension's warning badges and popup.
+    </p>
+    <div id="afterChoice" hidden></div>
+    <script src="i18n.js"></script>
+    <script src="welcome.js"></script>
+  </body>
+</html>

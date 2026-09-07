@@ -25,7 +25,14 @@ const EXCLUDED_ANCESTOR_SELECTOR = 'nav, header, footer, button, aside, [role="b
 // [role="button"] folded in with the literal <button> tag it's the ARIA
 // equivalent of — same "clickable wrapper" category the user was
 // addressing, so no longer excluded here either.
-const AD_EXCLUDED_ANCESTOR_SELECTOR = 'nav';
+// P76: also excludes anything under an overlay hideOverlayElement() has
+// already hidden (marked via [data-risk-ext-hidden]) — since P76 hides
+// rather than deletes, a hidden overlay's contents would otherwise keep
+// re-qualifying as "found" on every subsequent scan (they're still
+// `.isConnected`, just invisible), spamming the console with repeat
+// "removed" log lines and redoing the same hide() call forever for up to
+// the 2-minute observer lifetime, for something already handled.
+const AD_EXCLUDED_ANCESTOR_SELECTOR = 'nav, [data-risk-ext-hidden]';
 
 function isSubstantial(text) {
   return text.split(/\s+/).filter(Boolean).length >= MIN_SEGMENT_WORDS;
@@ -204,8 +211,7 @@ function extractLeafTextSegments() {
 const NEUTRAL_LABEL = 'general content unrelated to gambling or casino games';
 // Must match CANDIDATE_LABELS[0] in offscreen.js — used by
 // extractAdSignals() below (improvements.txt P16) to label its own
-// non-NLI, pattern-matched detections under the same bucket decideFlag()
-// already tracks for real classifier results.
+// non-NLI, pattern-matched detections shown via decideAdFlag() (P73).
 const GAMBLING_AD_LABEL = 'an advertisement or promotion for online gambling';
 // Placeholder, not tuned against a real labeled test set — see
 // improvements.txt. Calibrated for multi_label: true's independent
@@ -345,11 +351,15 @@ const GENERIC_AD_MARKERS =
 // div/ins are scanned only to find ad-slot CONTAINERS among what could be
 // thousands of ordinary divs on a complex page.
 const AD_SLOT_SCAN_ELEMENT_CAP = 3000;
+// Same rationale as AD_SLOT_SCAN_ELEMENT_CAP, applied to
+// findBareOverlayAdAnchors()' full-document <a href> scan (P74) — bounds
+// worst-case cost on a link-heavy page.
+const BARE_ANCHOR_SCAN_ELEMENT_CAP = 3000;
 // Confidence assigned to a qualifying ad match — not a model score
 // (there's no NLI involved in this path at all), just a fixed value
-// comfortably above HIGH_CONFIDENCE_THRESHOLD so decideFlag()'s existing
-// "one high-confidence hit is enough to flag alone" rule applies to it
-// the same way it does to a real classifier result.
+// comfortably above HIGH_CONFIDENCE_THRESHOLD so a single ad signal
+// already qualifies decideAdFlag() (P73) on its own, same as a real
+// high-confidence classifier result would for decideTextFlag().
 const AD_MATCH_CONFIDENCE = 0.9;
 
 // Weak, corroborating-only signal (improvements.txt P17): standard IAB
@@ -482,6 +492,192 @@ function findEnclosingOverlay(el) {
   return null;
 }
 
+// P74 (root cause LL): a real reported popup used Tailwind utility
+// CLASSES (`fixed inset-0`) for its full-viewport backdrop, not inline
+// style — invisible to looksLikeFullViewportOverlay() above, which reads
+// inline style ONLY (deliberately, per its own comment: that check walks
+// up from an ALREADY-qualifying ad element with no other corroboration,
+// so it avoids getComputedStyle to limit false positives from unrelated
+// page-wide CSS). findBareOverlayAdAnchors() below is different: it only
+// ever reaches this point via an anchor that ALREADY independently
+// qualifies on its own href/rel signals, so accepting a computed-style
+// match here carries much less false-positive risk.
+//
+// P75 (root cause LL follow-up): the FIRST version of this check used
+// ONLY getBoundingClientRect() — a real follow-up report showed the same
+// popup's overlay STILL wasn't removed, with the log confirming its
+// bare <a> WAS found and deleted, but with no "full-viewport overlay"
+// wording — findEnclosingOverlayLoose() had returned null. Root cause:
+// getBoundingClientRect() reports the element's CURRENT PAINTED/
+// TRANSFORMED bounds, not its layout box — a popup shown via a CSS
+// enter transition (opacity/scale, extremely common for these) can be
+// scanned mid-animation, when its rendered size is genuinely smaller
+// than the viewport even though `inset:0` already pins its LAYOUT box
+// to the full viewport. Fixed by checking computed top/right/bottom/left
+// (all resolving to 0, i.e. `inset: 0`) FIRST — a transform/scale
+// transition does not change these box-model values at all, only how
+// the box is painted — falling back to explicit 100vw/100% width/height,
+// and only then to getBoundingClientRect() as a last resort for
+// positioning techniques neither of the above would catch.
+function looksLikeFullViewportOverlayComputed(el) {
+  const style = getComputedStyle(el);
+  if (style.position !== 'fixed') return false;
+  const insetsAllZero =
+    parseFloat(style.top) === 0 &&
+    parseFloat(style.right) === 0 &&
+    parseFloat(style.bottom) === 0 &&
+    parseFloat(style.left) === 0;
+  if (insetsAllZero) return true;
+  const fullWidth = style.width === '100vw' || style.width === '100%';
+  const fullHeight = style.height === '100vh' || style.height === '100%';
+  if (fullWidth && fullHeight) return true;
+  const rect = el.getBoundingClientRect();
+  return rect.width >= window.innerWidth - 2 && rect.height >= window.innerHeight - 2;
+}
+function findEnclosingOverlayLoose(el) {
+  let node = el.parentElement;
+  let depth = 0;
+  while (node && depth < OVERLAY_SEARCH_MAX_DEPTH) {
+    if (looksLikeFullViewportOverlay(node) || looksLikeFullViewportOverlayComputed(node)) return node;
+    node = node.parentElement;
+    depth++;
+  }
+  return null;
+}
+
+// P74 (root cause LL): a real reported ad had NO <img>/<iframe> at all —
+// just a bare, empty <a target="_blank" rel="sponsored" href="https://
+// yo88chinhhang.com/reposecx-popup"></a> filling a full-viewport overlay,
+// with a "close ad" button as its only sibling content. extractAdSignals()
+// only ever scans img/iframe/ad-slot-div candidates, so a click-trap
+// anchor with no image creative was invisible to it entirely — and since
+// nothing was ever REMOVED for this popup, P69's overlay walk-up (which
+// only ever runs FROM an already-removed element) never got a starting
+// point either. Requires the anchor to be structurally bare (no children,
+// no text — a normal in-content sponsored link has visible content, this
+// pattern doesn't) AND to carry at least two independent ad signals on
+// its own href/rel, the same "never alone" philosophy evaluateAdCandidate()
+// already applies to images: a gambling-style brand token in the linked
+// hostname (AD_BRAND_PATTERN_HOSTNAME_PREFIX — no trailing \b, same
+// reasoning as P68) plus either an ad-path marker (AD_PATH_PATTERN) or an
+// explicit rel="sponsored" (the standard, unambiguous "this is a paid
+// link" marker Google's own guidelines call for).
+function findBareOverlayAdAnchors() {
+  const anchors = document.querySelectorAll('a[href]');
+  const found = [];
+  for (let i = 0; i < anchors.length && i < BARE_ANCHOR_SCAN_ELEMENT_CAP; i++) {
+    const a = anchors[i];
+    if (a.children.length > 0 || a.textContent.trim()) continue; // not a bare click-trap
+    if (a.closest(AD_EXCLUDED_ANCESTOR_SELECTOR)) continue;
+    const href = a.getAttribute('href') || '';
+    let hostname = '';
+    try {
+      hostname = new URL(href, location.href).hostname;
+    } catch {
+      continue;
+    }
+    const rel = (a.getAttribute('rel') || '').toLowerCase();
+    const brandMatch = AD_BRAND_PATTERN_HOSTNAME_PREFIX.test(hostname);
+    const pathMatch = AD_PATH_PATTERN.test(href);
+    const sponsoredMatch = rel.includes('sponsored');
+    if (!brandMatch || !(pathMatch || sponsoredMatch)) continue;
+
+    const overlay = findEnclosingOverlayLoose(a);
+    found.push({
+      element: overlay || a,
+      signal: {
+        label: GAMBLING_AD_LABEL,
+        sequence: `<a> href="${href.slice(0, 80)}" rel="${rel}" (bare click-trap anchor${
+          overlay ? ', full-viewport overlay' : ''
+        })`
+      }
+    });
+  }
+  return found;
+}
+
+// P75: removeAdElements()'s log used to assume every removed element was
+// image-like (alt/src) — true for the original <img>/<iframe>/ad-slot
+// candidates, but not for P74's bare <a> click-traps, which have neither
+// attribute and always logged as a blank, uninformative `<a> alt=""
+// src=""`. Describes each tag type by whichever attributes actually
+// identify it.
+function describeRemovedElement(el) {
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'a') {
+    return `<a> href="${(el.getAttribute('href') || '').slice(0, 80)}" rel="${(el.getAttribute('rel') || '').trim()}"`;
+  }
+  return `<${tag}> alt="${(el.getAttribute('alt') || '').trim()}" src="${(el.getAttribute('src') || '').slice(0, 80)}"`;
+}
+
+// P76 (root cause MM): removing a whole ANCESTOR SUBTREE (an overlay —
+// backdrop + nested divs + a close button, sometimes more) via .remove()
+// is a categorically bigger risk than removing one small leaf ad element.
+// A real report on a Next.js-built film site showed the SITE'S OWN bundle
+// throwing uncaught "insertBefore"/"removeChild" NotFoundError, and the
+// whole page going black, right after an overlay was removed. React (and
+// most SPA frameworks) keep their OWN virtual-DOM tree in sync with the
+// real DOM; deleting a node they still hold a reference to doesn't error
+// at the point of removal (our .remove() call succeeds fine) — it
+// corrupts the FRAMEWORK's bookkeeping, so the NEXT time it tries to
+// reconcile that part of the tree (a state update, a timer, anything),
+// its own native insertBefore/removeChild calls fail because the node
+// they expect is simply gone. A single leaf element (an <img>, an
+// <iframe>, a bare anchor) has been removed this way across many rounds
+// with no such failure ever reported — but an entire popup subtree,
+// plausibly wired into the framework's own event handlers/state/refs, is
+// a different risk category. So: HIDE the overlay (display:none — same
+// visual/functional result, page no longer blocked, nothing to click)
+// instead of physically detaching it. The framework still finds every
+// node exactly where it left it, just invisible, so its reconciler never
+// discovers anything missing. Leaf elements (no overlay found) are
+// unaffected — still deleted outright, matching P49's original design
+// intent (the user's explicit choice for THAT case), since only the
+// large-subtree-removal path has ever been implicated in this failure.
+// P79 (root cause MM follow-up 2): a real report showed a hidden overlay
+// resurfacing — the ONLY property that reverted was `display` (it came
+// back as `display: flex`); `pointer-events: none !important`, set in
+// the SAME call, was still intact. That split is the tell: the site's
+// own popup-timer script (the div carried `time-click-close`/
+// `time-click-image-to-hide` attributes, i.e. it manages its own show/
+// hide timing) did a plain `el.style.display = 'flex'` later. `!important`
+// on an INLINE style only wins a cascade fight against a DIFFERENT,
+// lower-priority rule — it does nothing to stop the exact same property
+// being reassigned outright in the exact same inline declaration; there's
+// no "cascade" within one declaration block, just an overwrite. The fix
+// is a real cascade-level defense: an injected STYLESHEET rule with
+// !important. Per the CSS cascade, ANY !important author declaration
+// (inline or stylesheet) outranks ANY non-important one — so a
+// stylesheet rule targeting [data-risk-ext-hidden] with !important beats
+// the site's later non-important inline `display: flex` regardless of
+// write order, something the inline-only approach structurally could not
+// do. Injected once (ensureHideStyleInjected(), idempotent) rather than
+// per element.
+const HIDE_STYLE_ELEMENT_ID = '__risk_ext_hide_style';
+function ensureHideStyleInjected() {
+  if (document.getElementById(HIDE_STYLE_ELEMENT_ID)) return;
+  const style = document.createElement('style');
+  style.id = HIDE_STYLE_ELEMENT_ID;
+  style.textContent =
+    '[data-risk-ext-hidden]{display:none !important;visibility:hidden !important;pointer-events:none !important;}';
+  (document.head || document.documentElement).appendChild(style);
+}
+
+function hideOverlayElement(el) {
+  ensureHideStyleInjected();
+  el.style.setProperty('display', 'none', 'important');
+  el.style.setProperty('pointer-events', 'none', 'important');
+  // Marks this subtree as already-handled — see AD_EXCLUDED_ANCESTOR_
+  // SELECTOR's own comment: without this, a hidden-but-still-connected
+  // overlay's contents would keep re-qualifying as "found" on every
+  // later scan for as long as the page's MutationObserver keeps running.
+  // Also the selector the injected stylesheet rule above targets, so
+  // setting it is what actually activates the robust, cascade-level hide
+  // — the inline setProperty() calls above are now a fast first line of
+  // defense, not the only one.
+  el.setAttribute('data-risk-ext-hidden', '1');
+}
+
 // improvements.txt P49 (root cause W): qualifying ad elements are deleted
 // outright (the user's explicit choice over a placeholder) — this is the
 // ONLY DOM-mutating behavior in the whole extension; every other
@@ -489,34 +685,61 @@ function findEnclosingOverlay(el) {
 // content. Scoped strictly to elements extractAdSignals() itself
 // identified (direct pattern matches and P48 cluster-inferred siblings)
 // — text-flagged segments from the NLI classifier are never touched.
+// P76: the overlay branch below hides rather than deletes — see
+// hideOverlayElement()'s own comment for why.
 function removeAdElements(elements) {
   const removed = [];
   for (const el of elements) {
     if (!el.isConnected) continue;
-    // P69: remove the enclosing full-viewport overlay INSTEAD of just
-    // the inner element when one is found — a single .remove() on the
-    // overlay already takes the original element with it (it's a
-    // descendant), so there's no separate removal step needed for el
-    // itself. If two qualifying elements share the same overlay, the
-    // second one's `el.isConnected` check above already returns false
-    // by the time this loop reaches it (the first iteration's
-    // target.remove() disconnects the whole subtree), so it's skipped
-    // without any duplicate-removal bookkeeping needed.
-    const overlay = findEnclosingOverlay(el);
-    const target = overlay || el;
+    // P69: act on the enclosing full-viewport overlay INSTEAD of just
+    // the inner element when one is found — hiding (P76) or removing the
+    // overlay already takes the original element with it visually/
+    // structurally (it's a descendant), so there's no separate step
+    // needed for el itself. If two qualifying elements share the same
+    // overlay, the second one's `el.isConnected` check above still
+    // returns true (P76 no longer detaches the subtree — it's still
+    // "connected", just hidden), so it would be found and hidden again
+    // here — harmless, hideOverlayElement() is idempotent.
+    //
+    // P77 (root cause MM follow-up): the crash P76 was meant to fix
+    // STILL happened afterward — traced to a gap in P76 itself, not a
+    // failure of the hide approach. findBareOverlayAdAnchors() (P74/P75)
+    // can already resolve ITS OWN target to the overlay div itself (not
+    // just the triggering anchor) when its computed-style check
+    // succeeds — so by the time such an overlay reaches THIS loop, `el`
+    // IS the overlay, not merely a descendant of one. The
+    // ancestor-only findEnclosingOverlay(el) call below only ever looks
+    // ABOVE el, so it never recognized el-itself-as-overlay, silently
+    // fell through to the leaf branch, and called el.remove() directly
+    // on the overlay — reintroducing the exact crash P76 was meant to
+    // prevent. Checking el itself first closes that gap; safe to check
+    // BOTH inline and computed style here (unlike the ancestor walk
+    // below, kept deliberately narrower/inline-only per P69's original
+    // reasoning) since this is the exact element about to be acted on,
+    // not a broad upward walk from it.
+    const selfIsOverlay = looksLikeFullViewportOverlay(el) || looksLikeFullViewportOverlayComputed(el);
+    const overlay = selfIsOverlay ? el : findEnclosingOverlay(el);
     if (overlay) {
-      removed.push(`<${target.tagName.toLowerCase()}> (full-viewport overlay wrapping a removed ad) id="${(target.id || '').trim()}"`);
-    } else {
-      removed.push(`<${el.tagName.toLowerCase()}> alt="${(el.getAttribute('alt') || '').trim()}" src="${(el.getAttribute('src') || '').slice(0, 80)}"`);
+      removed.push(
+        `<${overlay.tagName.toLowerCase()}> (full-viewport overlay wrapping a removed ad, HIDDEN not deleted — P76) id="${(overlay.id || '').trim()}"`
+      );
+      hideOverlayElement(overlay);
+      continue;
     }
-    target.remove();
+    // P75 (root cause LL follow-up): this log used to always read
+    // alt/src, which are attributes <img> carries — for a P74 bare
+    // <a> click-trap (no alt/src at all), that always printed a
+    // useless `<a> alt="" src=""`, reported as a "weird log" giving no
+    // hint of WHAT was actually removed. Tag-aware now.
+    removed.push(describeRemovedElement(el));
+    el.remove();
   }
   // Destructive action — always log what was actually removed, not just
   // that ad scanning happened, so a user who has the console open can
   // see exactly what disappeared and why (extractAdSignals()'s own log
   // shows counts/candidates; this shows the specific elements deleted).
   if (removed.length > 0) {
-    console.log(`[risk-ext] removed ${removed.length} gambling ad element(s):`, removed);
+    console.log(`[risk-ext] removed/hidden ${removed.length} gambling ad element(s):`, removed);
   }
 }
 
@@ -639,6 +862,17 @@ function extractAdSignals() {
     }
   }
 
+  // P74 (root cause LL): a separate candidate class with no image/iframe
+  // signal at all — see findBareOverlayAdAnchors()'s own comment. Merged
+  // in here so every caller of extractAdSignals() (the initial scan and
+  // the debounced rescan) picks these up automatically, same as any other
+  // ad signal, instead of needing a separate parallel code path.
+  for (const target of findBareOverlayAdAnchors()) {
+    if (qualifyingElements.has(target.element)) continue;
+    qualifyingElements.add(target.element);
+    signals.push(target.signal);
+  }
+
   // P27: this path was previously completely silent, in either outcome —
   // log to the SAME console content.js already writes response.results
   // to, so "found nothing at all" and "found ad slots, none gambling-
@@ -660,8 +894,8 @@ function aggregate(results) {
   // sentence should count on its own, even buried in an otherwise
   // unrelated page, rather than being averaged down by everything else.
   // Also records that same segment's own neutralScore (improvements.txt
-  // P35) — not for flag/no-flag decisions (that's decideFlag()'s job
-  // entirely), just so renderBadge() can tell a clean "no risk detected"
+  // P35) — not for flag/no-flag decisions (that's decideTextFlag()'s job
+  // entirely), just so renderBadges() can tell a clean "no risk detected"
   // apart from a borderline one when nothing flagged.
   const best = {};
   for (const r of results) {
@@ -671,7 +905,10 @@ function aggregate(results) {
       if (label === NEUTRAL_LABEL) return;
       const score = r.scores[i];
       if (!best[label] || score > best[label].score) {
-        best[label] = { score, sequence: r.sequence, neutralScore };
+        // pooled recorded per-entry (P70) so renderBadges() can tell whether
+        // THIS specific displayed score came from a pooled segment, instead
+        // of a page-wide pooledCount that could reference an unrelated one.
+        best[label] = { score, sequence: r.sequence, neutralScore, pooled: !!r.pooled };
       }
     });
   }
@@ -698,6 +935,27 @@ function segmentQualifies(score, sequence, neutralScore) {
   return GAMBLING_KEYWORDS.test(sequence);
 }
 
+// P73 (root cause KK): a page's CONTENT (what the text says) and its ADS
+// (what's being advertised ON it) are independent signals about
+// different things — decideFlag() used to pool BOTH into one array and
+// show only the single highest-scoring hit as "the" badge. A real report
+// showed exactly why that's misleading: an ad-heavy page's 5 gambling ad
+// banners were found and removed (logged), but the badge showed
+// "borderline — 85% (social casino...)" with no mention of the ads at
+// all — the page's weaker TEXT signal was all that got shown, silently
+// hiding a much stronger, already-acted-on AD detection. Split into two
+// independent decisions (this function for ads, decideTextFlag() below
+// for text); renderBadges() shows a badge for each that has something to
+// report, per the user's explicit request, instead of one badge picking
+// a single "winner" between two unrelated kinds of evidence.
+function decideAdFlag(imageSignals) {
+  if (!imageSignals || imageSignals.length === 0) return null;
+  // AD_MATCH_CONFIDENCE is always >= HIGH_CONFIDENCE_THRESHOLD by design
+  // (see its own comment) — a single ad signal already qualifies alone,
+  // no 2-signal corroboration requirement the way text needs below.
+  return { label: imageSignals[0].label, score: AD_MATCH_CONFIDENCE, sequence: imageSignals[0].sequence, source: 'ad' };
+}
+
 // Don't let one noisy segment decide the whole page: the page is only
 // flagged if at least two qualifying segments agree, unless a single
 // segment is confident enough on its own (>= HIGH_CONFIDENCE_THRESHOLD).
@@ -715,12 +973,9 @@ function segmentQualifies(score, sequence, neutralScore) {
 // still whichever one had the single highest qualifying score, per P11's
 // "don't trust the specific label beyond 'is this gambling-related'"
 // guidance — corroboration counting is generic-gambling now, the display
-// choice isn't. imageSignals (improvements.txt P16/P17) are non-NLI
-// corroborators from extractAdSignals() — merged into the same combined
-// pool so a pattern-matched ad image counts exactly like a real
-// classifier result (including being able to solo-flag, since
-// AD_MATCH_CONFIDENCE is set above HIGH_CONFIDENCE_THRESHOLD).
-function decideFlag(results, imageSignals = []) {
+// choice isn't. Scoped to TEXT results only (P73) — see decideAdFlag()
+// above for the independent ad-signal decision.
+function decideTextFlag(results) {
   const qualifying = [];
   for (const r of results) {
     if (!r) continue;
@@ -729,115 +984,162 @@ function decideFlag(results, imageSignals = []) {
       if (label === NEUTRAL_LABEL) return;
       const score = r.scores[i];
       if (!segmentQualifies(score, r.sequence, neutralScore)) return;
-      qualifying.push({ label, score, sequence: r.sequence, source: 'text' });
+      // pooled carried through (P70) so renderBadges() can gate the
+      // "combined from multiple short page fragments" caveat on whether
+      // the segment actually DISPLAYED was pooled, not just whether any
+      // pooled segment exists anywhere in the page's results.
+      qualifying.push({ label, score, sequence: r.sequence, pooled: !!r.pooled });
     });
-  }
-  for (const sig of imageSignals) {
-    qualifying.push({ label: sig.label, score: AD_MATCH_CONFIDENCE, sequence: sig.sequence, source: 'ad' });
   }
 
   const hasSoloConfidence = qualifying.some((s) => s.score >= HIGH_CONFIDENCE_THRESHOLD);
   if (qualifying.length < 2 && !hasSoloConfidence) return null;
 
   const top = qualifying.reduce((a, b) => (b.score > a.score ? b : a));
-  // improvements.txt root cause DD / P59: the user's own observation —
-  // gambling operator sites rarely advertise a DIFFERENT gambling brand
-  // on their own pages — is a reason to tell "this page HOSTS gambling-
-  // related ads" apart from "this page IS gambling content" in the
-  // badge, rather than the stronger (and riskier) idea of skipping text
-  // classification outright. A flag built ENTIRELY from ad-image
-  // signals, with zero corroborating text evidence, is exactly the case
-  // where the page itself is more likely to just be an ad-supported
-  // third party than the gambling site being advertised.
-  const hasTextEvidence = qualifying.some((q) => q.source === 'text');
-  return { ...top, adOnly: !hasTextEvidence };
+  return { ...top, source: 'text' };
 }
 
-function renderBadge(best, flag, pooledCount, untranslatableCount) {
-  const existing = document.getElementById('__risk_ext_badge');
-  if (existing) existing.remove();
+function badgePalette(kind) {
+  if (kind === 'flagged') return { background: '#fee2e2', color: '#991b1b', border: '#fca5a5' };
+  if (kind === 'borderline') return { background: '#fef3c7', color: '#92400e', border: '#fcd34d' };
+  return { background: '#dcfce7', color: '#166534', border: '#86efac' };
+}
 
-  const isFlagged = !!flag;
+function makeBadgeElement(text, kind) {
+  const badge = document.createElement('div');
+  badge.textContent = text;
+  const { background, color, border } = badgePalette(kind);
+  Object.assign(badge.style, {
+    background,
+    color,
+    border: `1px solid ${border}`,
+    borderRadius: '8px',
+    padding: '6px 10px',
+    fontSize: '12px',
+    fontFamily: 'system-ui, sans-serif',
+    boxShadow: '0 2px 8px rgba(0,0,0,0.15)',
+    maxWidth: '360px'
+  });
+  return badge;
+}
+
+// P73 (root cause KK): two independent badges instead of one merged
+// badge that picked a single "winner" between an ad detection and a
+// text-content classification. A real report showed exactly why that
+// was misleading: an ad-heavy page's 5 gambling ad banners were found
+// and removed (logged to the console), but the badge showed "borderline
+// — 85% (social casino...)" with no mention of the ads at all — the
+// page's much weaker TEXT signal was all that got shown, silently
+// hiding a far stronger, already-acted-on AD detection. Now: an AD
+// badge (only rendered when decideAdFlag() found at least one qualifying
+// ad signal) and a CONTENT badge (always rendered once there's
+// classifier data to show — flagged / borderline / clean, the same
+// three states the old single badge had). Stacked in a flex container
+// instead of hardcoded pixel offsets, so message-length differences
+// can't make the two badges overlap.
+// P78 (i18n): `lang` selects which of i18n.js's STRINGS table to render
+// with — see main()'s uiLanguage plumbing below for where it comes from.
+// Internal label strings (textFlag.label, topLabel) stay the exact
+// English text the classifier itself was scored against; displayLabel()
+// (i18n.js) is the only place that translates them for showing on the
+// page, keeping the classifier-facing and user-facing text cleanly
+// separate.
+function renderBadges(best, adFlag, textFlag, untranslatableCount, lang) {
+  const existingContainer = document.getElementById('__risk_ext_badge_container');
+  if (existingContainer) existingContainer.remove();
+
+  const children = [];
+
+  if (adFlag) {
+    children.push(
+      makeBadgeElement(`⚠️ ${t('badge_ad_flagged', lang, { score: (adFlag.score * 100).toFixed(0) })}`, 'flagged')
+    );
+  }
 
   let topLabel = null;
   let topScore = -1;
   let topNeutralScore = 0;
+  let topPooled = false;
   if (best) {
     for (const [label, info] of Object.entries(best)) {
       if (info.score > topScore) {
         topScore = info.score;
         topLabel = label;
         topNeutralScore = info.neutralScore || 0;
+        topPooled = !!info.pooled;
       }
     }
   }
-  // aggregate()'s output (best) is derived only from NLI results, so a
-  // page with an ad-image-only flag (improvements.txt P16) and zero
-  // qualifying text segments would have an empty best here despite a
-  // real flag — bail out only when there's truly nothing to show either
-  // way, not just because best is empty.
-  if (!isFlagged && topLabel === null) return;
+  const isFlagged = !!textFlag;
+  // aggregate()'s output (best) is derived only from NLI results — skip
+  // the CONTENT badge only when there's truly nothing to show yet (no
+  // text flag AND no classifier data at all), not just because one of
+  // the two signals is empty.
+  if (isFlagged || topLabel !== null) {
+    const displayLabelInternal = isFlagged ? textFlag.label : topLabel;
+    const displayScore = isFlagged ? textFlag.score : topScore;
+    const translatedLabel = displayLabel(displayLabelInternal, lang);
+    // improvements.txt P35: a "no risk detected" reading has, until now,
+    // looked identical whether the top score cleanly lost to neutral or
+    // barely lost by the same margin that would have blocked a flag via
+    // NEUTRAL_MARGIN (e.g. root cause M's anime-synopsis examples, where
+    // "ad" edged out neutral by under a point). Reuses NEUTRAL_MARGIN
+    // itself — the same bar segmentQualifies() already holds real flags
+    // to — purely for this display distinction, not flag/no-flag logic.
+    const isBorderline = !isFlagged && topLabel !== null && topScore - topNeutralScore < NEUTRAL_MARGIN;
 
-  const displayLabel = isFlagged ? flag.label : topLabel;
-  const displayScore = isFlagged ? flag.score : topScore;
-  // improvements.txt P35: a "no risk detected" reading has, until now,
-  // looked identical whether the top score cleanly lost to neutral or
-  // barely lost by the same margin that would have blocked a flag via
-  // NEUTRAL_MARGIN (e.g. root cause M's anime-synopsis examples, where
-  // "ad" edged out neutral by under a point). Reuses NEUTRAL_MARGIN
-  // itself \u2014 the same bar segmentQualifies() already holds real flags to
-  // \u2014 purely for this display distinction, not for any flag/no-flag logic.
-  const isBorderline = !isFlagged && topLabel !== null && topScore - topNeutralScore < NEUTRAL_MARGIN;
-
-  const badge = document.createElement('div');
-  badge.id = '__risk_ext_badge';
-  badge.textContent = isFlagged
-    ? flag.adOnly
-      ? `\u26A0\uFE0F gambling-related ad detected \u2014 this page itself may not be a gambling site \u2014 ${(displayScore * 100).toFixed(0)}%`
-      : `\u26A0\uFE0F ${displayLabel} \u2014 ${(displayScore * 100).toFixed(0)}%`
-    : isBorderline
-    ? `\u26A0\uFE0F borderline \u2014 top: ${(displayScore * 100).toFixed(0)}% (${displayLabel}, low confidence)`
-    : `\u2713 no risk detected \u2014 top: ${(displayScore * 100).toFixed(0)}%`;
-  // improvements.txt root cause O: segments that needed translation but
-  // couldn't get it (built-in API not present, or its model isn't
-  // downloaded yet \u2014 offscreen.js's local-model fallback was removed) are
-  // skipped rather than classified badly, so this reading may be
-  // incomplete rather than merely lower-confidence \u2014 a stronger caveat
-  // than P13a's old one, which this replaces. The toolbar icon itself
-  // also lights up for this (background.js), so the notification isn't
-  // only visible on pages that happen to render a badge at all.
-  if (untranslatableCount > 0) {
-    badge.textContent += ` (${untranslatableCount} segment${
-      untranslatableCount > 1 ? 's' : ''
-    } need on-device translation to check — click the toolbar icon to enable)`;
+    const contentBadge = makeBadgeElement(
+      isFlagged
+        ? `⚠️ ${t('badge_content_flagged', lang, { label: translatedLabel, score: (displayScore * 100).toFixed(0) })}`
+        : isBorderline
+        ? `⚠️ ${t('badge_borderline', lang, { label: translatedLabel, score: (displayScore * 100).toFixed(0) })}`
+        : `✓ ${t('badge_clean', lang, { score: (displayScore * 100).toFixed(0) })}`,
+      isFlagged ? 'flagged' : isBorderline ? 'borderline' : 'clean'
+    );
+    // improvements.txt root cause O: segments that needed translation but
+    // couldn't get it (built-in API not present, or its model isn't
+    // downloaded yet — offscreen.js's local-model fallback was removed)
+    // are skipped rather than classified badly, so this reading may be
+    // incomplete rather than merely lower-confidence. The toolbar icon
+    // itself also lights up for this (background.js), so the
+    // notification isn't only visible on pages that render a badge.
+    if (untranslatableCount > 0) {
+      const countPhrase =
+        lang === 'vi' ? `${untranslatableCount} đoạn văn bản` : `${untranslatableCount} segment${untranslatableCount > 1 ? 's' : ''}`;
+      contentBadge.textContent += t('badge_untranslatable', lang, { countPhrase });
+    }
+    // improvements.txt P31/P70: a result built on a pooled franken-segment
+    // (several short, otherwise-unrelated page fragments concatenated
+    // only to clear the length floor — see offscreen.js's
+    // poolShortSegments()) shouldn't read identically to one built on a
+    // single coherent block of real text. Gated on whether the segment
+    // actually DISPLAYED was itself pooled, not on whether any pooled
+    // segment exists anywhere in the page's results (P73: this is now
+    // moot for the ad badge specifically — ad signals are never pooled,
+    // and the two badges are fully separate now anyway).
+    const displayIsPooled = isFlagged ? !!textFlag.pooled : topPooled;
+    if (displayIsPooled) {
+      contentBadge.textContent += t('badge_pooled', lang);
+    }
+    children.push(contentBadge);
   }
-  // improvements.txt P31: a result built on a pooled franken-segment
-  // (several short, otherwise-unrelated page fragments concatenated only
-  // to clear the length floor — see offscreen.js's poolShortSegments())
-  // shouldn't read identically to one built on a single coherent block of
-  // real text, the same reasoning translationPath's caveat above already
-  // follows for a different kind of composite uncertainty.
-  if (pooledCount > 0) {
-    badge.textContent += ` (${pooledCount} segment${
-      pooledCount > 1 ? 's' : ''
-    } combined from multiple short page fragments)`;
-  }
 
-  Object.assign(badge.style, {
+  if (children.length === 0) return;
+
+  const container = document.createElement('div');
+  container.id = '__risk_ext_badge_container';
+  Object.assign(container.style, {
     position: 'fixed',
     bottom: '12px',
     right: '12px',
     zIndex: 2147483647,
-    background: isFlagged ? '#fee2e2' : isBorderline ? '#fef3c7' : '#dcfce7',
-    color: isFlagged ? '#991b1b' : isBorderline ? '#92400e' : '#166534',
-    border: `1px solid ${isFlagged ? '#fca5a5' : isBorderline ? '#fcd34d' : '#86efac'}`,
-    borderRadius: '8px',
-    padding: '6px 10px',
-    fontSize: '12px',
-    fontFamily: 'system-ui, sans-serif',
-    boxShadow: '0 2px 8px rgba(0,0,0,0.15)'
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '6px',
+    alignItems: 'flex-end'
   });
-  document.body.appendChild(badge);
+  children.forEach((child) => container.appendChild(child));
+  document.body.appendChild(container);
 }
 
 (function main() {
@@ -850,17 +1152,38 @@ function renderBadge(best, flag, pooledCount, untranslatableCount) {
   let latestImageSignals = initialAds.signals;
   let latestResults = [];
   let latestUntranslatableCount = 0;
+  // P78 (i18n): sensible default while the real preference loads
+  // (matches i18n.js's DEFAULT_UI_LANGUAGE) — updated in place, then
+  // re-rendered, once chrome.storage.local resolves below. Async, so an
+  // extremely early render() (the very next line) may briefly use the
+  // default before the real value arrives; renderBadges() re-runs on
+  // every state change anyway, so this self-corrects immediately.
+  let uiLanguage = DEFAULT_UI_LANGUAGE;
   removeAdElements(initialAds.elements); // P49 — see removeAdElements()'s own comment
 
   function render() {
-    const pooledCount = latestResults.filter((r) => r && r.pooled).length;
-    renderBadge(
+    renderBadges(
       aggregate(latestResults),
-      decideFlag(latestResults, latestImageSignals),
-      pooledCount,
-      latestUntranslatableCount
+      decideAdFlag(latestImageSignals),
+      decideTextFlag(latestResults),
+      latestUntranslatableCount,
+      uiLanguage
     );
   }
+
+  chrome.storage.local.get(UI_LANGUAGE_STORAGE_KEY, (result) => {
+    if (result && result[UI_LANGUAGE_STORAGE_KEY] && result[UI_LANGUAGE_STORAGE_KEY] !== uiLanguage) {
+      uiLanguage = result[UI_LANGUAGE_STORAGE_KEY];
+      render();
+    }
+  });
+
+  // P73: render immediately if the initial synchronous scan already found
+  // ads — the AD badge is independent of text classification (which can
+  // take several seconds, especially on the first run downloading the
+  // model) and shouldn't wait on it. Harmless no-op if nothing was found
+  // (render() itself is a no-op with nothing to show yet).
+  render();
 
   // Root cause N / P37 (improvements.txt), from a user bug report: the ad
   // detector "only worked once" — flagged a genuinely ad-filled page the
@@ -925,17 +1248,32 @@ function renderBadge(best, flag, pooledCount, untranslatableCount) {
       // handful that actually matter for qualification) so an existing
       // element becoming identifiable AFTER insertion is caught directly,
       // not by coincidence.
+      // P73 (root cause KK): the fast path below used to ONLY remove
+      // qualifying elements — it never fed their signals into
+      // latestImageSignals or called render(), so the badge never
+      // reflected anything this path caught. A real report showed the
+      // consequence: 5 ad banners, all independently brand-matching
+      // (Net88/Gem88/UK88/cm88/Yo88), got found and removed together —
+      // almost certainly by THIS fast path, given they arrived in one
+      // mutation batch — but the badge still showed a stale "borderline"
+      // text-only reading, with no ad badge at all. Worse, because the
+      // debounced rescan below only finds elements STILL PRESENT in the
+      // DOM, and the fast path had already deleted them by the time it
+      // ran, the debounced rescan's own re-scan found nothing left to
+      // report either — the detection was real and the removal worked,
+      // but the badge silently never learned about it. Fixed by
+      // recording each qualifying element's signal here too.
       const fastPathMatches = [];
+      const fastPathSignals = [];
       for (const mutation of mutations) {
         if (mutation.type === 'attributes') {
           const el = mutation.target;
-          if (
-            el.nodeType === Node.ELEMENT_NODE &&
-            el.matches('img, iframe') &&
-            !el.closest(AD_EXCLUDED_ANCESTOR_SELECTOR) &&
-            evaluateAdCandidate(el).qualifies
-          ) {
-            fastPathMatches.push(el);
+          if (el.nodeType === Node.ELEMENT_NODE && el.matches('img, iframe') && !el.closest(AD_EXCLUDED_ANCESTOR_SELECTOR)) {
+            const evaluation = evaluateAdCandidate(el);
+            if (evaluation.qualifies) {
+              fastPathMatches.push(el);
+              fastPathSignals.push(evaluation.signal);
+            }
           }
           continue;
         }
@@ -948,19 +1286,35 @@ function renderBadge(best, flag, pooledCount, untranslatableCount) {
                   (el) => !el.closest(AD_EXCLUDED_ANCESTOR_SELECTOR)
                 );
           for (const el of targets) {
-            if (evaluateAdCandidate(el).qualifies) fastPathMatches.push(el);
+            const evaluation = evaluateAdCandidate(el);
+            if (evaluation.qualifies) {
+              fastPathMatches.push(el);
+              fastPathSignals.push(evaluation.signal);
+            }
           }
         });
       }
-      if (fastPathMatches.length > 0) removeAdElements(fastPathMatches);
+      if (fastPathMatches.length > 0) {
+        removeAdElements(fastPathMatches);
+        latestImageSignals = latestImageSignals.concat(fastPathSignals);
+        render();
+      }
 
       if (debounceTimer) return;
       debounceTimer = setTimeout(() => {
         debounceTimer = null;
         const fresh = extractAdSignals();
         removeAdElements(fresh.elements);
-        if (fresh.signals.length > latestImageSignals.length) {
-          latestImageSignals = fresh.signals;
+        // P73: ACCUMULATE, don't replace — elements already found (and
+        // removed, by either this pass or the fast path above) are gone
+        // from the DOM and will never reappear in a later `fresh` scan,
+        // so replacing latestImageSignals wholesale would silently drop
+        // them from the badge the moment a LATER pass found even one
+        // new signal. Re-rendering on every non-empty fresh scan (not
+        // just when the running total increases) keeps the badge
+        // current without this footgun.
+        if (fresh.signals.length > 0) {
+          latestImageSignals = latestImageSignals.concat(fresh.signals);
           render();
         }
       }, 500);

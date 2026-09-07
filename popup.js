@@ -6,17 +6,27 @@
 // and does the actual downloading on click. Runs as a normal extension
 // page under the same chrome-extension:// origin as the offscreen
 // document, so a model downloaded here is available there right away.
+//
+// P78 (i18n): all visible text now goes through i18n.js's t(), keyed by
+// the user's chosen uiLanguage (chrome.storage.local) — previously this
+// entire page was hardcoded Vietnamese. lang defaults to
+// DEFAULT_UI_LANGUAGE while storage loads, same fallback content.js and
+// background.js use.
 
 const PENDING_DOWNLOADS_KEY = 'pendingTranslationDownloads';
 const EMPTY_PENDING = { languageDetector: false, sourceLanguages: [] };
 
+const h1El = document.getElementById('h1');
+const introEl = document.getElementById('intro');
 const pendingListEl = document.getElementById('pendingList');
 const statusEl = document.getElementById('status');
 const enableBtn = document.getElementById('enableBtn');
 
-function languageName(code) {
+let lang = DEFAULT_UI_LANGUAGE;
+
+function languageName(code, forLang) {
   try {
-    return new Intl.DisplayNames(['vi'], { type: 'language' }).of(code) || code;
+    return new Intl.DisplayNames([forLang], { type: 'language' }).of(code) || code;
   } catch {
     return code;
   }
@@ -30,18 +40,18 @@ async function getPending() {
 async function renderPendingList() {
   const pending = await getPending();
   const items = [];
-  if (pending.languageDetector) items.push('Nhận diện ngôn ngữ');
-  pending.sourceLanguages.forEach((lang) => items.push(`${languageName(lang)} → Tiếng Anh`));
+  if (pending.languageDetector) items.push(t('popup_item_lang_detector', lang));
+  pending.sourceLanguages.forEach((code) =>
+    items.push(t('popup_item_translator', lang, { lang: languageName(code, lang) }))
+  );
 
   if (items.length === 0) {
     pendingListEl.innerHTML = '';
-    enableBtn.textContent = 'Bật dịch trên thiết bị';
+    enableBtn.textContent = t('popup_btn_enable_default', lang);
   } else {
     pendingListEl.innerHTML =
-      '<p>Cần thiết cho các trang bạn vừa truy cập:</p><ul>' +
-      items.map((item) => `<li>${item}</li>`).join('') +
-      '</ul>';
-    enableBtn.textContent = `Bật (${items.length})`;
+      `<p>${t('popup_pending_intro', lang)}</p><ul>` + items.map((item) => `<li>${item}</li>`).join('') + '</ul>';
+    enableBtn.textContent = t('popup_btn_enable_count', lang, { count: items.length });
   }
   return pending;
 }
@@ -52,8 +62,7 @@ async function enableAll() {
     // to point to was removed — a browser without the built-in API now
     // simply can't translate at all (see offscreen.js's translateIfNeeded()),
     // not "will use something else instead."
-    statusEl.textContent =
-      'Phiên bản Chrome này không hỗ trợ API dịch tích hợp — tiện ích sẽ không thể kiểm tra các trang không phải tiếng Anh cho đến khi bạn cập nhật Chrome.';
+    statusEl.textContent = t('popup_status_unsupported', lang);
     enableBtn.disabled = true;
     return;
   }
@@ -62,11 +71,11 @@ async function enableAll() {
   const pending = await getPending();
 
   try {
-    statusEl.textContent = 'Đang kiểm tra bộ nhận diện ngôn ngữ…';
+    statusEl.textContent = t('popup_status_checking_detector', lang);
     await self.LanguageDetector.create({
       monitor(m) {
         m.addEventListener('downloadprogress', (e) => {
-          statusEl.textContent = `Bộ nhận diện ngôn ngữ: ${Math.floor(e.loaded * 100)}%`;
+          statusEl.textContent = t('popup_status_detector_progress', lang, { pct: Math.floor(e.loaded * 100) });
         });
       }
     });
@@ -75,15 +84,15 @@ async function enableAll() {
       [PENDING_DOWNLOADS_KEY]: { ...afterDetector, languageDetector: false }
     });
 
-    for (const lang of pending.sourceLanguages) {
-      const label = `${languageName(lang)} → Tiếng Anh`;
-      statusEl.textContent = `Đang kiểm tra bộ dịch ${label}…`;
+    for (const code of pending.sourceLanguages) {
+      const label = t('popup_item_translator', lang, { lang: languageName(code, lang) });
+      statusEl.textContent = t('popup_status_checking_translator', lang, { label });
       await self.Translator.create({
-        sourceLanguage: lang,
+        sourceLanguage: code,
         targetLanguage: 'en',
         monitor(m) {
           m.addEventListener('downloadprogress', (e) => {
-            statusEl.textContent = `${label}: ${Math.floor(e.loaded * 100)}%`;
+            statusEl.textContent = t('popup_status_translator_progress', lang, { label, pct: Math.floor(e.loaded * 100) });
           });
         }
       });
@@ -91,14 +100,14 @@ async function enableAll() {
       await chrome.storage.local.set({
         [PENDING_DOWNLOADS_KEY]: {
           ...current,
-          sourceLanguages: current.sourceLanguages.filter((l) => l !== lang)
+          sourceLanguages: current.sourceLanguages.filter((l) => l !== code)
         }
       });
     }
 
-    statusEl.textContent = '✓ Đã sẵn sàng. Tải lại các tab đang mở để sử dụng tính năng dịch trên thiết bị.';
+    statusEl.textContent = t('popup_status_done', lang);
   } catch (err) {
-    statusEl.textContent = `Không thể bật dịch: ${err && err.message ? err.message : err}`;
+    statusEl.textContent = t('popup_status_error', lang, { err: err && err.message ? err.message : String(err) });
   } finally {
     enableBtn.disabled = false;
     renderPendingList();
@@ -107,10 +116,15 @@ async function enableAll() {
 
 enableBtn.addEventListener('click', enableAll);
 
-renderPendingList().then((pending) => {
-  const hasPending = pending.languageDetector || pending.sourceLanguages.length > 0;
-  if (!hasPending) {
-    statusEl.textContent =
-      'Hiện chưa có gì cần tải. Bạn có thể nhấn Bật bất cứ lúc nào để chuẩn bị sẵn bộ nhận diện ngôn ngữ, hoặc ghé một trang không phải tiếng Anh trước để tiện ích biết cần chuẩn bị ngôn ngữ nào.';
-  }
+chrome.storage.local.get(UI_LANGUAGE_STORAGE_KEY, (result) => {
+  if (result && result[UI_LANGUAGE_STORAGE_KEY]) lang = result[UI_LANGUAGE_STORAGE_KEY];
+  h1El.textContent = t('popup_h1', lang);
+  introEl.textContent = t('popup_intro', lang);
+
+  renderPendingList().then((pending) => {
+    const hasPending = pending.languageDetector || pending.sourceLanguages.length > 0;
+    if (!hasPending) {
+      statusEl.textContent = t('popup_status_nothing_pending', lang);
+    }
+  });
 });

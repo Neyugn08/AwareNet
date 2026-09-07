@@ -10,6 +10,13 @@
 // the actual classification (see content.js) — this worker's only job is
 // the fast, cheap step of making sure that document exists first.
 
+// P78 (i18n): classic (non-module) MV3 service workers support
+// importScripts() — the same mechanism this project uses everywhere else
+// to share code across execution contexts with no bundler (see
+// content_scripts' js array in manifest.json for content.js/i18n.js).
+// Defines UI_LANGUAGE_STORAGE_KEY, DEFAULT_UI_LANGUAGE, t(), STRINGS.
+importScripts('i18n.js');
+
 const OFFSCREEN_DOCUMENT_PATH = 'offscreen.html';
 let creatingOffscreenDocument = null;
 
@@ -48,22 +55,38 @@ async function clearTranslationPending({ languageDetector, sourceLanguage } = {}
   if (changed) await chrome.storage.local.set({ [PENDING_DOWNLOADS_KEY]: pending });
 }
 
-// This extension's first target audience is Vietnamese speakers, whose
-// pages are the ones that most need translation before classification. On
-// first install (not on every dev-reload — chrome.runtime.onInstalled's
-// reason is 'update' for those, not 'install'), seed the popup's pending
-// list with vi->en (and the language detector) so the popup this opens
-// below already has something concrete to offer with one click, instead
-// of showing "nothing pending" until the user happens to visit a
-// Vietnamese page first and silently gets routed to the lower-quality
-// local fallback model in the meantime.
+// P78 (i18n): the user's chosen display language for badges/popup/
+// toolbar text — set once, on first install, via welcome.html's language
+// picker (see the onInstalled listener and the SET_UI_LANGUAGE message
+// handler below). Defaults to DEFAULT_UI_LANGUAGE (i18n.js) for any
+// install that predates this feature and so never saw the welcome page —
+// that default is 'vi', matching this extension's original all-
+// Vietnamese behavior, so an existing user sees no change.
+async function setUiLanguage(language) {
+  const lang = language === 'en' ? 'en' : 'vi';
+  await chrome.storage.local.set({ [UI_LANGUAGE_STORAGE_KEY]: lang });
+  // Previously this was unconditional on EVERY install regardless of who
+  // was using it — now gated on the user's own choice: only pre-seed the
+  // vi->en translator (+ language detector) if they picked Vietnamese.
+  // An 'en' choice still allows on-demand translation later (content.js
+  // marks a page's language as pending normally, same as always) — it
+  // just isn't pre-seeded at install time for a user unlikely to need it.
+  if (lang === 'vi') {
+    await markTranslationPending({ languageDetector: true, sourceLanguage: 'vi' });
+  }
+  await updateToolbarBadge(); // refresh the tooltip text for the new language immediately
+}
+
+// On first install (not on every dev-reload — chrome.runtime.onInstalled's
+// reason is 'update' for those, not 'install'), open a simple bilingual
+// language-choice page instead of going straight to the translation-setup
+// popup — see welcome.html/welcome.js. That page redirects to popup.html
+// itself once a language is chosen (for 'vi': popup.html is where the
+// actual, gesture-gated translator download happens; for 'en': there's
+// nothing to pre-download, so welcome.html just confirms and stops).
 chrome.runtime.onInstalled.addListener((details) => {
   if (details.reason !== 'install') return;
-  markTranslationPending({ languageDetector: true, sourceLanguage: 'vi' })
-    .catch((err) => console.warn('[background] could not seed default pending translation:', err))
-    .finally(() => {
-      chrome.tabs.create({ url: chrome.runtime.getURL('popup.html') });
-    });
+  chrome.tabs.create({ url: chrome.runtime.getURL('welcome.html') });
 });
 
 // improvements.txt root cause O / P39: "most convenient way for the user"
@@ -76,22 +99,28 @@ chrome.runtime.onInstalled.addListener((details) => {
 // clearTranslationPending() in this file, or popup.js writing directly
 // after a successful download.
 async function updateToolbarBadge() {
-  const { [PENDING_DOWNLOADS_KEY]: pending } = await chrome.storage.local.get(PENDING_DOWNLOADS_KEY);
+  const { [PENDING_DOWNLOADS_KEY]: pending, [UI_LANGUAGE_STORAGE_KEY]: uiLanguage } = await chrome.storage.local.get([
+    PENDING_DOWNLOADS_KEY,
+    UI_LANGUAGE_STORAGE_KEY
+  ]);
+  const lang = uiLanguage || DEFAULT_UI_LANGUAGE;
   const hasPending = !!(pending && (pending.languageDetector || (pending.sourceLanguages || []).length > 0));
   if (hasPending) {
     await chrome.action.setBadgeText({ text: '!' });
     await chrome.action.setBadgeBackgroundColor({ color: '#dc2626' });
-    await chrome.action.setTitle({
-      title: 'Digital Risk Awareness — click to enable on-device translation (needed to classify some pages)'
-    });
+    await chrome.action.setTitle({ title: t('toolbar_title_pending', lang) });
   } else {
     await chrome.action.setBadgeText({ text: '' });
-    await chrome.action.setTitle({ title: 'Digital Risk Awareness' });
+    await chrome.action.setTitle({ title: t('toolbar_title_default', lang) });
   }
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes[PENDING_DOWNLOADS_KEY]) {
+  // P78: also reacts to a uiLanguage change (e.g. mid-session, if ever
+  // exposed later) so the toolbar tooltip stays in the right language —
+  // setUiLanguage() already calls updateToolbarBadge() directly too, this
+  // is a robustness net in case storage is ever written another way.
+  if (area === 'local' && (changes[PENDING_DOWNLOADS_KEY] || changes[UI_LANGUAGE_STORAGE_KEY])) {
     updateToolbarBadge().catch((err) => console.warn('[background] could not update toolbar badge:', err));
   }
 });
@@ -167,6 +196,89 @@ function looksLikeGamblingUrl(urlString) {
 // state where "back" doesn't land where the user actually was.
 const lastSafeUrlByTab = new Map();
 
+// improvements.txt root cause CC follow-up: the user confirmed this
+// hijack sometimes opens a NEW tab rather than redirecting the current
+// one. A freshly-opened tab has no prior "safe" page to revert to (or
+// its only prior navigation was 'about:blank', the usual popup-then-
+// redirect technique to dodge popup blockers) — in that case there's
+// nothing legitimate to go back to, so close the tab outright instead
+// of reverting it to a blank page and leaving it lingering open.
+// Shared by both the onCommitted listener below and root cause JJ's
+// onCreatedNavigationTarget-based path.
+function revertOrCloseGamblingTab(tabId, url, sourceLabel) {
+  const safeUrl = lastSafeUrlByTab.get(tabId);
+  const hasRealSafeUrl = safeUrl && safeUrl !== 'about:blank';
+  if (hasRealSafeUrl) {
+    console.log(`[background] (${sourceLabel}) reverting a redirect to a gambling-pattern URL (tab ${tabId}): ${url} -> ${safeUrl}`);
+    chrome.tabs.update(tabId, { url: safeUrl }).catch((err) => {
+      console.warn('[background] could not revert redirected tab:', err);
+    });
+  } else {
+    console.log(
+      `[background] (${sourceLabel}) closing a tab with no legitimate prior page that redirected to a gambling-pattern URL (tab ${tabId}): ${url}`
+    );
+    chrome.tabs.remove(tabId).catch((err) => {
+      console.warn('[background] could not close redirected tab:', err);
+    });
+  }
+}
+
+// improvements.txt root cause JJ: gemwin.biz (redirects an EXISTING,
+// already-registered tab in place) is always caught by onCommitted
+// below, but bom88.fashion (spawns a BRAND-NEW tab and immediately
+// navigates it) was never even logged — confirmed by direct testing to
+// be a true zero (service worker active throughout; a real navigation;
+// a console-filter search found nothing). Leading theory: a Chromium-
+// level race where a brand-new tab's very first navigation can commit
+// before that tab is fully registered in the browser's internal
+// extension-API bookkeeping, so onCommitted misses it.
+// chrome.webNavigation.onCreatedNavigationTarget is a DIFFERENT event,
+// tied to the SOURCE (already-registered) tab's act of opening a new
+// one — not to the new tab's own registration — so it should not be
+// subject to the same race. Used here to proactively flag freshly-
+// created tabs and watch ONLY those tabs via chrome.tabs.onUpdated (a
+// different API from webNavigation entirely) — a narrower, purpose-
+// built version of the general-purpose safety net (P71) the user
+// rejected for being implemented without confirmation first.
+const pendingNewTabs = new Map(); // tabId -> Date.now() when flagged
+const PENDING_NEW_TAB_WATCH_MS = 10000; // give up watching after this long
+
+chrome.webNavigation.onCreatedNavigationTarget.addListener((details) => {
+  console.log('[background][JJ-debug] new tab/window created via navigation:', {
+    sourceTabId: details.sourceTabId,
+    newTabId: details.tabId,
+    requestedUrl: details.url
+  });
+  // The requested URL here is what the page asked to open, which may
+  // itself be an ad-tracker link that hasn't yet redirected to the real
+  // gambling destination — check it anyway (cheap, and sometimes the
+  // first link IS the final URL), but don't rely on it alone: the tab
+  // is flagged for watching regardless, in case a further redirect
+  // happens after this initial load.
+  if (looksLikeGamblingUrl(details.url)) {
+    revertOrCloseGamblingTab(details.tabId, details.url, 'webNavigation.onCreatedNavigationTarget');
+    return; // already handled, no need to keep watching this tab
+  }
+  pendingNewTabs.set(details.tabId, Date.now());
+});
+
+// Scoped fallback for root cause JJ: only acts on tabs flagged above (via
+// onCreatedNavigationTarget), and only within PENDING_NEW_TAB_WATCH_MS of
+// being flagged — deliberately NOT a general-purpose listener on every
+// tab update (that broader, unscoped approach was P71, reverted at the
+// user's request).
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (!pendingNewTabs.has(tabId)) return;
+  if (Date.now() - pendingNewTabs.get(tabId) > PENDING_NEW_TAB_WATCH_MS) {
+    pendingNewTabs.delete(tabId);
+    return;
+  }
+  if (!changeInfo.url) return;
+  if (!looksLikeGamblingUrl(changeInfo.url)) return;
+  pendingNewTabs.delete(tabId); // stop watching — handled below
+  revertOrCloseGamblingTab(tabId, changeInfo.url, 'tabs.onUpdated (JJ, flagged new tab)');
+});
+
 chrome.webNavigation.onCommitted.addListener((details) => {
   const qualifiers = details.transitionQualifiers || [];
   // improvements.txt root cause CC (P62): a real captured example
@@ -210,39 +322,18 @@ chrome.webNavigation.onCommitted.addListener((details) => {
   if (details.frameId !== 0) return; // main frame only below this point — an ad iframe navigating itself isn't this bug
 
   if (hasRedirectQualifier && matchesGamblingPattern) {
-    const safeUrl = lastSafeUrlByTab.get(details.tabId);
-    // improvements.txt root cause CC follow-up: the user confirmed this
-    // hijack sometimes opens a NEW tab rather than redirecting the
-    // current one. A freshly-opened tab has no prior "safe" page to
-    // revert to (or its only prior navigation was 'about:blank', the
-    // usual popup-then-redirect technique to dodge popup blockers) — in
-    // that case there's nothing legitimate to go back to, so close the
-    // tab outright instead of reverting it to a blank page and leaving
-    // it lingering open.
-    const hasRealSafeUrl = safeUrl && safeUrl !== 'about:blank';
-    if (hasRealSafeUrl) {
-      console.log(
-        `[background] reverting a redirect to a gambling-pattern URL (tab ${details.tabId}): ${details.url} -> ${safeUrl}`
-      );
-      chrome.tabs.update(details.tabId, { url: safeUrl }).catch((err) => {
-        console.warn('[background] could not revert redirected tab:', err);
-      });
-    } else {
-      console.log(
-        `[background] closing a tab with no legitimate prior page that redirected to a gambling-pattern URL (tab ${details.tabId}): ${details.url}`
-      );
-      chrome.tabs.remove(details.tabId).catch((err) => {
-        console.warn('[background] could not close redirected tab:', err);
-      });
-    }
+    pendingNewTabs.delete(details.tabId); // JJ: onCommitted itself caught it, the fallback watch isn't needed
+    revertOrCloseGamblingTab(details.tabId, details.url, 'webNavigation.onCommitted');
     return; // don't record the gambling URL itself as "safe"
   }
 
+  pendingNewTabs.delete(details.tabId); // JJ: onCommitted itself reached this tab, no need for the fallback watch anymore
   lastSafeUrlByTab.set(details.tabId, details.url);
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   lastSafeUrlByTab.delete(tabId);
+  pendingNewTabs.delete(tabId); // JJ — avoid an unbounded leak across long browsing sessions
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -264,6 +355,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === 'CLEAR_TRANSLATION_PENDING') {
     clearTranslationPending(message.payload || {})
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+
+  // P78 (i18n): sent by welcome.html's language picker.
+  if (message.type === 'SET_UI_LANGUAGE') {
+    setUiLanguage(message.payload && message.payload.language)
       .then(() => sendResponse({ ok: true }))
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;

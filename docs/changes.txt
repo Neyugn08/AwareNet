@@ -1,0 +1,808 @@
+Changes log for the gambling-risk classification pipeline
+=============================================================
+
+Chronological implementation log. See improvements.txt for the reasoning,
+observed scores, and root-cause analysis behind each change (cross-
+referenced below by P-number) — this file is what was actually done to
+the code, in order.
+
+This file was condensed for length on 2026-09-06 — per-round diagnostic
+narrative was trimmed (it lives in improvements.txt), but every shipped
+change, every file touched, and every non-obvious implementation detail
+was kept. The CURRENT STATE sections below were rewritten from scratch
+against the actual current code, replacing several rounds of drift.
+
+Moved into docs/ on 2026-09-07 (was at the project root) as part of a
+general file reorganization — see this file's own Round entry for that
+change, and the project root's README.md for the current layout. All
+in-file references to "improvements.txt" mean the sibling file at
+docs/improvements.txt; extension runtime files (manifest.json,
+background.js, content.js, etc.) stayed at the project root and are
+unaffected by this move.
+
+CURRENT STATE (content.js)
+-----------------------------------------------------------------------
+Text extraction (extractSegments()): h1/h2/h3/p pass, filtered by
+EXCLUDED_ANCESTOR_SELECTOR ('nav, header, footer, button, aside,
+[role="button"]'), walked in document order; each heading immediately
+followed by a <p> merges into one segment (P10); document.title, if
+present, is prepended to whichever unit comes first as a three-way chain
+(P12a). Every <img> not under EXCLUDED_ANCESTOR_SELECTOR also contributes
+alt+title text as a segment, unconditionally (P15). All gated by
+isSubstantial() (MIN_SEGMENT_WORDS = 4). Sparse pages (<=1 segment) fall
+back to extractLeafTextSegments() (leaf-DOM-node walk, capped at
+LEAF_SCAN_ELEMENT_CAP = 4000, P19), then to sentence-splitting
+document.body.innerText. Both fallback tiers exclude NON_TEXT_TAGS
+(SCRIPT/STYLE/NOSCRIPT/TEMPLATE/SVG/IFRAME) and apply
+looksLikeCodeOrData() (structural-punctuation-density guard, P42).
+
+Ad detection (extractAdSignals()): scans <img>/<iframe> plus
+findAdSlotContainers()'s <div>/<ins> ad-slot matches (capped at
+AD_SLOT_SCAN_ELEMENT_CAP = 3000), filtered by its OWN, more permissive
+AD_EXCLUDED_ANCESTOR_SELECTOR = 'nav' (P66) — NOT the text-extraction
+selector above. Per-candidate qualification is evaluateAdCandidate(el)
+(P57, shared with the fast path below): builds a haystack from
+alt+title+src+id+class PLUS the nearest wrapping `<a>`'s href+id+class
+(P68); computes:
+  - brandMatch: AD_BRAND_PATTERN (word + vip/win/bet/2-3-digit suffix)
+    against the haystack, OR AD_BRAND_PATTERN_HOSTNAME_PREFIX (same
+    alternation, trailing \b dropped) against the wrapping anchor's
+    parsed hostname specifically (P68 — catches a brand token glued
+    directly onto more hostname text with no separator).
+  - pathMatch: AD_PATH_PATTERN (/ads/, banner, popup, -cta-, promo).
+  - genericMatch: GENERIC_AD_MARKERS (adsbygoogle, doubleclick.net,
+    googlesyndication.com, taboola.com, outbrain.com, adnxs.com,
+    criteo.com, ad-container/ad-slot/sponsored) — corroboration only,
+    never sufficient alone.
+  - dimensionMatch: looksLikeAdBannerCreative() — parseInt(width/height,
+    10) (P50, handles a literal "px" suffix), wide-banner or square-promo
+    ratio; only computed if brandMatch or pathMatch already true.
+  - cdnMatch: hasSuspiciousImageCdnHost() against
+    SUSPICIOUS_IMAGE_CDN_HOST_PATTERN = /^lh\d+\.googleusercontent\.com$/i
+    (P51); only computed if brandMatch is true.
+  - qualifies = (brandMatch && pathMatch) || (dimensionMatch &&
+    (brandMatch || pathMatch)) || (genericMatch && (brandMatch ||
+    pathMatch)) || (cdnMatch && brandMatch).
+Direct matches are uncapped (P56 removed a stray 10-match break). After
+direct matches, findContainer() (P48) walks up to CONTAINER_SEARCH_MAX_
+DEPTH = 3 (P53) ancestor levels looking for the nearest one also
+containing another candidate; if that container holds more than
+CONTAINER_MAX_CANDIDATES = 15 total candidates (P52), cluster inference
+is skipped for it. Otherwise every other candidate sharing that container
+qualifies too ("inferred sibling," same confidence). Finally,
+findBareOverlayAdAnchors() (P74) is merged in — see below. Logs scan
+results to the page's own console (P27). Returns { signals, elements }.
+
+Bare click-trap anchor detection (findBareOverlayAdAnchors(), P74):
+scans ALL <a href> (capped at BARE_ANCHOR_SCAN_ELEMENT_CAP = 3000) not
+under AD_EXCLUDED_ANCESTOR_SELECTOR. A candidate anchor must be
+structurally bare (a.children.length === 0 AND no text content) AND carry
+a gambling-style brand token in its linked hostname
+(AD_BRAND_PATTERN_HOSTNAME_PREFIX) AND either an ad-path marker
+(AD_PATH_PATTERN) or rel="sponsored" to qualify — this catches ad
+click-traps with NO <img>/<iframe> creative at all, which the scan above
+can never see. findEnclosingOverlayLoose() then walks up to
+OVERLAY_SEARCH_MAX_DEPTH ancestors accepting EITHER inline style
+(looksLikeFullViewportOverlay(), unchanged) OR a computed-style match
+(looksLikeFullViewportOverlayComputed()) — the computed-style branch is
+new (P74) and deliberately NOT used by P69's original walk-up, since this
+path only ever runs from an anchor that already independently qualified,
+unlike P69's arbitrary walk-up from an already-removed element.
+looksLikeFullViewportOverlayComputed() (P75, replacing P74's original
+getBoundingClientRect()-only version — a follow-up report showed the
+overlay STILL wasn't removed, only its inner <a>, because
+getBoundingClientRect() reflects an element's current PAINTED/transformed
+bounds, which a CSS enter-transition can shrink below full-viewport size
+even while the element's actual layout box is already correctly pinned):
+checks computed top/right/bottom/left all resolving to 0 FIRST (immune to
+transform/scale animation, which doesn't touch these box-model values),
+then explicit 100vw/100% width/height, and only then falls back to
+getBoundingClientRect().
+
+Ad removal (removeAdElements(elements)): for each connected element,
+first checks whether `el` ITSELF is already a full-viewport overlay
+(looksLikeFullViewportOverlay(el) OR looksLikeFullViewportOverlayComputed
+(el), P77 — findBareOverlayAdAnchors() can already resolve its own target
+to the overlay div directly, not just the triggering anchor, so this
+self-check is necessary and was the actual gap in P76's first version);
+if not, falls back to findEnclosingOverlay() (P69, unchanged, inline-
+style only) walking up to OVERLAY_SEARCH_MAX_DEPTH = 6 ancestors looking
+for one whose OWN inline style has position:fixed AND both width/height
+pinned to the full viewport (100vw|100% / 100vh|100%). If found either
+way: hideOverlayElement(overlay)
+(P76 — display:none + pointer-events:none via el.style.setProperty(...,
+'important'), and marks it with a `data-risk-ext-hidden` attribute) is
+called INSTEAD OF overlay.remove() — a real report showed a React/
+Next.js site throwing uncaught insertBefore/removeChild errors from its
+OWN bundle, and the whole page going black, after an overlay was
+physically deleted out from under the framework's virtual-DOM tree;
+hiding leaves the node exactly where any framework expects it, just
+invisible. hideOverlayElement() also calls ensureHideStyleInjected() (P79
+— injects one idempotent `<style>` element, `[data-risk-ext-hidden]{
+display:none !important; visibility:hidden !important; pointer-events:
+none !important;}`): a real report showed a hidden popup resurfacing —
+its own popup-timer script (the div carried time-click-close/time-click-
+image-to-hide attributes) reset `style.display` directly later, which
+silently overwrites an inline !important value (no cascade conflict
+exists within ONE inline declaration — !important there can't stop the
+same property being reassigned outright). A stylesheet !important rule
+beats a non-important inline one regardless of write order, so this holds
+even if the site resets `display` again later. `data-risk-ext-hidden` is
+folded into AD_EXCLUDED_ANCESTOR_SELECTOR (now `'nav, [data-risk-ext-
+hidden]'`) so a hidden (but still `.isConnected`) overlay's contents
+don't keep re-qualifying as "found" on every later scan — and is now also
+what P79's injected stylesheet rule targets, so the same marker attribute
+serves both purposes. If NO overlay is found, the element itself is still
+deleted outright via el.remove() (P49's original design, UNCHANGED — only
+the large-subtree overlay path was implicated in the crash). Logs exactly
+what happened via describeRemovedElement(el) (P75 — tag-aware: href/rel
+for <a>, alt/src for everything else) for the leaf-removal case, or a
+dedicated "(HIDDEN not deleted — P76)" line for the overlay case. The
+only DOM-mutating/hiding behavior in the extension — every other
+detection path only reports.
+
+decideAdFlag(imageSignals) / decideTextFlag(results) (P73 — replaces the
+old merged decideFlag(results, imageSignals)): two fully independent
+decisions instead of one that pooled both sources and showed only the
+highest-scoring hit. decideAdFlag(): non-null whenever imageSignals has
+at least one entry (AD_MATCH_CONFIDENCE always exceeds
+HIGH_CONFIDENCE_THRESHOLD, so a single ad signal already qualifies alone
+— same corroboration-free rule as before, just scoped). decideTextFlag():
+identical corroboration logic to the old decideFlag() (>=2 qualifying
+segments, or 1 at HIGH_CONFIDENCE_THRESHOLD), just scoped to `results`
+only, carrying `pooled` per P70. The `adOnly`/`source`-disambiguation
+wording from P70 is gone — no longer needed now that ad and text are
+separate badges rather than one badge picking a winner.
+
+renderBadges(best, adFlag, textFlag, untranslatableCount, lang) (P73 —
+replaces renderBadge(); P78 added the `lang` param): builds a
+`__risk_ext_badge_container` (position:fixed, flex column, gap 6px)
+holding up to two children. AD badge: rendered only when adFlag is
+non-null, text via t('badge_ad_flagged', lang, {score}). CONTENT badge:
+rendered whenever there's classifier data to show — flagged (red),
+borderline (amber, P35), or clean "no risk detected" (green), same three
+states the old single badge had, now scoped to text evidence only; text
+via t('badge_content_flagged'/'badge_borderline'/'badge_clean', lang,
+...), with the internal English label translated through i18n.js's
+displayLabel() first (the internal decideAdFlag()/decideTextFlag() label
+values themselves stay English — unchanged, since that's what the
+classifier was scored against). Caveats (untranslatableCount, pooled)
+attach to the CONTENT badge only via t('badge_untranslatable'/
+'badge_pooled', lang, ...), gated on whether that specific displayed
+entry was pooled (same P70 fix, now simpler since ad signals are never
+mixed in). If neither badge has anything to show, no container is
+appended. `lang` comes from main()'s uiLanguage (below), read from
+chrome.storage.local's UI_LANGUAGE_STORAGE_KEY (i18n.js).
+
+main(): declares `let uiLanguage = DEFAULT_UI_LANGUAGE` (P78 — sensible
+default while chrome.storage.local.get(UI_LANGUAGE_STORAGE_KEY) resolves
+asynchronously; updates in place and calls render() again once it does,
+same pattern as latestResults/latestImageSignals). Initial
+extractAdSignals() (now including P74's bare-anchor scan) +
+removeAdElements() call, followed by an explicit render() call (P73 —
+previously the AD badge could only ever appear after the text classify
+round trip finished, even though ad detection has nothing to do with it;
+now it shows immediately if the initial synchronous scan found anything).
+Then starts watchForLateAds() — a MutationObserver on
+document.body watching `{ childList: true, subtree: true, attributes:
+true, attributeFilter: [src, alt, title, width, height, class, id] }`
+(P61 added the attributes watch). Its callback runs, on EVERY mutation
+batch: (1) a synchronous fast path (P57) — for `mutation.type ===
+'attributes'`, evaluates mutation.target directly; for addedNodes, checks
+the node itself and its img/iframe descendants — calling
+evaluateAdCandidate() and removeAdElements() immediately on any direct
+match (P48 cluster inference and P74's bare-anchor scan are NOT run here,
+only on the slower pass below). P73 fix: this fast path now ALSO
+accumulates each match's signal into latestImageSignals and calls
+render() immediately — previously it only ever removed elements and
+never told the badge anything, which is the actual root cause of a real
+report where 5 ads were detected-and-removed but the badge kept showing a
+stale text-only "borderline" reading, with no ad badge at all. (2) a
+500ms-debounced full rescan that calls extractAdSignals() +
+removeAdElements() UNCONDITIONALLY (P54 — decoupled from the badge
+re-render decision); P73 fix: now ACCUMULATES fresh.signals into
+latestImageSignals (`.concat()`) and re-renders whenever the fresh scan
+found ANYTHING at all, replacing the old `= fresh.signals` (REPLACE, not
+accumulate) gated on the running total increasing — since a removed
+element never reappears in a later scan, the old replace-based logic was
+the direct mechanism by which an earlier, already-handled detection could
+silently disappear from the badge. The observer disconnects after
+120000ms (P55). Segments are then classified via background.js/
+offscreen.js as before, updating the CONTENT badge independently.
+
+CURRENT STATE (offscreen.js) — unchanged since Round 12
+-----------------------------------------------------------------------
+CANDIDATE_LABELS: [gambling-ad, social-casino, NEUTRAL_LABEL].
+classifier() called with multi_label: true (see Round 2 for why this
+isn't multi_label: false despite 3 labels). No local translation model —
+translateIfNeeded(text) returns { text, path }: 'none' for pure-ASCII
+text (after stripping common English typographic punctuation, P40);
+otherwise tries the built-in Translator API, returning 'builtin' on
+success or { text: null, path: 'unsupported' | 'unavailable' } on
+failure. Non-ASCII content surviving the punctuation strip overrides a
+detected 'en'/'und' source language to 'vi' (P24, Vietnamese-first-
+audience decision). CLASSIFY_TEXT handler: translates every segment
+first, skips (doesn't classify/pool) any with text === null (counted in
+untranslatableCount), pools the rest via poolShortSegments() (segments
+under SHORT_SEGMENT_WORD_THRESHOLD = 8 concatenated up to MAX_POOLED_
+SEGMENT_WORDS = 40, or dropped if still under MIN_POST_TRANSLATION_WORDS
+= 4 after pooling — P31/P32), classifies each, attaching translationPath
+and pooled: true where applicable. isDegenerateTranslation() (empty
+output, or length ratio <0.3 or >3) still guards the one remaining path.
+
+CURRENT STATE (background.js)
+-----------------------------------------------------------------------
+Offscreen-document lifecycle: ensureOffscreenDocument() on
+ENSURE_OFFSCREEN message (unchanged since early rounds).
+
+Translation-download bookkeeping: markTranslationPending()/
+clearTranslationPending() write chrome.storage.local (relayed from
+offscreen.js via MARK_TRANSLATION_PENDING/CLEAR_TRANSLATION_PENDING
+messages — offscreen documents can't use chrome.storage directly). On
+first real install, opens welcome.html (P78 — previously opened
+popup.html directly and unconditionally seeded Vietnamese + the language
+detector; now that seeding only happens if the user picks Vietnamese on
+welcome.html, via setUiLanguage()). updateToolbarBadge() sets/clears a
+red "!" on the toolbar icon based on whether anything is pending,
+reacting to chrome.storage.onChanged (now also watching uiLanguage, P78)
+plus an unconditional run at file load (service workers can restart); its
+title text now goes through i18n.js's t() for the current uiLanguage.
+
+i18n (P78): importScripts('i18n.js') at the top (classic, non-module
+service workers support this). setUiLanguage(language): writes
+chrome.storage.local's uiLanguage (validated to 'en' or 'vi'), seeds the
+vi->en translator ONLY if language === 'vi', then calls
+updateToolbarBadge() to refresh the tooltip immediately. New
+SET_UI_LANGUAGE message handler (sent by welcome.js) calls it.
+
+Redirect-hijack protection (P58c/P60/P62): GAMBLING_BRAND_PATTERN /
+GAMBLING_KEYWORD_PATTERN — duplicated BY HAND from content.js's
+AD_BRAND_PATTERN/GAMBLING_KEYWORDS (background.js is a separate execution
+context with no access to content.js's scope, and this project has no
+shared-module setup — keep these two in sync manually if either changes).
+looksLikeGamblingUrl(urlString) tests a URL's hostname+pathname against
+both. chrome.webNavigation.onCommitted listener (requires the
+"webNavigation" permission in manifest.json): logs every navigation on
+every frame (TEMPORARY diagnostic logging, tabId/frameId/url/
+transitionType/transitionQualifiers/hasRedirectQualifier/
+matchesGamblingPattern — kept until root cause CC in improvements.txt is
+confirmed fully working, then should be removed). For the main frame
+only: if the navigation's transitionQualifiers include 'client_redirect'
+OR 'server_redirect' (P62 broadened this from client_redirect-only) AND
+the destination matches the gambling patterns, reverts the tab via
+chrome.tabs.update() to the last known-safe URL for that tab (tracked in
+lastSafeUrlByTab, a Map cleared on chrome.tabs.onRemoved), or closes the
+tab via chrome.tabs.remove() if there's no real prior URL (none recorded,
+or only 'about:blank' — P60). A plain 'link' navigation with no redirect
+qualifier at all is left alone regardless of destination.
+
+P71 (a second, independent, UNSCOPED chrome.tabs.onUpdated detection path
+firing on any tab's URL update) was implemented and then REVERTED at the
+user's explicit instruction — this kind of non-trivial architecture
+change needs confirmation before implementation, not after. It remains a
+fallback proposal only — see improvements.txt root cause JJ.
+
+Redirect-hijack protection, new-tab fallback (P72): revertOrCloseGamblingTab
+(tabId, url, sourceLabel) is now the shared revert/close action, called
+from three places. chrome.webNavigation.onCreatedNavigationTarget — fires
+when a page opens a NEW tab/window (window.open()/target="_blank"), tied
+to the SOURCE (already-registered) tab rather than the new one — logs
+{sourceTabId, newTabId, requestedUrl} (TEMPORARY diagnostic logging,
+'[background][JJ-debug]'); calls revertOrCloseGamblingTab() immediately if
+the requested URL already matches gambling patterns, otherwise records the
+new tabId in pendingNewTabs (a Map of tabId -> timestamp). A
+chrome.tabs.onUpdated listener then acts ONLY on tabIds present in
+pendingNewTabs, only within PENDING_NEW_TAB_WATCH_MS = 10000ms of being
+flagged — unlike P71, this listener ignores every tab NOT flagged via
+onCreatedNavigationTarget, so it can't fire on ordinary browsing. Both this
+listener and onCommitted delete a tab from pendingNewTabs once either one
+reaches it, to avoid double-acting on the same tab (the underlying
+chrome.tabs.update()/remove() calls are also idempotent if a race still
+causes both to fire once). pendingNewTabs entries are also cleared on
+chrome.tabs.onRemoved, alongside lastSafeUrlByTab.
+
+CURRENT STATE (i18n.js, welcome.html/welcome.js, popup.html/popup.js) — new/rewritten in P78
+-----------------------------------------------------------------------
+i18n.js: UI_LANGUAGE_STORAGE_KEY = 'uiLanguage', DEFAULT_UI_LANGUAGE =
+'vi'. LABEL_DISPLAY_KEYS maps the two non-neutral internal classifier
+labels to STRINGS keys, as raw string literals matching offscreen.js's
+CANDIDATE_LABELS — a duplication kept BY HAND, same as content.js's own
+GAMBLING_AD_LABEL constant (which only mirrors the first of the two);
+i18n.js is now a second, independent hand-synced copy of both strings, on
+top of that existing one — same "no shared-module setup" constraint
+that's already produced background.js's separately-duplicated gambling
+URL-pattern regexes. STRINGS = { en: {...}, vi: {...} } holds every user-facing
+string used across badges/popup/welcome/toolbar-tooltip. t(key, lang,
+vars) does {placeholder} substitution, falling back to
+STRINGS[DEFAULT_UI_LANGUAGE] then the raw key if a lookup misses.
+displayLabel(internalLabel, lang) is the one place an internal classifier
+label gets translated for display. Loaded via manifest.json's
+content_scripts (before content.js), background.js's importScripts(),
+and a <script> tag in popup.html/welcome.html.
+
+welcome.html/welcome.js: opened by background.js on fresh install only.
+Static bilingual markup (no JS-driven translation — no preference exists
+yet): a heading and two buttons (🇻🇳 Tiếng Việt / 🇬🇧 English). On click,
+sends SET_UI_LANGUAGE to background.js; if 'vi', redirects to popup.html
+(window.location.href) to complete the actual translator download via
+that already-working, now-language-aware flow; if 'en', shows a brief
+t('welcome_done_heading'/'welcome_done_body', 'en') confirmation and
+stops (no popup.html redirect — nothing to pre-download for 'en').
+
+popup.html/popup.js: popup.html previously hardcoded 100% Vietnamese
+markup directly; now holds only empty containers (#h1, #intro,
+#pendingList, #status, #enableBtn) that popup.js fills via t() once it
+reads uiLanguage (default DEFAULT_UI_LANGUAGE while that read is async,
+same pattern as content.js). languageName(code, forLang) now requests
+Intl.DisplayNames in the CHOSEN language, not hardcoded ['vi']. Every
+status message (checking/progress/done/error/unsupported/nothing-pending)
+goes through t() with the relevant key from i18n.js's STRINGS.
+
+Round-by-round history
+=========================================================================
+
+Round 1 (P1-P5, P7 first pass) — segment filtering, neutral label,
+multi-segment agreement. Triggered by "Pre-Communicator" (a UI fragment)
+scoring 0.83/0.72 on both gambling labels. Added EXCLUDED_ANCESTOR_
+SELECTOR + isSubstantial()/MIN_SEGMENT_WORDS; FLAG_THRESHOLD 0.5 -> 0.65;
+HIGH_CONFIDENCE_THRESHOLD; GAMBLING_KEYWORDS; decideFlag() requiring >=2
+qualifying segments or 1 at high confidence. offscreen.js: added a third
+NEUTRAL_LABEL candidate and switched multi_label: true -> false (reverted
+next round — see Round 2). New isDegenerateTranslation() guard.
+
+Round 2 (P2 corrected) — multi_label: false collapsed recall (root cause
+B: it only softmaxes raw entailment logits, ignoring contradiction, and
+those logits sit close together for this model regardless of content).
+Reverted to multi_label: true; added explicit neutralScoreOf() +
+NEUTRAL_MARGIN (0.15) comparison in segmentQualifies() instead of relying
+on softmax to enforce competition.
+
+Round 3 (P10) — extractSegments() rewritten: each heading immediately
+followed by a <p> concatenates into one segment before classifying,
+instead of each classified alone. Fixes root cause A's compressed-margin
+problem for the common heading+paragraph case.
+
+Round 4 (P12a, P13a, P14a) — document.title folded into whichever
+content unit comes first (three-way chain: title+heading+paragraph, not
+just title+heading) instead of classified standalone. GAMBLING_KEYWORDS:
+dropped "odds"/"vip rewards" (common non-gambling uses). New
+translationPath tracking surfaced as a badge confidence caveat
+(superseded by P38 in Round 12).
+
+Round 5 — toolbar popup added (manifest.json "action" key, new popup.html/
+popup.js) to give the built-in Translator/LanguageDetector download a real
+user gesture. offscreen.js records which language(s) are needed in
+chrome.storage.local; popup.js reads that list and calls create() on
+click.
+
+Round 6 — Round 5 regression fix: a bookkeeping call
+(clearTranslationGestureNeeded()) throwing took down the actual
+translation attempt with it. Wrapped in try/catch (later found to be
+treating a symptom, not the cause — see Round 7).
+
+Round 7 — real root cause: offscreen documents cannot use
+chrome.storage.local at all (chrome.runtime messaging works there; the
+storage API does not). Moved all storage reads/writes into background.js
+(a normal, fully-privileged context); offscreen.js now relays via
+MARK_TRANSLATION_PENDING/CLEAR_TRANSLATION_PENDING messages.
+
+Round 8 (P8) — segmentQualifies() restructured into two independent
+paths: (a) high-confidence score clearing NEUTRAL_MARGIN, or (b) a
+GAMBLING_KEYWORDS match with NO margin requirement. Fixed a real
+false-negative ("Lucky Coins... Turn to win free coins!" at 88%/87%
+rendering "no risk detected" because its margin over neutral was only
+0.094).
+
+Round 9 — chrome.runtime.onInstalled (gated on reason === 'install', not
+'update', so dev-reloads don't spam-reopen a tab) seeds
+pendingTranslationDownloads with Vietnamese + the language detector and
+opens popup.html in a new tab — this extension's first target audience is
+Vietnamese speakers.
+
+Round 10 (P15-P17, P19, P24, P25) — image-based ad detection
+(extractAdImageSignals(), later renamed extractAdSignals()), broader DOM
+coverage (extractLeafTextSegments() for SPA UI text), and mixed-language
+translation fixes (non-ASCII override for built-in-API translation;
+unified pre-filter). P18/P20-P23/P26 explicitly excluded/deferred this
+round.
+
+Round 11 (P27-P32, P35) — ad-signal scan logging (previously silent);
+broadened scanning to <iframe> + ad-slot <div>/<ins> containers;
+two-tier ad signal (generic corroboration vs. gambling-specific flag
+signal); post-translation segment pooling (poolShortSegments(),
+MAX_POOLED_SEGMENT_WORDS = 40); borderline/low-confidence badge state.
+
+Round 12 (P37-P40) — MutationObserver-based ad-signal rescan
+(watchForLateAds(), fixing the ad detector "only working once" due to
+lazy-loaded ads racing the one-shot scan); removed the local translation
+fallback model entirely (translateIfNeeded() now skips untranslatable
+segments instead of falling back); toolbar-icon "!" badge +
+stronger on-page caveat; stripped typographic punctuation before the
+non-ASCII "needs translation" test (was over-triggering on plain English
+copy).
+
+Round 13 (P41-P43) — excluded script/style/etc. tags + a code/data-
+density guard from the leaf-text and sentence-fallback extractors (a
+Next.js hydration script payload was leaking in and being translated +
+classified, slowing everything down); added "gambling"/"gamble" to
+GAMBLING_KEYWORDS and restructured decideFlag() to pool qualifying hits
+across both gambling labels (not per-label) for corroboration; translated
+popup.html/popup.js to Vietnamese. Investigated (P44, no fix) a reported
+extension size increase — not reproduced in the unpacked package.
+
+Round 14 (P45-P49) — 8 real still-undetected ad examples (all served via
+lh3.googleusercontent.com with no file extension) fixed via a broadened
+AD_BRAND_PATTERN (win/bet suffixes, 2-3 digit suffix), a new suspicious-
+CDN corroborating signal, and relaxing the mandatory .gif/.webp extension
+check. New P48 cluster inference ("whole container" scope, user's
+explicit choice) and P49: qualifying ad elements are DELETED from the
+page outright (user's explicit choice over a placeholder), applied to
+every qualifying signal including cluster-inferred siblings and late-
+discovered ads.
+
+Round 15 (P50-P55) — three bugs from Round 14: "px"-suffixed width/
+height attributes parsed to NaN (switched Number() to parseInt()); the
+CDN host check was an exact-string match missing lh6 (switched to a
+regex); P48's cluster inference swept in two unrelated movie-poster
+images (capped cluster inference by container candidate count, and
+reduced CONTAINER_SEARCH_MAX_DEPTH 6 -> 3); ads reappeared after removal
+because removal was gated on a signal-count comparison that never
+re-triggered on a 1-for-1 replacement (decoupled removal from that
+comparison; extended the observer's disconnect timeout 15s -> 120000ms).
+
+Round 16 (P56-P57) — a re-report of Round 15's own examples led to
+finding an undocumented 10-direct-match cap in extractAdSignals() that
+silently dropped later candidates (removed it); a newly-inserted ad
+persisting up to 500ms before removal led to a synchronous fast path in
+the MutationObserver callback (evaluateAdCandidate() factored out for
+reuse). Two new items proposed but explicitly NOT implemented pending
+confirmation: a full-page click-hijack-redirect report (root cause CC),
+and the user's own uncertain idea to skip text classification whenever a
+gambling ad is detected (root cause DD).
+
+Round 17 (P58c, P59) — user's decisions on Round 16's open items:
+implement P58c only for the redirect hijack (drop P58a/b), and implement
+the "change presentation" alternative for root cause DD instead of
+skipping classification. New chrome.webNavigation.onCommitted listener in
+background.js (new "webNavigation" permission) reverts/warns on a
+client_redirect-tagged navigation to a gambling-pattern URL.
+decideFlag()/renderBadge() distinguish an ad-signal-only flag from one
+with real text evidence.
+
+Round 17 follow-ups (P60-P69, in order) — a rapid iteration loop, each
+triggered by a fresh user report against the previous fix:
+- P60/P61: the redirect hijack sometimes opens a NEW tab (no prior safe
+  URL — added a close-the-tab fallback) and the cm88 ad's removal delay
+  turned out to trace to the MutationObserver never watching attribute
+  changes, only node insertions (added `attributes: true`).
+- P62: a real captured hijack proved the click-redirect was
+  `transitionType: 'link'` + `server_redirect` (a real full-page overlay
+  `<a href>`, not a JS `window.location` assignment) — broadened the
+  trigger condition accordingly. Confirmed working end-to-end afterward.
+- P63/P65 (answered, no code): the cm88 banner's disappearance was
+  confirmed NOT caused by this extension (a duplicate DOM element is what
+  actually gets removed); a separately-reported "redirect" was confirmed
+  to be a non-gambling TikTok/coupon hijack, correctly left alone by
+  design. User raised, then deferred, a general (non-gambling-specific)
+  anti-hijack scope question.
+- P66/P68: ad-image detection given its own, more permissive ancestor-
+  exclusion selector (only <nav> excluded, per the user's exact
+  specification); a real ad's brand signal turned out to live on its
+  wrapping `<a>`'s href rather than the `<img>` itself — folded the
+  wrapping anchor into the haystack, plus a hostname-specific relaxed
+  brand-pattern check (a brand token glued directly onto more hostname
+  text with no separator defeated the normal pattern's trailing word-
+  boundary requirement).
+- P69: deleting an ad left an empty but still-blocking full-viewport
+  popup overlay behind — added enclosing-overlay detection/removal,
+  scoped narrowly (inline position:fixed + full-viewport dimensions
+  only) given the user flagged this as skippable if risky.
+
+Round 18 (P70) — user reported a badge reading "an advertisement or
+promotion for online gambling — 90% (2 segments combined from multiple
+short page fragments)" with no matching 90% in the per-segment classifier
+log, correctly suspecting the ad result and the page-content result
+weren't being kept visually separate. Confirmed: AD_MATCH_CONFIDENCE
+(0.9) is a fixed pattern-match constant injected by decideFlag() for ad
+signals, so it never appears in offscreen.js's classifier output; the
+pooled-segment caveat was gated on ANY pooled text segment existing
+anywhere among latestResults, unrelated to whether the segment actually
+displayed was pooled. Fixed both: qualifying/aggregate entries now carry
+`pooled` per-entry (not a page-wide count) so the caveat only shows when
+the DISPLAYED score's own segment was pooled; a flagged-but-not-adOnly
+badge now says "(matched a gambling ad pattern, not page text)" when the
+winning hit is ad-sourced, so an ad-pattern score is never shown
+indistinguishable from a real classifier score.
+
+Round 18 follow-up (P71, IMPLEMENTED THEN REVERTED) — user reported two
+further real gambling redirects (both carrying `utm_medium=popunder`, the
+same ad-network pattern P62 already fixed once) that produced NO console
+output whatsoever, meaning chrome.webNavigation.onCommitted's listener
+callback apparently never ran for these navigations — confirmed via an
+actual regex test that both destination URLs DO match
+looksLikeGamblingUrl(), so this isn't a pattern-matching gap. A second,
+independent chrome.tabs.onUpdated detection path was implemented as a
+mitigation — then the user pointed out this was a non-trivial change made
+without their confirmation, and asked for it to be reverted and kept as a
+proposal only. background.js is back to the exact pre-P71 code. The
+underlying investigation continued: a later capture showed onCommitted
+firing correctly (full accurate log, matching gambling pattern) exactly
+ONCE early in the session, then going silent for further redirects in
+that same session.
+
+Round 19 (P72) — continued investigation, at the user's request, narrowed
+root cause JJ further with three more directly-confirmed facts: the
+service worker was verified NEVER inactive during a test where gemwin.biz
+was caught reliably (multiple times) but bom88.fashion was never logged
+even once — ruling OUT the idle-service-worker theory; the address bar
+DOES change to bom88.fashion's own URL (a real navigation, ruling out DOM
+injection); a NEW tab/window opens for bom88.fashion, unlike gemwin.biz's
+in-place redirect; a DevTools console-filter search (not just visual
+scanning) confirmed truly zero log entries for bom88.fashion, ruling out
+"missed it in the noise." Conclusion: a suspected Chromium-level
+registration race specific to brand-new tabs' first navigation. At the
+user's explicit request, implemented the proposed fix: chrome.webNavigation.
+onCreatedNavigationTarget (tied to the SOURCE tab, not the new one, so not
+subject to the same race) flags freshly-created tabs; a chrome.tabs.
+onUpdated listener scoped ONLY to those flagged tabs (not all tabs, unlike
+the reverted P71) catches the eventual gambling-pattern navigation if
+onCommitted misses it. See improvements.txt root cause JJ for the full
+investigation chain and implementation detail.
+
+Round 20 (P73, P74) — two real bug reports. (1) An ad-heavy page had 5
+gambling ad banners detected and removed (logged), but the badge showed a
+stale "borderline — 85% (social casino...)" reading with no mention of
+ads — traced to watchForLateAds()'s fast path never updating
+latestImageSignals or calling render() (it only ever removed elements),
+compounded by the debounced rescan REPLACING latestImageSignals instead
+of accumulating (removed elements never reappear in a later scan, so
+replacing could silently drop an earlier detection). The user also asked
+for the ad and text signals to be shown as two SEPARATE badges instead of
+one merged badge picking a winner. Fixed both: decideFlag() split into
+decideAdFlag()/decideTextFlag(); renderBadge() replaced with
+renderBadges() showing up to two stacked badges; the fast path now
+records signals and renders immediately; the debounced rescan now
+accumulates instead of replacing. (2) A full-viewport popup overlay
+(Tailwind `fixed inset-0` classes, not inline style) with a completely
+bare, image-less <a href> click-trap and a "close ad" button was never
+detected at all — extractAdSignals() only scans img/iframe/ad-slot
+candidates, and P69's overlay check reads inline style only. Added
+findBareOverlayAdAnchors() (P74): a new candidate class for bare anchors
+qualifying on their own href/rel signals, paired with a computed-style-
+aware overlay walk-up (findEnclosingOverlayLoose()) used only for this
+already-qualifying-anchor path, not P69's original arbitrary walk-up. See
+improvements.txt root causes KK and LL for full detail.
+
+Round 21 (P75) — the SAME popup from Round 20/P74 was reported again,
+still covering the page — the console log this time showed its <a> WAS
+found and removed (5 times), but logged as a blank `<a> alt="" src=""`
+with no "full-viewport overlay" wording, confirming
+findEnclosingOverlayLoose() ran but never found the enclosing div. Root
+cause: looksLikeFullViewportOverlayComputed() relied solely on
+getBoundingClientRect(), which reflects an element's current PAINTED/
+transformed bounds — a popup caught mid-enter-transition (opacity/scale,
+near-universal for these) can measure smaller than the viewport even
+though its `inset: 0` layout box is already correctly pinned full-screen
+throughout, since a CSS transform doesn't touch top/right/bottom/left at
+all. Fixed by checking computed inset (top/right/bottom/left all 0)
+first, before falling back to explicit width/height and then
+getBoundingClientRect() as a last resort. Also fixed, independently
+reported as a "weird log": removeAdElements()'s log always assumed
+alt/src (image attributes), printing a blank line for every removed
+anchor — added describeRemovedElement() to log href/rel for <a> instead.
+
+Round 22 (P76) — user tested P75's fix on a real film-streaming site and
+hit two uncaught errors from the SITE'S OWN Next.js bundle (not this
+extension's code): "insertBefore"/"removeChild" NotFoundError, then the
+whole page went black. Root cause: React (and most SPA frameworks) keep
+their own virtual-DOM tree in sync with the real DOM; our overlay.remove()
+doesn't throw anything itself, but if the framework still held a
+reference into that subtree, its bookkeeping goes silently wrong, and its
+OWN next reconciliation pass throws trying to manipulate a node that's no
+longer there — a bigger, more framework-entangled subtree (an overlay:
+backdrop + nested divs + a close button) is categorically riskier to
+physically delete than the single leaf elements this extension had been
+deleting successfully for many rounds. Fixed: the overlay branch of
+removeAdElements() now calls hideOverlayElement() (display:none +
+pointer-events:none, `!important`) instead of .remove() — same visual/
+functional result for the user, but the framework's virtual tree never
+discovers anything missing. Marked hidden overlays with
+`data-risk-ext-hidden`, folded into AD_EXCLUDED_ANCESTOR_SELECTOR so they
+don't keep re-triggering "found" on every later scan. Leaf-element
+removal (no overlay) is unchanged, still deletes outright.
+
+Round 23 (P77) — user retested P76's fix on the same film site: IDENTICAL
+insertBefore/removeChild errors, meaning P76 hadn't actually stopped the
+crash. Traced to a real gap in P76's own implementation: removeAdElements()
+only ever checked for an overlay ABOVE the element being processed
+(findEnclosingOverlay(el), ancestor-only), never whether the element
+itself already WAS the overlay. But findBareOverlayAdAnchors() (P74/P75)
+can already resolve ITS OWN target to the overlay div directly when its
+computed-style check succeeds — meaning the element arriving in
+removeAdElements() for exactly this popup often already IS the overlay,
+not a separate descendant of one. The ancestor-only check silently missed
+this, fell through to the leaf branch, and called el.remove() directly on
+the overlay — reintroducing the exact crash P76 was built to prevent.
+Fixed: removeAdElements() now checks whether `el` itself is a full-
+viewport overlay (both inline and computed variants) BEFORE falling back
+to the ancestor walk. See improvements.txt root cause MM follow-up.
+CONFIRMED by the user on a retest against the real film site — root
+cause MM is resolved.
+
+Round 24 (P78) — feature request, not a bug report: a first-run language
+choice (Vietnamese or English), shown bilingually since no preference
+exists yet; the choice driving all user-facing text afterward (badges,
+popup, toolbar tooltip); and Vietnamese specifically being what triggers
+the vi->en translator pre-seed on install (previously unconditional for
+every install regardless of who was using it). New files: i18n.js
+(shared STRINGS table + t()/displayLabel(), loaded into every execution
+context via content_scripts/importScripts()/<script> tags — this project
+has no bundler), welcome.html/welcome.js (the first-run picker,
+replacing the direct popup.html open on install). Rewrote popup.html
+(previously 100% hardcoded Vietnamese) to hold empty containers populated
+by an i18n-aware popup.js. Updated background.js (setUiLanguage(),
+SET_UI_LANGUAGE handler, i18n-aware updateToolbarBadge()) and content.js
+(renderBadges() takes a `lang` param; main() loads uiLanguage from
+storage, same async-with-fallback pattern already used elsewhere).
+Developer-facing console.log/console.warn diagnostics and offscreen.js's
+classifier-facing CANDIDATE_LABELS/NEUTRAL_LABEL are deliberately NOT
+translated — explained to the user as a scope decision, not silently
+assumed. See improvements.txt root cause NN for the full write-up.
+
+Round 25 (P79) — two reports after Round 24's i18n work. (1) The SAME
+uk88chinhhang.com popup (already fixed across P74-P77) resurfaced —
+still hidden per data-risk-ext-hidden being present, and
+pointer-events:none !important still intact, but display had reverted to
+`flex`. Root cause: the popup's OWN timer script (evidenced by its
+time-click-close/time-click-image-to-hide attributes) reassigns
+style.display directly, which silently overwrites an inline !important
+value — !important only wins a cascade fight against a DIFFERENT rule,
+it does nothing to protect a property from being reassigned outright in
+the SAME inline declaration later. Fixed with a real cascade-level
+defense: ensureHideStyleInjected() adds one idempotent `<style>` element
+with an !important rule keyed on [data-risk-ext-hidden] — a stylesheet
+!important declaration beats a non-important inline one regardless of
+write order, so it holds no matter how many times the site's script
+resets display afterward. (2) An unrelated "Uncaught TypeError: Cannot
+read properties of undefined (reading 'startTime')" at
+`et.reportAllChanges`, from an anonymous VM-evaluated script — not this
+extension's code (no matching file/function anywhere in it). Matches the
+`web-vitals` library's internal naming; almost certainly the site's own
+third-party analytics code. Didn't crash anything; the user explicitly
+deprioritized it. Documented as an observation only (improvements.txt
+root cause OO) — no fix attempted, no clear safe intervention available
+from extension code for what's a defensive-coding gap in someone else's
+library.
+
+Round 26 (project reorganization, no code behavior change) — the user
+asked for the project's files to be grouped into directories where that
+matches standard practice, explicitly leaving the decision of HOW MUCH to
+reorganize up to judgment ("you don't need to do this if you think the
+current project files look clean enough"). Moved changes.txt and
+improvements.txt into a new docs/ directory (via `git mv`, preserving
+history) — zero runtime risk, since nothing in the extension's own code
+ever references these files; they're pure project/dev documentation.
+DELIBERATELY did NOT move the extension's runtime files (manifest.json,
+background.js, content.js, i18n.js, offscreen.html/js, popup.html/js,
+welcome.html/js) into subdirectories, despite there now being 10 of them
+at the root — checked the actual cross-references first (not assumed)
+and found two DIFFERENT relative-path resolution rules would need to be
+gotten right simultaneously: chrome.* API calls (chrome.runtime.getURL(),
+chrome.offscreen.createDocument(), manifest.json's own path fields) all
+resolve relative to the EXTENSION ROOT regardless of the calling file's
+location, while HTML <script src="..."> tags and offscreen.js's ES
+module `import ... from './libs/transformers.web.min.js'` resolve
+relative to the DOCUMENT/MODULE's OWN location — the second one is the
+exact CSP-sensitive bare-specifier patch documented in offscreen.html's
+own comment, already established as fragile. Nesting these files would
+need careful, simultaneous updates across manifest.json, background.js,
+offscreen.html, popup.html, welcome.html, and offscreen.js, in a project
+with no automated test suite and no bundler to catch a wrong path — a
+real, non-trivial regression risk for a purely cosmetic reorganization of
+files whose flat layout already matches standard practice for a
+buildless, manifest-relative-path MV3 extension (this is how Chrome's own
+official minimal-extension samples are laid out). libs/, icons/,
+test-pages/ were already properly separated and needed no changes.
+README.md's references to improvements.txt/changes.txt updated to
+docs/improvements.txt / docs/changes.txt.
+
+Not yet implemented
+----------------------
+Everything marked [OPEN] in improvements.txt's status table: P6
+(fine-tune/replace the model), P9 (structural-role trust weighting), P11
+(don't trust the ad-vs-social sub-label without a score gap), P13b/P13c
+(translation content-quality heuristic — now largely moot post-P38),
+P14b/P14c (hypothesis rewording / 4th label), P18 (canvas/OCR, out of
+scope), P20-P23 (classification speed — deliberately excluded from every
+round at the user's request), P26 (mixed-language full candidate list,
+deferred pending usage data), P33/P34/P36 (tracking notes, not code), P44
+(size investigation, no fix identified), P64 (all_frames/iframe reach,
+deprioritized), P67 (CDN-independent qualifying path, deprioritized), P71
+(second detection path for the redirect hijack — implemented once,
+reverted at the user's request, needs confirmation before it's rebuilt).
+General (non-gambling-specific) anti-hijack protection was raised and
+deliberately left for later at the user's request.
+
+Not yet verified
+-------------------
+No automated test run or live browser load against test-pages/ for any
+round in this file — every threshold/margin/cap (FLAG_THRESHOLD,
+HIGH_CONFIDENCE_THRESHOLD, NEUTRAL_MARGIN, MIN_SEGMENT_WORDS, MAX_POOLED_
+SEGMENT_WORDS, CONTAINER_SEARCH_MAX_DEPTH, CONTAINER_MAX_CANDIDATES,
+OVERLAY_SEARCH_MAX_DEPTH) is a reasoned starting value, not tuned against
+a labeled set.
+
+Confirmed working end-to-end by the user: the built-in translator
+(Round 5/7/8); root cause CC's gambling-redirect blocking, on a real
+gambling redirect (P58c/P62); root cause LL/MM's overlay hide-not-delete
+fix (P74-P77), on the real film site that originally crashed — overlay is
+now removed from view AND the host page's own React app no longer throws.
+
+Specific items still genuinely open, most recent first:
+- P79's stylesheet-enforced hide has NOT been re-tested against the
+  actual popup that resurfaced — reasoned from CSS cascade precedence
+  (an !important stylesheet rule beats a non-important inline one
+  regardless of write order), not confirmed live. The one scenario it
+  would NOT cover: if the site's script ALSO sets !important itself when
+  resetting display — not evidenced in the resurfaced markup (which
+  showed a plain `display: flex`), but not ruled out either.
+- P78 (i18n) has NOT been checked in a live browser at all — no install
+  flow run, no welcome.html click-through, no badge rendered in either
+  language. See improvements.txt root cause NN for the specific untested
+  risk (content.js's async uiLanguage load racing the first render()).
+- The earlier open question here — whether display:none (even with
+  `!important`) is enough to defeat a popup that re-shows itself via its
+  own JS — turned out to be exactly what happened (P79 above): the
+  inline-only !important was defeated, just not by a "visible class"
+  toggle as guessed, by a direct style.display reassignment instead.
+- P75's computed-inset overlay check has NOT been confirmed against a
+  real repeat of the reported popup — this project has no way to
+  reproduce a live ad-network popup to test against, only the pasted
+  markup and console logs already seen. If the popup's entrance
+  animation changes `inset`/width/height via JS rather than a pure CSS
+  transform, P75 wouldn't help either — the exact animation mechanism
+  isn't known, only its downstream symptom (P74's original
+  getBoundingClientRect()-only check failing).
+- P73 (two-badge split + fast-path/debounced-rescan accumulation fix) has
+  NOT been checked against a real live page — traced against the exact
+  reported evidence (console logs) but not confirmed end-to-end in a
+  browser. P70's superseded ad-sourced wording is moot now that ad and
+  text are separate badges.
+- P72 (chrome.webNavigation.onCreatedNavigationTarget + scoped
+  chrome.tabs.onUpdated fallback for root cause JJ's new-tab race) has NOT
+  been verified against a real repeat of the bom88.fashion case — this
+  project has no way to reproduce a live popunder to test against. Also
+  unverified: whether PENDING_NEW_TAB_WATCH_MS = 10000 is long enough (or
+  too long) in practice, and whether onCreatedNavigationTarget itself
+  reliably fires for this popunder pattern (the whole fix rests on that
+  event NOT being subject to the same registration race as onCommitted —
+  reasoned, not proven).
+- P66/P68 haven't been re-checked against the real live page that
+  reported "haywin"/"group"/"ads-banner"/the persisting cm88 banner to
+  confirm all four are now actually removed — verified by hand and with
+  throwaway regex tests against the pasted markup only. P66's loosened
+  ancestor exclusion also hasn't been checked for new false positives on
+  ordinary (non-ad) aside/header/footer content now being scanned.
+- P69 hasn't been checked against a real page — the ancestor-walk depth
+  was traced by hand against the exact structure pasted; also unverified
+  whether removing the overlay leaves any side-effect artifact behind
+  (e.g. a body scroll-lock the popup script applied elsewhere, which this
+  fix wouldn't undo).
+- Root cause CC: the TEMPORARY diagnostic logging in background.js
+  should stay until confirmed the revert/close branch itself has fired
+  on a real hijack (not just that the trigger condition matched);
+  GAMBLING_BRAND_PATTERN/GAMBLING_KEYWORD_PATTERN in background.js have
+  no automated check keeping them in sync with content.js's originals.
+- P52/P53's CONTAINER_MAX_CANDIDATES (15) and CONTAINER_SEARCH_MAX_DEPTH
+  (3) could now make findContainer() miss some legitimately-clustered ad
+  blocks sitting more than 3 levels below their shared container — an
+  accepted recall/precision trade-off, not separately confirmed either
+  way.
+- P54's every-rescan removeAdElements() call hasn't been checked for
+  performance impact on a page with a very large number of ad candidates
+  (called every 500ms for up to 2 minutes while the observer is active).
+- Rounds 1-13 (pre-Round-14 changes) have never been checked against
+  test-pages/ or a real page beyond the specific bug reports that
+  triggered each fix — see git history / earlier revisions of this file
+  for the per-round detail if needed; nothing since has surfaced evidence
+  any of them regressed.

@@ -7,10 +7,18 @@ pattern-match path for ad images/iframes. When it finds a gambling ad, it
 deletes it from the page. It also reverts/closes tabs that get hijacked
 into redirecting to a gambling site on any click. No fine-tuning, no risk
 scoring, no exposure tracking yet — see "Known limitations" below.
+Tested (as of 2026-09-07) against 2 real websites carrying real gambling
+ads, in addition to the bundled `test-pages/` fixtures — see
+`docs/improvements.txt`'s "Field validation" note and `docs/changes.txt`
+for what that testing has and hasn't confirmed so far.
 
-First target audience is Vietnamese speakers: the popup UI is in
-Vietnamese, and a fresh install seeds Vietnamese as the first on-device
-translation language to enable (see "Translation pipeline").
+First target audience is Vietnamese speakers, but the extension is
+bilingual: a fresh install opens a simple language-choice page
+(`welcome.html`) shown in both Vietnamese and English at once, and
+everything the extension displays afterward — page badges, the toolbar
+popup, the toolbar tooltip — follows whichever one is picked (see
+"Display language"). Developer-facing console logs stay in English
+regardless of that choice.
 
 ## How a page gets scanned
 
@@ -57,13 +65,47 @@ The built-in API can only trigger its own model *download* in response to
 a real user click — never from the offscreen document, which never gets
 one. `popup.html`/`popup.js` exists specifically to supply that click: it
 lists whichever language(s) `offscreen.js` has recorded as needed and
-downloads them on click. On first install, this popup opens automatically
-in a new tab, pre-seeded to offer Vietnamese + the language detector, so
-the primary audience has something to enable with one click immediately
-rather than waiting to hit a translation caveat first.
+downloads them on click. Vietnamese is pre-seeded as a pending download
+**only if the user picked Vietnamese** on the first-install welcome page
+(see "Display language" below) — previously this was unconditional for
+every install regardless of who was using it.
 
 Each step logs clearly which path ran, so `[offscreen]` console output
 tells you exactly why a given segment took the path it did.
+
+## Display language
+
+On first install, `background.js` opens `welcome.html` — a small page
+shown in both Vietnamese and English at once (no language preference
+exists yet to pick one), asking which language the extension itself
+should use. That choice is stored in `chrome.storage.local`
+(`uiLanguage`) and drives every genuinely user-facing piece of text
+afterward: the page badges (`content.js`), the toolbar popup
+(`popup.html`/`popup.js`), and the toolbar icon's tooltip
+(`background.js`). Picking Vietnamese also pre-seeds the vi→en
+translator as a pending download, same as installs did unconditionally
+before this existed; picking English does not, though a Vietnamese page
+visited later still triggers the normal on-demand "click the toolbar
+icon to enable" flow regardless of this choice.
+
+`i18n.js` holds the shared string table both languages pull from —
+loaded into every execution context that needs it (content scripts, the
+background service worker via `importScripts()`, and each extension page
+via a `<script>` tag), since this project has no bundler/module system to
+share code another way. It deliberately does **not** cover two things:
+developer-facing `console.log`/`console.warn` diagnostics anywhere in the
+extension (always English, so they keep matching what's quoted in
+`docs/improvements.txt`/`docs/changes.txt` and stay easy to paste into a
+bug report), and the classifier's own candidate labels in `offscreen.js`
+(`CANDIDATE_LABELS`/`NEUTRAL_LABEL` — these are English hypothesis text
+scored by the model itself, not display text; `i18n.js`'s
+`displayLabel()` is the separate, display-only translation layer between
+those internal labels and what a badge actually shows).
+
+An install that predates this feature (upgraded rather than freshly
+installed) never saw `welcome.html`, so `uiLanguage` stays unset for it —
+everything falls back to Vietnamese, matching this extension's original
+all-Vietnamese behavior, so no existing user sees a change.
 
 ## Ad detection and removal
 
@@ -192,6 +234,6 @@ loads should be fast.
   visible link that happens to route through a tracking redirect to a
   matching domain, and it doesn't cover non-gambling hijacking schemes at
   all (see "Redirect-hijack protection" above).
-- See `improvements.txt` for the full, current list of known open issues,
-  proposals, and design trade-offs; `changes.txt` for exactly what's
-  shipped and what's still unverified against a real page.
+- See `docs/improvements.txt` for the full, current list of known open
+  issues, proposals, and design trade-offs; `docs/changes.txt` for
+  exactly what's shipped and what's still unverified against a real page.

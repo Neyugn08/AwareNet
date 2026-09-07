@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="vi">
+<html>
   <head>
     <meta charset="utf-8" />
     <title>Digital Risk Awareness</title>
@@ -52,16 +52,12 @@
     </style>
   </head>
   <body>
-    <h1>Dịch ngay trên thiết bị</h1>
-    <p>
-      Các trang không phải bằng tiếng Anh sẽ được dịch ngay trên thiết bị trước
-      khi được quét để phát hiện nội dung liên quan đến cờ bạc. Trình dịch tích
-      hợp của Chrome chỉ có thể tải mô hình lần đầu sau khi người dùng thực hiện
-      một thao tác nhấp chuột. Vì vậy, hãy nhấn nút bên dưới để bật tính năng này.
-    </p>
+    <h1 id="h1"></h1>
+    <p id="intro"></p>
     <div id="pendingList"></div>
-    <button id="enableBtn">Bật dịch trên thiết bị</button>
+    <button id="enableBtn"></button>
     <div id="status"></div>
+    <script src="i18n.js"></script>
     <script src="popup.js"></script>
   </body>
 </html>
