@@ -8,6 +8,20 @@
 // see improvements.txt), so segments below this word count never reach the
 // classifier at all.
 const MIN_SEGMENT_WORDS = 4;
+// P91 (root cause SS): some sites (service-worker-backed PWAs especially)
+// render an initial loading-placeholder shell and only mount their real
+// content well after `document_idle`/`load` — a real reported example
+// went from 0 to 4 root children ~536ms after `load`. main()'s one-shot
+// classify() call can catch nothing but the placeholder text ("chikari
+// didn't finish loading.") if it runs before that. watchForLateAds()'s
+// existing debounced rescan (already running for ad signals) also
+// re-extracts TEXT segments and reclassifies whenever they've changed
+// since the last classify attempt — capped at this many retries per
+// page/route so a page with continuously-changing text (a live ticker, a
+// countdown) can't turn this into an unbounded reclassify-every-500ms
+// loop for the observer's whole ~2-minute lifetime; late-boot content
+// realistically stabilizes within the first few retries.
+const TEXT_RECLASSIFY_MAX_ATTEMPTS = 5;
 // Container elements whose text is UI chrome, not page content — nav
 // labels, buttons, footers — and shouldn't be classified either. TEXT
 // EXTRACTION ONLY — see AD_EXCLUDED_ANCESTOR_SELECTOR below for the
@@ -1152,6 +1166,22 @@ function renderBadges(best, adFlag, textFlag, untranslatableCount, lang) {
   let latestImageSignals = initialAds.signals;
   let latestResults = [];
   let latestUntranslatableCount = 0;
+  // P91: tracks what classifySegments() was last actually called with, so
+  // the debounced rescan below can tell "content genuinely changed since
+  // we last classified" from "nothing new, don't bother reclassifying".
+  let lastClassifiedSegmentsKey = null;
+  // P91: bounds how many late-boot reclassify retries this page/route
+  // gets — see TEXT_RECLASSIFY_MAX_ATTEMPTS's own comment. Reset on each
+  // genuine SPA route change (handleSoftNavigation() below), since a new
+  // route can independently need its own late-boot grace period.
+  let textReclassifyAttemptsRemaining = TEXT_RECLASSIFY_MAX_ATTEMPTS;
+  // P90: bumped on every classifySegments() call; a response is only
+  // applied if it's still the MOST RECENTLY issued request by the time it
+  // arrives — otherwise it's a stale response from a superseded call
+  // (now a real possibility with multiple classifySegments() call sites:
+  // initial load, P90's SPA-route reclassify, P91's late-boot retry) and
+  // applying it would overwrite newer, more correct state with older data.
+  let classifyRequestId = 0;
   // P78 (i18n): sensible default while the real preference loads
   // (matches i18n.js's DEFAULT_UI_LANGUAGE) — updated in place, then
   // re-rendered, once chrome.storage.local resolves below. Async, so an
@@ -1217,7 +1247,11 @@ function renderBadges(best, adFlag, textFlag, untranslatableCount, lang) {
   // elements, see its own comment), so calling it every pass is safe.
   // The count comparison is kept, but now only gates the badge
   // re-render, which is a cheaper/cosmetic decision than removal.
-  (function watchForLateAds() {
+  // P83 (root cause QQ): refactored from an anonymous one-shot IIFE into
+  // a named, re-callable function — see the pageshow/bfcache handler
+  // below, which needs to start a FRESH observer window, not just run
+  // once at initial page load.
+  function watchForLateAds() {
     let debounceTimer = null;
     const observer = new MutationObserver((mutations) => {
       // P57 (root cause BB): a fast path, checked synchronously on
@@ -1317,6 +1351,30 @@ function renderBadges(best, adFlag, textFlag, untranslatableCount, lang) {
           latestImageSignals = latestImageSignals.concat(fresh.signals);
           render();
         }
+        // P91 (root cause SS): a real report — a service-worker-backed
+        // site rendered only a loading-placeholder shell at document_idle
+        // (root went from 0 to 4 children ~536ms after `load`), so the
+        // one-shot classifySegments() call at the bottom of main() had
+        // nothing real to classify yet — it sent the placeholder text
+        // itself ("chikari didn't finish loading.") and never learned
+        // about the site's actual content once it finally mounted. This
+        // observer is already re-scanning the DOM for ad signals on every
+        // mutation batch; extending the same debounced pass to also
+        // re-extract TEXT segments and reclassify whenever they've
+        // genuinely changed since the last attempt closes the same gap
+        // for text that P54/P57/P60 already closed for ad images —
+        // capped via textReclassifyAttemptsRemaining so this can't turn
+        // into an unbounded reclassify loop on a page whose text keeps
+        // changing for other reasons (see TEXT_RECLASSIFY_MAX_ATTEMPTS's
+        // own comment).
+        if (textReclassifyAttemptsRemaining > 0) {
+          const freshSegments = extractSegments();
+          const freshKey = JSON.stringify(freshSegments);
+          if (freshKey !== lastClassifiedSegmentsKey) {
+            textReclassifyAttemptsRemaining--;
+            classifySegments(freshSegments);
+          }
+        }
       }, 500);
     });
     if (document.body) {
@@ -1335,40 +1393,146 @@ function renderBadges(best, adFlag, textFlag, untranslatableCount, lang) {
     // re-injection (a site retrying forever would still eventually
     // outlast this), just outlasts realistic real-world cases.
     setTimeout(() => observer.disconnect(), 120000);
-  })();
-
-  if (segments.length === 0) {
-    // Nothing worth sending to the classifier (yet — the observer above
-    // is still watching for late ad injections even in this branch).
-    render();
-    return;
   }
+  watchForLateAds();
 
-  chrome.runtime.sendMessage({ target: 'background', type: 'ENSURE_OFFSCREEN' }, (ack) => {
-    if (chrome.runtime.lastError || !ack || !ack.ok) {
-      console.warn(
-        '[risk-ext] could not set up offscreen document:',
-        (chrome.runtime.lastError && chrome.runtime.lastError.message) || (ack && ack.error)
-      );
+  // P83 (root cause QQ): a real report — ad removal "didn't work at all"
+  // on some page loads (not a single ad removed), but a full refresh of
+  // the SAME page fixed it every time. Classic symptom of Chrome's back/
+  // forward cache (bfcache): restoring a page from it does NOT re-run
+  // content scripts — document_idle, and everything in main() above,
+  // never fires again — while a full refresh always bypasses bfcache
+  // entirely, which is exactly why it "just worked." The pageshow
+  // event's `persisted` flag is Chrome's own signal for "this page was
+  // just restored from bfcache, not freshly loaded." On that signal: an
+  // immediate rescan (catches ads already sitting in the DOM at the
+  // moment of restoration) AND a FRESH watchForLateAds() call (catches
+  // ads the site's own script inserts asynchronously shortly after
+  // resuming — the ORIGINAL 120-second observer window may have already
+  // elapsed and disconnected long before the user navigated away and
+  // back, especially for a page they'd already been browsing a while).
+  window.addEventListener('pageshow', (event) => {
+    if (!event.persisted) return;
+    const fresh = extractAdSignals();
+    removeAdElements(fresh.elements);
+    if (fresh.signals.length > 0) {
+      latestImageSignals = latestImageSignals.concat(fresh.signals);
+      render();
+    }
+    watchForLateAds();
+  });
+
+  // P87 (root cause QQ follow-up): P83's bfcache fix didn't fully resolve
+  // the "ad removal didn't work, refresh fixed it" report — SPA (single-
+  // page-app) client-side route changes are a separate, likely MORE
+  // common cause of the exact same symptom. Sites like the ones this
+  // project has been tested against (Next.js-based) commonly navigate
+  // between "pages" via the History API (history.pushState/replaceState)
+  // rather than a real browser navigation — the URL and on-screen content
+  // change, but document_idle never fires again, so main() never
+  // restarts, and if the ORIGINAL watchForLateAds() window (120s) had
+  // already elapsed by the time the user browsed to a DIFFERENT in-app
+  // route, nothing would ever notice that route's ads. A real refresh
+  // always forces a genuine navigation, restarting everything fresh —
+  // exactly why it "just worked" every time. Wrapping pushState/
+  // replaceState (a standard, low-risk technique — the original method
+  // is always called via .apply(), so page behavior is unaffected) plus
+  // listening for popstate (back/forward within an SPA) covers the two
+  // ways a client-side router changes the URL.
+  // P90 (root cause RR): a real report — the CONTENT badge showed a
+  // flagged score, but manually checking every segment actually on the
+  // page found nothing close to it. Root cause: a client-side (SPA) route
+  // change is logically a DIFFERENT page, but this handler never reset
+  // latestResults/latestUntranslatableCount, and never reset
+  // latestImageSignals either (only ever concatenated new ad signals onto
+  // it) — so both the TEXT classification (score, label, the "borderline"
+  // vs "flagged" state, and the console's "per-segment results" log) and
+  // the running ad-signal list kept describing whichever route was loaded
+  // at the ORIGINAL document_idle, no matter how many further in-app
+  // routes the user visited afterward. P83/P87 already re-scan ADS
+  // freshly on every route change (the elements themselves genuinely do
+  // get found/removed correctly) — the bug was specifically that the
+  // OLD route's accumulated results/signals were never cleared, so a
+  // stale reading kept being re-rendered (render() below) on top of
+  // whatever the new route's own scan found. Reset first, then treat this
+  // exactly like a fresh page: rescan ads AND re-run the full text
+  // extract+classify round trip (classifySegments(), factored out of
+  // main()'s own tail for exactly this reuse).
+  let lastKnownHref = location.href;
+  function handleSoftNavigation() {
+    if (location.href === lastKnownHref) return;
+    lastKnownHref = location.href;
+    latestImageSignals = [];
+    latestResults = [];
+    latestUntranslatableCount = 0;
+    // P91: a new route gets its own late-boot grace period — it can
+    // independently render an initial loading placeholder before its real
+    // content mounts, same as a fresh page load can.
+    textReclassifyAttemptsRemaining = TEXT_RECLASSIFY_MAX_ATTEMPTS;
+    const fresh = extractAdSignals();
+    removeAdElements(fresh.elements);
+    latestImageSignals = fresh.signals;
+    render(); // clears any stale badge immediately, before classifySegments()'s async round trip resolves
+    classifySegments(extractSegments());
+    watchForLateAds();
+  }
+  for (const method of ['pushState', 'replaceState']) {
+    const original = history[method];
+    history[method] = function (...args) {
+      const result = original.apply(this, args);
+      handleSoftNavigation();
+      return result;
+    };
+  }
+  window.addEventListener('popstate', handleSoftNavigation);
+
+  // P90 (root cause RR): factored out of the bottom of main() so
+  // handleSoftNavigation() (below) can re-run the SAME classify round
+  // trip for a new SPA route, not just the ad-signal rescan it already
+  // did — see handleSoftNavigation()'s own comment for the bug this
+  // closes. P91: also called from watchForLateAds()'s debounced rescan
+  // now (late-boot retry) — see classifyRequestId's own comment above for
+  // why a stale-response guard became necessary once there were multiple
+  // call sites that can each fire while an earlier call is still pending.
+  function classifySegments(newSegments) {
+    const requestId = ++classifyRequestId;
+    lastClassifiedSegmentsKey = JSON.stringify(newSegments);
+    if (newSegments.length === 0) {
+      // Nothing worth sending to the classifier (yet — the observer above
+      // is still watching for late ad injections even in this branch).
+      render();
       return;
     }
 
-    chrome.runtime.sendMessage(
-      { target: 'offscreen', type: 'CLASSIFY_TEXT', payload: { segments } },
-      (response) => {
-        if (chrome.runtime.lastError) {
-          console.warn('[risk-ext] no response from offscreen:', chrome.runtime.lastError.message);
-          return;
-        }
-        if (!response || !response.ok) {
-          console.warn('[risk-ext] classification failed:', response && response.error);
-          return;
-        }
-        console.log('[risk-ext] per-segment results:', response.results);
-        latestResults = response.results;
-        latestUntranslatableCount = response.untranslatableCount || 0;
-        render();
+    chrome.runtime.sendMessage({ target: 'background', type: 'ENSURE_OFFSCREEN' }, (ack) => {
+      if (chrome.runtime.lastError || !ack || !ack.ok) {
+        console.warn(
+          '[risk-ext] could not set up offscreen document:',
+          (chrome.runtime.lastError && chrome.runtime.lastError.message) || (ack && ack.error)
+        );
+        return;
       }
-    );
-  });
+
+      chrome.runtime.sendMessage(
+        { target: 'offscreen', type: 'CLASSIFY_TEXT', payload: { segments: newSegments } },
+        (response) => {
+          if (requestId !== classifyRequestId) return; // superseded by a newer classifySegments() call — this response is stale, discard it
+          if (chrome.runtime.lastError) {
+            console.warn('[risk-ext] no response from offscreen:', chrome.runtime.lastError.message);
+            return;
+          }
+          if (!response || !response.ok) {
+            console.warn('[risk-ext] classification failed:', response && response.error);
+            return;
+          }
+          console.log('[risk-ext] per-segment results:', response.results);
+          latestResults = response.results;
+          latestUntranslatableCount = response.untranslatableCount || 0;
+          render();
+        }
+      );
+    });
+  }
+
+  classifySegments(segments);
 })();

@@ -203,20 +203,16 @@ const lastSafeUrlByTab = new Map();
 // redirect technique to dodge popup blockers) — in that case there's
 // nothing legitimate to go back to, so close the tab outright instead
 // of reverting it to a blank page and leaving it lingering open.
-// Shared by both the onCommitted listener below and root cause JJ's
-// onCreatedNavigationTarget-based path.
-function revertOrCloseGamblingTab(tabId, url, sourceLabel) {
+function revertOrCloseGamblingTab(tabId, currentUrl, sourceLabel) {
   const safeUrl = lastSafeUrlByTab.get(tabId);
   const hasRealSafeUrl = safeUrl && safeUrl !== 'about:blank';
   if (hasRealSafeUrl) {
-    console.log(`[background] (${sourceLabel}) reverting a redirect to a gambling-pattern URL (tab ${tabId}): ${url} -> ${safeUrl}`);
+    console.log(`[background] (${sourceLabel}) reverting tab ${tabId}: ${currentUrl} -> ${safeUrl}`);
     chrome.tabs.update(tabId, { url: safeUrl }).catch((err) => {
       console.warn('[background] could not revert redirected tab:', err);
     });
   } else {
-    console.log(
-      `[background] (${sourceLabel}) closing a tab with no legitimate prior page that redirected to a gambling-pattern URL (tab ${tabId}): ${url}`
-    );
+    console.log(`[background] (${sourceLabel}) closing tab ${tabId} with no legitimate prior page: ${currentUrl}`);
     chrome.tabs.remove(tabId).catch((err) => {
       console.warn('[background] could not close redirected tab:', err);
     });
@@ -321,9 +317,9 @@ chrome.webNavigation.onCommitted.addListener((details) => {
 
   if (details.frameId !== 0) return; // main frame only below this point — an ad iframe navigating itself isn't this bug
 
-  if (hasRedirectQualifier && matchesGamblingPattern) {
+  if (matchesGamblingPattern && hasRedirectQualifier) {
     pendingNewTabs.delete(details.tabId); // JJ: onCommitted itself caught it, the fallback watch isn't needed
-    revertOrCloseGamblingTab(details.tabId, details.url, 'webNavigation.onCommitted');
+    revertOrCloseGamblingTab(details.tabId, details.url, 'webNavigation.onCommitted (gambling)');
     return; // don't record the gambling URL itself as "safe"
   }
 
