@@ -7,7 +7,7 @@ chronologically. changes.txt has the exact diffs for anything marked
 [SHIPPED]; this file is where proposals live before (and sometimes after)
 they're implemented.
 
-Condensed for length multiple times (most recently 2026-09-10) — narrative
+Condensed for length multiple times (most recently 2026-09-11) — narrative
 walkthroughs, repeated score tables, and step-by-step investigation replays
 were compressed to their conclusions; every root cause, P-number, decision,
 and non-obvious rationale/trade-off was kept. Policy notes that used to
@@ -17,7 +17,12 @@ threshold/weight/cap is a reasoned starting value, not tuned; (2) most
 [SHIPPED] items have NOT been re-verified against a live repeat of their
 original report (this project can't reproduce live ad networks/popups/
 redirects on demand) — reasoned from code + the original evidence only,
-unless a bullet below says "CONFIRMED live by the user."
+unless a bullet below says "CONFIRMED live by the user." The 2026-09-11
+pass condensed root causes TT-YY's implement/bug-fix/revert saga (P92-
+P108) down to conclusions + status tags ([SHIPPED]/[REVERTED]/[DROPPED]/
+[OPEN]) — every P-number, mechanism, and the revert/keep distinction
+survived; only the round-by-round replay was cut (see docs/changes.txt
+for that history).
 
 Moved into docs/ on 2026-09-07 (was at the project root); see changes.txt.
 
@@ -188,6 +193,118 @@ STATUS AT A GLANCE
 [SHIPPED] P91 Debounced rescan also re-extracts text and reclassifies when
               it's changed since the last attempt (capped at 5 retries) —
               catches a slow-booting app shell no other mechanism covers
+[REVERTED] P92 Added a 3rd gambling-flavored CANDIDATE_LABEL ("a gambling
+              or betting operator's own official website") — fixed
+              mislabeling an operator's own site as "an advertisement"
+              (root cause UU). REVERTED at the user's explicit request
+              (2026-09-11, same round as the P95/P100/P104/P107 revert)
+              specifically to rule it out as a contributor to the
+              recurring "no popup appears" report — its 4th candidate
+              label meant 4 model forward-passes/segment instead of 3,
+              ~25% more classify() time per segment. CANDIDATE_LABELS is
+              back to the original 2 gambling labels + neutral. The
+              underlying mislabeling bug (root cause UU) is open again —
+              a future fix should be designed fresh, not just re-add this
+              label, given root cause YY's evidence that classify() cost
+              is directly implicated in a real, separate failure mode
+[OPEN]    P93 Fine-tuned single-forward-pass classifier instead of
+              zero-shot's 3-passes-per-segment design — blocked on
+              labeled data, same as P6 (root cause VV). Untouched this
+              round — only P92's label addition shipped, still zero-shot
+[DROPPED] P94 User's explicit decision (2026-09-11): does not want to
+              drop the translate-then-classify architecture. Not
+              pursuing a multilingual classifier as a way to remove
+              translation — P93 (stay English-only + evaluate a lighter/
+              fine-tuned model) is the sole path forward for root cause
+              VV's performance work
+[REVERTED] P95 Bilingual (EN+VI) keyword pre-filter (RISK_PREFILTER_
+              PATTERN, content.js) — shipped, then needed 2 follow-up bug
+              fixes (P100, P104) in the same day, then STILL produced
+              blank classification results on a real site even after
+              both fixes plus P107's concurrency guard. REVERTED IN FULL
+              at the user's explicit request (2026-09-11): "This error
+              didn't happen at all before" — see root cause VV's own
+              "REVERTED IN FULL" note for what was removed and why P107
+              went with it even though its bug was arguably independent
+              of P95 itself
+[SHIPPED] P96 Per-origin/per-day exposure counter (content.js's
+              recordExposure(), no scoring), shown as origin totals in
+              popup.html — first step toward the "awareness" in the
+              extension's name (root cause WW)
+[SHIPPED] P97 Per-origin dismiss button on the badge (content.js's
+              dismissCurrentOrigin()) — suppresses ALL scanning (ad +
+              text) for that origin starting next load, with undo via a
+              per-row button in popup.html's new "Dismissed sites" list
+              (root cause WW)
+[SHIPPED] P98 docs/testing.md: a manual test protocol scaffold (fixed
+              URL pool + a round-log table for the 7 metrics). SCAFFOLD
+              ONLY as of 2026-09-11 — no rows filled in yet; this
+              assistant has no browser access in this environment
+[OPEN]    P99 Investigate a pre-commit declarativeNetRequest block
+              (from GAMBLING_BRAND_PATTERN/GAMBLING_KEYWORD_PATTERN) to
+              cut the hijack-revert "flash" — needs its own design pass
+              first (root cause WW)
+[REVERTED] P100 Fixed a real gap in P95 (extractSegments() capping
+              output before the keyword pre-filter saw it). REVERTED
+              along with P95 itself (2026-09-11) — this fix had no
+              purpose once P95's keyword check no longer exists;
+              extractSegments() caps its own output again, inline, as
+              it did before P95 (root cause VV)
+[SHIPPED] P101 welcome.html's English path never auto-closed ("you can
+              close this tab," indefinitely) — new CLOSE_CURRENT_TAB
+              message (background.js) closes the tab ~1.2s after the
+              confirmation; window.close() itself is unreliable for a
+              tab opened via chrome.tabs.create() (root cause WW)
+[SHIPPED] P102 Popup's "on-device translation" section (heading, intro,
+              pending list, Enable button) rendered unconditionally,
+              including a "Nothing pending" message on every ordinary
+              open — now hidden entirely unless something is actually
+              pending, decided once at popup-open (root cause WW)
+[SHIPPED] P103 Badges/warnings had no way to dismiss individually —
+              every badge (makeBadgeElement()) now has its own small
+              "×" close button; visual/session-scoped only (a new
+              dismissedBadgeKinds Set), unrelated to P97's persistent
+              per-origin whitelist (root cause WW)
+[REVERTED] P104 Fixed a real regression in P95 (the skip branch could
+              wipe an already-classified finding). REVERTED along with
+              P95 itself (2026-09-11) — moot once P95's skip branch no
+              longer exists (root cause VV)
+[SHIPPED] P105 Popup redesign: static always-visible header, removed
+              the unconditional 40px top margin (now only applied via a
+              new `.as-tab` class when genuinely opened as a full tab),
+              collapsed the empty #status gap, restyled exposure/
+              dismissed rows as pill-based cards instead of plain
+              sentences — "more decorated, still minimalistic" per the
+              request; also fixes the reported blank-gap screenshot
+              (root cause WW)
+[SHIPPED] P106 Reasoned (NOT confirmed) fix for an intermittent "no
+              popup appears" report: before this, nothing in the popup
+              rendered synchronously once the translation section was
+              hidden (P102) — the whole popup could paint fully blank
+              until the first chrome.storage.local read resolved. The
+              new static header (P105) closes that specific gap; the
+              actual root cause of the report itself was never
+              independently reproduced (root cause WW). RECURRED after
+              shipping (Round 40) — this fix was at best incomplete;
+              root cause still open, see P107's connection hypothesis
+[REVERTED] P107 CONFIRMED via user-captured console errors: overlapping
+              classify() round trips starved each other on the single-
+              threaded offscreen document until Chrome closed the
+              message port. REVERTED at the user's explicit request
+              alongside P95 (2026-09-11), even though this specific bug's
+              mechanism (P91's retry logic + P92's added per-segment
+              cost) is independent of P95 and was NOT itself shown to be
+              caused by it — see root cause YY's "REVERTED IN FULL" note
+              for the reasoning and the residual risk this leaves open
+[SHIPPED] P108 The classifier (bart-large-mnli) now runs in a dedicated
+              Worker (new classifier-worker.js), not in-process in
+              offscreen.js — a direct answer to "can popup-opening be
+              made independent of classification," not just less likely
+              to collide with it. Scoped to JUST the classifier —
+              translation stays unchanged/in-document, since built-in-
+              API-in-a-Worker support was an unverified unknown, not a
+              safe bet. CLASSIFY_TEXT's external contract with content.js
+              is unchanged (root cause YY)
 
 Field validation
 -------------------
@@ -1105,8 +1222,289 @@ P91. [SHIPPED] watchForLateAds()'s existing 500ms-debounced rescan now
      with an incrementing classifyRequestId; a response is only applied
      if it's still the most recently issued request.
 
+2026-09-10/11 brainstorm and implementation: user proposals, checked
+against code, then largely implemented, tested live, and partly reverted
+(root causes TT-YY below)
+========================================================================
+Originally all [OPEN] (brainstorming only, 2026-09-10). Most were then
+implemented at the user's explicit direction (2026-09-11); P95/P100/
+P104/P107 and P92 were reverted the same window after live testing
+surfaced real bugs (docs/changes.txt Rounds 36-43 has the full blow-by-
+blow if needed — this file keeps only the reasoning and outcome).
+
+Root cause TT: a segment with zero gambling content can solo-flag a page
+on confidence alone, no keyword needed
+========================================================================
+Checked user's console output against actual thresholds (FLAG_THRESHOLD
+0.75, HIGH_CONFIDENCE_THRESHOLD 0.85, NEUTRAL_MARGIN 0.15):
+- "MySydney Entry and Scholarship Scheme" (unrelated, 5 words): ad score
+  0.878, neutral 0.541 (margin 0.337) — clears segmentQualifies()'s
+  confidence-only path outright, no keyword needed, and decideTextFlag()
+  lets one such segment flag the whole page alone. CONFIRMED exploitable
+  under current code.
+- The real gambling example ("LUCKY88... football betting") only scored
+  0.832 — below 0.85 — so it only qualified via the keyword path, not
+  confidence. Confirms keyword matching, not raw model confidence, is
+  carrying most real detections today.
+- Two other reported examples do NOT qualify under current gates —
+  recorded so this doesn't need re-checking later.
+Escalates root cause A/D from "short text is unreliable" to a concrete
+case of both gates passing on unrelated text. STILL OPEN — not a
+threshold-tuning fix (already tried, root cause A); would need the
+label/model design itself addressed (P92/P93), and P92 has since been
+tried and reverted (see root cause UU).
+
+Root cause UU: the 2 gambling labels describe FLAVOR (ad vs. social-
+casino), not WHOSE content it is — mislabels a gambling operator's own
+site as "an advertisement"
+========================================================================
+displayLabel() shows whichever current label scored higher, so a real
+gambling site's own text (root cause TT's LUCKY88 example) gets shown to
+the user as "an ad" it never contained. Same issue as root cause C (the
+2 labels already swap unreliably on the same content), plus a 3rd,
+missing category: the page's own operator identity.
+
+User's proposed 6-label taxonomy (operator/ad/promotion/news/anti-
+gambling/non-gambling), each with a different response. Before building
+it: (1) don't route ad REMOVAL through text classification — removal is
+scoped to the pattern-matched image path specifically because text
+classification (root causes A-F, TT) is the least reliable signal here;
+(2) "news" vs. "promotion" vs. "ad" is fuzzy even for a human labeler, 6
+classes need proportionally more labeled data than today's 3; (3) the
+user's negative-mining list matches root cause D's dual-use-vocabulary
+problem well and could replace the keyword-exclusion whack-a-mole
+(P14a) if trained. Blocked on the same missing thing as P6/P93: a
+labeled dataset — treat as a spec to collect against, not something to
+build into CANDIDATE_LABELS directly.
+
+P92 [REVERTED]: shipped as the minimal option (one 3rd label, flag
+logic untouched, no new response types). Reverted the same window,
+bundled with the P95/P100/P104/P107 revert below, specifically to rule
+out its 4th forward-pass's extra classify() cost as a "no popup"
+contributor (root cause YY) — never independently confirmed either way.
+This mislabeling bug is open again.
+
+Root cause VV: bart-large-mnli is heavy, and zero-shot has a 3x cost
+multiplier a smaller zero-shot model wouldn't remove
+========================================================================
+User-reported: ~110MB download, 800ms-3s+ per segment on low-end
+hardware. Not measured directly, but plausible (classifies one segment
+at a time — root cause I, deferred every round).
+
+Key mechanism: multi_label:true runs ONE FORWARD PASS PER LABEL (3
+here) — inherent to zero-shot framing, not to bart-large-mnli's size.
+A smaller zero-shot model shrinks each pass but keeps the multiplier; a
+fine-tuned classifier (1 pass, softmax over N classes) removes it too —
+bigger win, needs labeled data (P93, same blocker as P6/UU). A
+multilingual fine-tuned classifier (P94) could also drop translation
+entirely, trading away the English model's better calibration.
+
+P94 [DROPPED]: not open to giving up translate-then-classify — P93
+(stay English, evaluate a lighter/fine-tuned model) is the only
+remaining path here, still blocked on a labeled dataset.
+
+P95 [REVERTED]: a bilingual keyword pre-filter (RISK_PREFILTER_PATTERN —
+deliberately separate from and broader than the narrow, post-
+translation GAMBLING_KEYWORDS), gated at the PAGE level, skipping
+translate+classify when no segment matched. Needed 2 same-day fixes,
+then was reverted anyway:
+- P100: extractSegments() capped its own output at 20 BEFORE the
+  keyword check ever saw it — fixed by moving the cap into
+  classifySegments(), applied only to what's sent to the classifier,
+  after the keyword check runs against the full list.
+- P104: the skip branch cleared latestResults on EVERY skip, including
+  a reclassify of a page that had already found real content — wiping a
+  known-good result instead of declining to look again. Fixed to leave
+  results untouched on skip.
+- REVERTED IN FULL anyway: even with both fixes, blank results recurred
+  live, alongside the confirmed message-channel-closed failure that
+  became root cause YY/P107. User's reasoning: "this error didn't
+  happen at all before" — roll the whole sub-thread back as one unit.
+  content.js has none of this code left; classifySegments()/
+  extractSegments() are back to their exact pre-2026-09-11 form. P107
+  was bundled into this revert too, even though its bug was never shown
+  to be CAUSED by P95 specifically (see root cause YY). Per this
+  project's established practice (root cause PP): a future rebuild
+  should be a fresh design, not a resurrection of this regex/gating
+  logic.
+
+Root cause WW: the name "Digital Risk Awareness" implies more than the
+extension does, and a false positive has no user-facing recourse
+========================================================================
+- P96 [SHIPPED]: a minimal, honest exposure log — per-origin/per-day
+  {flagged, adsRemoved} counts in chrome.storage.local, pruned past 30
+  days per origin, NOT a risk score (root cause TT shows there's no
+  validated model to score against). "flagged" increments once per
+  page/route (reset on SPA route change); "adsRemoved" by
+  removeAdElements()'s own count. Best-effort, not atomic — concurrent
+  tabs on the same origin can race a plain get-then-set, an accepted
+  undercount risk. popup.js shows per-origin totals, top 10 by activity.
+- P97 [SHIPPED]: a per-origin dismiss button on any flagged badge —
+  writes {hostname: timestamp} to a stored allowlist that main() checks
+  BEFORE any scanning at all (not just before rendering), on every
+  future load — ad detection/removal AND text classification both
+  skipped. Undo lives in popup's "Dismissed sites" list. Known scoping
+  gap: matches location.hostname exactly, so www.example.com and
+  example.com are separate, independently-dismissible entries.
+- First-run friction (110MB download, manual popup click): the manual
+  click is a genuine Chrome API constraint (translator downloads need a
+  real user gesture); chrome.action.openPopup() likely can't bypass it
+  either (UNVERIFIED). Limited room to improve beyond welcome.html.
+- P99 [OPEN]: a pre-commit declarativeNetRequest block (reusing
+  GAMBLING_BRAND_PATTERN/GAMBLING_KEYWORD_PATTERN) to cut the hijack-
+  revert "flash" instead of reacting after the navigation commits —
+  needs its own design pass first, same lesson as root cause PP.
+- P101 [SHIPPED]: welcome.html's English path never auto-closed. New
+  CLOSE_CURRENT_TAB message; welcome.js sends it ~1.2s after the
+  confirmation; background.js does chrome.tabs.remove(sender.tab.id)
+  rather than the page calling window.close() on itself (unreliable for
+  a chrome.tabs.create()-opened tab). The Vietnamese path (redirects
+  into popup.html) was left alone — a fresh design question, not folded
+  in here.
+- P102 [SHIPPED]: the "on-device translation" popup section rendered
+  unconditionally, including a permanent "Nothing pending" message on
+  most opens. Now hidden unless something's actually pending, decided
+  once at popup-open; deliberately not re-hidden if pending empties out
+  mid-session, so a just-completed "✓ Ready" result stays visible.
+- P103 [SHIPPED]: no badge had a way to dismiss individually. Every
+  badge now gets a small "×" (makeBadgeElement()), wired to a
+  dismissedBadgeKinds Set owned by main()'s render() (reset on SPA route
+  change, not bfcache restore). Visual/session-only, NOT a variant of
+  P97's whitelist — recordExposure() still logs from the raw flags.
+- P105 [SHIPPED]: a screenshot showed a large blank gap above "Exposure
+  log" plus a general "looks plain" complaint. Confirmed 3 compounding
+  causes: a fixed 40px top body margin (meant only for the rare full-tab
+  case); an empty #status div still reserving space; nothing rendering
+  until the translation section's P102 decision resolved. Fixed all 3
+  (the 40px margin now conditional on a `.as-tab` class, added only when
+  chrome.tabs.getCurrent() confirms a real tab); restyled exposure/
+  dismissed rows as pill-based cards, added section icons and a
+  persistent header — "more decorated, still minimalistic" per request.
+- P106 [SHIPPED, REASONED NOT CONFIRMED]: a separate "sometimes no popup
+  appears" report, never independently reproduced. Most plausible
+  mechanism: nothing in the popup rendered synchronously once the
+  translation section was hidden (P102) — it could paint fully blank for
+  however long the first storage read took. P105's new static header
+  closes this specific gap regardless of whether it was the actual
+  cause. RECURRED after shipping — this fix was at best incomplete; see
+  root cause YY.
+
+Root cause HH follow-up: an age-verification gate is a worse version of
+the cookie-banner overlay risk
+========================================================================
+Cluster-inference deletion and overlay removal are already tracked at
+root causes V/Y and HH — no new fix. Sharper point: an age-verification
+gate is disproportionately likely on a REAL gambling site (exactly what
+this extension targets), so a false match there removes the operator's
+own compliance gate on the exact pages the feature is built for — a
+worse instance of the same accepted risk, worth re-weighing.
+
+Root cause XX: no test/metrics doc exists — every round is validated
+only against the single report that triggered it
+========================================================================
+Already acknowledged project-wide. User's 7 questions (detection rate,
+false-positive rate, ad-ID rate, ad-removal collateral damage, hijack-
+protection accuracy, perceived slowdown, real-user usefulness) are a
+good first spec for what to track.
+
+P98 [SHIPPED, scaffold only]: docs/testing.md — a fixed URL pool
+(test-pages/'s 3 fixtures + real domains already named in this
+project's bug history, with a caution to re-verify each is still
+appropriate to visit) and a round-log table for the 7 metrics. No rows
+filled in — this assistant has no browser access; empty until the user
+(or a future agent with browser access) runs a round against it.
+
+Root cause YY: overlapping classify requests can starve each other on
+the single-threaded offscreen document — the first CONFIRMED (not
+reasoned-from-a-report) classify-pipeline failure this project has seen
+========================================================================
+Two "[risk-ext] no response from offscreen: ..." errors (both the
+classic Chrome message-channel-closed failure text), captured on
+motchillr.mx, a real ad-heavy site, where "results were still all
+blank" despite segments genuinely having translated.
+
+Mechanism: nothing prevented classifySegments() from firing a SECOND,
+overlapping ENSURE_OFFSCREEN+CLASSIFY_TEXT round trip while an earlier
+one was still processing. watchForLateAds()'s debounced rescan can call
+classifySegments() again roughly every 500ms (P91) as ad removal keeps
+changing the extracted text, and each round trip got more expensive once
+P92 added a 4th label. offscreen.js processes segments strictly
+sequentially, so an overlapping request waits behind the first's entire
+sequence — long enough, per the evidence, for Chrome to close the
+message port before either got a response. A different, worse mechanism
+than P104's "wiped a real result": this one never had a result at all.
+
+P107 [REVERTED]: classifyInFlight — classifySegments() would have
+skipped firing a new round trip while one was outstanding. Reverted
+bundled with P95, even though this bug's mechanism (P91's retry logic +
+P92's added cost) was never shown to be CAUSED by P95 — the user asked
+to roll the whole sub-thread back as one unit. The underlying mechanism
+has no guard anymore and could recur: if "no response from offscreen"
+resurfaces, re-adding JUST P107 (independent of P95's keyword gating) is
+the natural next step, not a new mystery.
+
+Connection to "no popup appears" (P106) — UPDATED with much better
+evidence: the popup works on the FIRST click on one site; after
+navigating+reloading on a different site, stops working; back on the
+original site, a reload+click doesn't open it immediately but "emerges
+after some clicks/time." This tracks PAGE LOAD/RELOAD — exactly when
+classify() fires — strengthening (not confirming) a theory: popup.html,
+the offscreen document, and the service worker typically share a
+process in Chrome's MV3 architecture, and a long CPU-bound classify()
+call could plausibly delay/block the popup from painting, self-
+resolving once that work clears. STILL not independently confirmed.
+
+P108 [SHIPPED]: asked directly whether popup-opening could be made
+structurally independent of classify() work, not just less likely to
+collide with it. The classifier now runs in a dedicated Worker
+(classifier-worker.js, new file), spawned by offscreen.js and talked to
+over postMessage. A Worker gets its own OS thread — its blocking WASM
+inference can no longer directly hold up whatever thread the popup
+needs, regardless of whether they share a process. Deliberately scoped
+to JUST the classifier: translation (self.Translator/
+self.LanguageDetector) stays in offscreen.js unchanged, since whether
+those built-in APIs work inside a Worker was never verified (a real,
+unquantified risk) and translation is the cheap part anyway. CLASSIFY_
+TEXT's external contract with content.js is completely unchanged.
+
+Residual uncertainty, stated plainly: (a) Chrome's exact process/thread
+sharing model was never verified directly — if the "no popup" report's
+real cause is something else, this wouldn't fix it, though it's good
+practice regardless; (b) transformers.js-in-a-Worker is a common pattern
+generally but was never live-tested in THIS project's bundled setup; (c)
+a worker load/parse error is caught and fails outstanding requests
+cleanly rather than hanging — but per this project's own history of
+"should always work" not holding up, treat this as UNVERIFIED until
+confirmed live.
+
+2026-09-11 field update: the user tested the resulting build (P96-P108
+minus the P92/P95/P100/P104/P107 revert) against real websites and
+reported it "seemed to work as intended" — see "Field validation" above.
+This confirms the core pipeline works end-to-end through the new Worker
+architecture (P108) and that blank results did not recur; it does NOT
+specifically confirm the "no popup" report is resolved, or that each
+individual UI feature (P96/P97/P103/P105/P106) was exercised.
+
 Known unresolved risks and priorities (as of the last update)
 -------------------------------------------------------------
+- 2026-09-10/11 (root causes TT-YY, P92-P108): a large batch — score
+  reliability (root cause TT, still open, unfixed), label taxonomy
+  (root cause UU), performance (root cause VV), feature gaps (root
+  cause WW: exposure log, dismiss, popup/welcome UX), testing (root
+  cause XX), and a confirmed classify-pipeline concurrency failure
+  (root cause YY) — was implemented, live-tested, and partly reverted
+  across several same-window rounds (docs/changes.txt Rounds 36-43 has
+  the blow-by-blow). NET RESULT as of this writing: P92/P95/P100/P104/
+  P107 REVERTED IN FULL (a keyword pre-filter + concurrency guard that
+  kept producing blank classification results live, plus the extra
+  classifier label bundled out to rule it in/out as a "no popup"
+  contributor); P93/P99 remain [OPEN]; P94 DROPPED; everything else
+  (P96/P97/P98/P101/P102/P103/P105/P106/P108) SHIPPED and standing. The
+  user then confirmed the resulting build works on real sites — see
+  "Field validation" above — validating the core pipeline (including
+  P108's new Worker architecture) but NOT specifically the "no popup"
+  report (root cause YY, still genuinely open) or each individual UI
+  feature. See each root cause's own section for full reasoning.
 - P91/P90 have NOT been tested against a real repeat of their reports
   (chikari.moe slow boot; any real SPA route change) — reasoned from the
   pasted evidence/code tracing only. P91's retry cap (5) and 500ms

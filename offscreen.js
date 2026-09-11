@@ -23,12 +23,13 @@
 // here would just create the same "why isn't this working" confusion as
 // last time.
 
-import { pipeline, env } from './libs/transformers.web.min.js';
+// 2026-09-11: the classifier itself (bart-large-mnli, transformers.js)
+// moved into a dedicated Worker — see classifier-worker.js's own top-of-
+// file comment for the full reasoning (a real "popup intermittently
+// doesn't open" report, tracking page load/reload). This file no longer
+// imports transformers.js directly at all; classifyBatch() below is the
+// only interface to it now.
 
-env.allowLocalModels = false;
-env.backends.onnx.wasm.wasmPaths = chrome.runtime.getURL('libs/ort-wasm/');
-
-const CLASSIFIER_MODEL_ID = 'Xenova/bart-large-mnli'; // well-calibrated English-only zero-shot model
 // NEUTRAL_LABEL must stay in sync with the copy hardcoded in content.js —
 // that's how content.js knows which of the returned labels to exclude when
 // picking a "top" gambling label, and how it looks up this label's own
@@ -147,41 +148,57 @@ function poolShortSegments(translated) {
   return pooled;
 }
 
-function makeProgressLogger(label) {
-  const lastLoggedPct = {};
-  return (data) => {
-    if (data.status === 'initiate') {
-      console.log(`[offscreen:${label}] starting download: ${data.file}`);
-    } else if (data.status === 'progress') {
-      const pct = Math.floor(data.progress || 0);
-      const key = data.file || data.name;
-      const bucket = Math.floor(pct / 10) * 10;
-      if (lastLoggedPct[key] !== bucket) {
-        lastLoggedPct[key] = bucket;
-        const loadedMB = data.loaded ? (data.loaded / 1e6).toFixed(1) : '?';
-        const totalMB = data.total ? (data.total / 1e6).toFixed(1) : '?';
-        console.log(`[offscreen:${label}] ${data.file}: ${pct}% (${loadedMB}MB / ${totalMB}MB)`);
-      }
-    } else if (data.status === 'done') {
-      console.log(`[offscreen:${label}] finished: ${data.file}`);
-    } else if (data.status === 'ready') {
-      console.log(`[offscreen:${label}] model ready`);
+// ---------- classifier worker (2026-09-11 — see classifier-worker.js's
+// own top-of-file comment for why the classifier moved off this
+// document's own thread) ----------
+
+let classifierWorker = null;
+let workerRequestCounter = 0;
+const pendingWorkerRequests = new Map(); // requestId -> {resolve, reject}
+
+function getClassifierWorker() {
+  if (classifierWorker) return classifierWorker;
+  classifierWorker = new Worker(new URL('classifier-worker.js', self.location.href), { type: 'module' });
+  classifierWorker.addEventListener('message', (event) => {
+    const message = event.data;
+    if (!message || message.type !== 'CLASSIFY_BATCH_RESULT') return;
+    const pending = pendingWorkerRequests.get(message.requestId);
+    if (!pending) return; // already settled (e.g. by the error handler below) or an unrecognized id
+    pendingWorkerRequests.delete(message.requestId);
+    if (message.ok) pending.resolve(message.results);
+    else pending.reject(new Error(message.error));
+  });
+  classifierWorker.addEventListener('error', (event) => {
+    // A worker-level error (e.g. the script itself failed to load/parse)
+    // has no requestId to route to — fail every request currently
+    // waiting on it rather than leaving them hanging forever, and drop
+    // the worker so the NEXT classifyBatch() call spawns a fresh one
+    // instead of continuing to use one that's already broken.
+    console.error('[offscreen] classifier worker error:', event.message || event);
+    for (const pending of pendingWorkerRequests.values()) {
+      pending.reject(new Error(`classifier worker error: ${event.message || 'unknown'}`));
     }
-  };
+    pendingWorkerRequests.clear();
+    classifierWorker = null;
+  });
+  return classifierWorker;
 }
 
-// ---------- classifier (unchanged from last round) ----------
-
-let classifierPromise = null;
-function getClassifier() {
-  if (!classifierPromise) {
-    console.log('[offscreen] loading classifier model…');
-    classifierPromise = pipeline('zero-shot-classification', CLASSIFIER_MODEL_ID, {
-      dtype: 'q8',
-      progress_callback: makeProgressLogger('classifier')
-    });
-  }
-  return classifierPromise;
+// Sends the whole batch of already-translated/pooled texts to the worker
+// in ONE message (not one per segment — keeps message-passing overhead
+// low) and resolves with the raw per-text classifier output ({labels,
+// scores, sequence} each, same shape the classifier() call used to
+// return directly). requestId lets multiple concurrent classifyBatch()
+// calls (this document's CLASSIFY_TEXT handler runs a fresh async IIFE
+// per incoming message, so overlapping calls are possible) each get
+// routed their own response correctly, even though the worker itself
+// still processes one batch at a time internally.
+function classifyBatch(texts, candidateLabels) {
+  return new Promise((resolve, reject) => {
+    const requestId = ++workerRequestCounter;
+    pendingWorkerRequests.set(requestId, { resolve, reject });
+    getClassifierWorker().postMessage({ type: 'CLASSIFY_BATCH', requestId, texts, candidateLabels });
+  });
 }
 
 // ---------- Chrome built-in Translator / LanguageDetector ----------
@@ -429,7 +446,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
 
-      const classifier = await getClassifier();
       console.log(`[offscreen] classifying ${segments.length} segment(s)…`);
 
       const translated = [];
@@ -460,15 +476,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         );
       }
 
-      const results = [];
-      for (const item of pooled) {
-        // multi_label: true — see the NEUTRAL_LABEL comment above for why
-        // this isn't multi_label: false despite there being 3 labels now.
-        const r = await classifier(item.text, CANDIDATE_LABELS, { multi_label: true });
-        r.translationPath = item.path; // P13a — read by content.js as a confidence signal
-        if (item.pooled) r.pooled = true; // P31 — read by content.js as a second, distinct confidence caveat
-        results.push(r);
-      }
+      // One message to the worker for the whole batch (not one per
+      // segment) — see classifyBatch()'s own comment. Metadata
+      // (translationPath/pooled) is attached HERE, not in the worker,
+      // which only ever sees plain text + candidate labels.
+      const rawResults = pooled.length > 0 ? await classifyBatch(pooled.map((item) => item.text), CANDIDATE_LABELS) : [];
+      const results = rawResults.map((r, i) => {
+        r.translationPath = pooled[i].path; // P13a — read by content.js as a confidence signal
+        if (pooled[i].pooled) r.pooled = true; // P31 — read by content.js as a second, distinct confidence caveat
+        return r;
+      });
       console.log('[offscreen] segment results:', results);
       sendResponse({ ok: true, results, untranslatableCount });
     } catch (err) {

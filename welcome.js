@@ -25,13 +25,20 @@ function chooseLanguage(lang) {
       return;
     }
     // English: nothing to pre-download (see background.js's
-    // setUiLanguage() — only 'vi' pre-seeds the translator). Confirm and
-    // stop here.
+    // setUiLanguage() — only 'vi' pre-seeds the translator). Confirm,
+    // then auto-close — 2026-09-11 UX fix: this used to say "you can
+    // close this tab" and just sit there indefinitely, real reported
+    // friction. Brief delay so the confirmation is actually readable
+    // before the tab disappears (see CLOSE_CURRENT_TAB in background.js
+    // for why this goes through a message instead of window.close()).
     headingEl.textContent = t('welcome_done_heading', lang);
     choicesEl.hidden = true;
     hintEl.hidden = true;
     afterChoiceEl.hidden = false;
     afterChoiceEl.textContent = t('welcome_done_body', lang);
+    setTimeout(() => {
+      chrome.runtime.sendMessage({ target: 'background', type: 'CLOSE_CURRENT_TAB' });
+    }, 1200);
   });
 }
 

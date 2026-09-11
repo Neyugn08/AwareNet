@@ -1,7 +1,10 @@
 // content.js — MVP shell: extract page text, ask the background worker to
-// classify it, show a small debug badge with the result. No risk-scoring,
-// no exposure tracking, no intervention tiers yet — this step is only
-// about proving the detection pipeline works end to end on a real page.
+// classify it, show a small debug badge with the result. No risk-scoring
+// or intervention tiers yet. A lightweight, NO-SCORING per-origin/per-day
+// exposure LOG (P96) and a per-origin dismiss action (P97) were added
+// 2026-09-11 — see EXPOSURE_LOG_STORAGE_KEY/WHITELIST_STORAGE_KEY below
+// and improvements.txt root cause WW; every page is still judged in
+// isolation, nothing here is a validated risk score.
 
 // Zero-shot NLI scores are unreliable on short, low-information strings
 // (e.g. a UI label like "Pre-Communicator" scored 0.83 on "gambling ad" —
@@ -271,6 +274,91 @@ const NEUTRAL_MARGIN = 0.15;
 // cause D's dual-use concern.
 const GAMBLING_KEYWORDS =
   /\b(bet|betting|casino|slots?|jackpot|wager|free spins?|deposit bonus|poker|roulette|blackjack|sportsbook|no deposit|gambling|gamble)\b/i;
+
+// ---------- exposure log (P96) & per-origin dismiss (P97) ----------
+// Both new, both 2026-09-11 — see improvements.txt root cause WW. Content
+// scripts have direct chrome.storage.local access (the "storage"
+// permission is already declared in manifest.json for uiLanguage/
+// translation-pending bookkeeping), so these don't need to relay through
+// background.js the way offscreen.js's storage writes do (offscreen
+// documents specifically lack that API — see offscreen.js's own comment).
+
+// P96: a lightweight, NO-SCORING exposure log — per-origin, per-day counts
+// of pages flagged and ads removed. Deliberately not a "risk score": root
+// causes F/TT already establish there's no validated model to score
+// against yet, so this only ever counts what already happened, same as a
+// browser history entry. popup.js reads this to show the user something
+// close to actual "awareness" over time, which this extension otherwise
+// never persists (every page judged in isolation — see this file's
+// top-of-file comment).
+const EXPOSURE_LOG_STORAGE_KEY = 'exposureLog'; // must match popup.js's constant of the same name
+// Accepted, unvalidated placeholder (same convention as this file's other
+// thresholds) — just keeps chrome.storage.local from growing unbounded
+// over a long-lived install; not derived from the extension's actual
+// storage quota.
+const EXPOSURE_LOG_RETENTION_DAYS = 30;
+
+function todayDateKey() {
+  return new Date().toISOString().slice(0, 10); // YYYY-MM-DD, UTC
+}
+
+// Best-effort, not a ledger: concurrent tabs open on the same origin can
+// race this read-then-write (chrome.storage.local has no atomic
+// increment), so a rare undercount is an accepted trade-off for staying a
+// simple counter rather than building real cross-tab synchronization for
+// a feature that's explicitly not meant to be precise (see P96's comment
+// above). Prunes entries older than EXPOSURE_LOG_RETENTION_DAYS for
+// whichever origin is written, each time it's written.
+function recordExposure(kind, count) {
+  if (!count) return;
+  const hostname = location.hostname;
+  if (!hostname) return;
+  chrome.storage.local.get(EXPOSURE_LOG_STORAGE_KEY, (result) => {
+    const log = (result && result[EXPOSURE_LOG_STORAGE_KEY]) || {};
+    const originLog = { ...(log[hostname] || {}) };
+    const cutoff = Date.now() - EXPOSURE_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+    for (const dateKey of Object.keys(originLog)) {
+      if (new Date(`${dateKey}T00:00:00Z`).getTime() < cutoff) delete originLog[dateKey];
+    }
+    const today = todayDateKey();
+    const todayCounts = { ...(originLog[today] || { flagged: 0, adsRemoved: 0 }) };
+    todayCounts[kind] = (todayCounts[kind] || 0) + count;
+    originLog[today] = todayCounts;
+    chrome.storage.local.set({ [EXPOSURE_LOG_STORAGE_KEY]: { ...log, [hostname]: originLog } });
+  });
+}
+
+// P97: a per-origin dismiss/whitelist action reachable from the badge
+// itself (renderBadges() below) — the first user-facing recourse for a
+// false positive (e.g. root cause Y's movie-poster-grid case, an AD-
+// detection false positive, or a future root-cause-TT text one). A
+// dismissed origin is checked at the very top of main(), BEFORE runMain()
+// (below) is even called — and skips EVERYTHING (ad scanning/removal AND text
+// classification), not just the text badge: the motivating case (root
+// cause Y) was specifically an AD-removal false positive, so suppressing
+// only the text path would not have actually fixed it. Deliberately no
+// "are you sure" confirmation and no auto-expiry — the smallest possible
+// settings surface (per improvements.txt P97), with undo handled entirely
+// in popup.html's "Dismissed sites" list instead of anything more here.
+// Already-removed elements from BEFORE a dismiss click stay removed
+// (P49's deletion is irreversible, unchanged) — dismissing only prevents
+// FUTURE action, starting with this tab's next load.
+const WHITELIST_STORAGE_KEY = 'whitelistedOrigins'; // must match popup.js's constant of the same name
+
+function dismissCurrentOrigin() {
+  const hostname = location.hostname;
+  if (!hostname) return;
+  chrome.storage.local.get(WHITELIST_STORAGE_KEY, (result) => {
+    const list = { ...((result && result[WHITELIST_STORAGE_KEY]) || {}) };
+    list[hostname] = Date.now();
+    chrome.storage.local.set({ [WHITELIST_STORAGE_KEY]: list }, () => {
+      console.log(`[risk-ext] P97: "${hostname}" dismissed — this extension will do nothing here starting next page load`);
+      const container = document.getElementById('__risk_ext_badge_container');
+      if (container) container.remove();
+    });
+  });
+}
+
 // P13a's original "lower-confidence translation path" tracking
 // (LOW_CONFIDENCE_TRANSLATION_PATHS, keyed on 'local'/'original' result
 // paths) was removed along with the local fallback model itself
@@ -754,6 +842,7 @@ function removeAdElements(elements) {
   // shows counts/candidates; this shows the specific elements deleted).
   if (removed.length > 0) {
     console.log(`[risk-ext] removed/hidden ${removed.length} gambling ad element(s):`, removed);
+    recordExposure('adsRemoved', removed.length); // P96
   }
 }
 
@@ -1019,21 +1108,56 @@ function badgePalette(kind) {
   return { background: '#dcfce7', color: '#166534', border: '#86efac' };
 }
 
-function makeBadgeElement(text, kind) {
+// 2026-09-11 UX fix: every badge now carries its own small "×" close
+// button (onClose) — purely a visual, in-memory dismissal for THIS badge,
+// THIS page load (see renderBadges()'s dismissedKinds param below); it
+// does not persist and is unrelated to P97's per-origin whitelist. The
+// text lives in a child <span> (exposed as badge._textEl, a plain JS
+// property, not a DOM attribute) rather than directly in badge.textContent
+// specifically so renderBadges() can still safely do
+// `contentBadge._textEl.textContent += ...` afterward (its own
+// textContent would otherwise include the "×" button's own text and
+// collapse the whole structure back into a single text node).
+function makeBadgeElement(text, kind, onClose) {
   const badge = document.createElement('div');
-  badge.textContent = text;
   const { background, color, border } = badgePalette(kind);
   Object.assign(badge.style, {
     background,
     color,
     border: `1px solid ${border}`,
     borderRadius: '8px',
-    padding: '6px 10px',
+    padding: '6px 24px 6px 10px',
     fontSize: '12px',
     fontFamily: 'system-ui, sans-serif',
     boxShadow: '0 2px 8px rgba(0,0,0,0.15)',
-    maxWidth: '360px'
+    maxWidth: '360px',
+    position: 'relative'
   });
+
+  const textEl = document.createElement('span');
+  textEl.textContent = text;
+  badge.appendChild(textEl);
+  badge._textEl = textEl;
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.textContent = '×';
+  closeBtn.setAttribute('aria-label', 'Dismiss');
+  Object.assign(closeBtn.style, {
+    position: 'absolute',
+    top: '2px',
+    right: '4px',
+    background: 'transparent',
+    border: 'none',
+    color: 'inherit',
+    fontSize: '15px',
+    lineHeight: '1',
+    cursor: 'pointer',
+    padding: '2px 4px'
+  });
+  closeBtn.addEventListener('click', onClose);
+  badge.appendChild(closeBtn);
+
   return badge;
 }
 
@@ -1058,15 +1182,25 @@ function makeBadgeElement(text, kind) {
 // (i18n.js) is the only place that translates them for showing on the
 // page, keeping the classifier-facing and user-facing text cleanly
 // separate.
-function renderBadges(best, adFlag, textFlag, untranslatableCount, lang) {
+// dismissedKinds (Set of 'ad'/'content') and onDismissBadge(kind) are new
+// 2026-09-11 (UX fix): renderBadges() is called fresh on every rescan, so
+// closing a badge needs to be remembered SOMEWHERE outside this function
+// or the very next rescan would silently resurrect it — the caller (see
+// main()'s render()) owns that Set and passes it in, then re-renders when
+// onDismissBadge() reports a close.
+function renderBadges(best, adFlag, textFlag, untranslatableCount, lang, dismissedKinds, onDismissBadge) {
   const existingContainer = document.getElementById('__risk_ext_badge_container');
   if (existingContainer) existingContainer.remove();
 
   const children = [];
 
-  if (adFlag) {
+  if (adFlag && !dismissedKinds.has('ad')) {
     children.push(
-      makeBadgeElement(`⚠️ ${t('badge_ad_flagged', lang, { score: (adFlag.score * 100).toFixed(0) })}`, 'flagged')
+      makeBadgeElement(
+        `⚠️ ${t('badge_ad_flagged', lang, { score: (adFlag.score * 100).toFixed(0) })}`,
+        'flagged',
+        () => onDismissBadge('ad')
+      )
     );
   }
 
@@ -1089,7 +1223,7 @@ function renderBadges(best, adFlag, textFlag, untranslatableCount, lang) {
   // the CONTENT badge only when there's truly nothing to show yet (no
   // text flag AND no classifier data at all), not just because one of
   // the two signals is empty.
-  if (isFlagged || topLabel !== null) {
+  if ((isFlagged || topLabel !== null) && !dismissedKinds.has('content')) {
     const displayLabelInternal = isFlagged ? textFlag.label : topLabel;
     const displayScore = isFlagged ? textFlag.score : topScore;
     const translatedLabel = displayLabel(displayLabelInternal, lang);
@@ -1108,7 +1242,8 @@ function renderBadges(best, adFlag, textFlag, untranslatableCount, lang) {
         : isBorderline
         ? `⚠️ ${t('badge_borderline', lang, { label: translatedLabel, score: (displayScore * 100).toFixed(0) })}`
         : `✓ ${t('badge_clean', lang, { score: (displayScore * 100).toFixed(0) })}`,
-      isFlagged ? 'flagged' : isBorderline ? 'borderline' : 'clean'
+      isFlagged ? 'flagged' : isBorderline ? 'borderline' : 'clean',
+      () => onDismissBadge('content')
     );
     // improvements.txt root cause O: segments that needed translation but
     // couldn't get it (built-in API not present, or its model isn't
@@ -1117,10 +1252,13 @@ function renderBadges(best, adFlag, textFlag, untranslatableCount, lang) {
     // incomplete rather than merely lower-confidence. The toolbar icon
     // itself also lights up for this (background.js), so the
     // notification isn't only visible on pages that render a badge.
+    // Appends to _textEl specifically, not the badge itself (see
+    // makeBadgeElement's own comment — the badge now also holds a close
+    // button as a sibling element).
     if (untranslatableCount > 0) {
       const countPhrase =
         lang === 'vi' ? `${untranslatableCount} đoạn văn bản` : `${untranslatableCount} segment${untranslatableCount > 1 ? 's' : ''}`;
-      contentBadge.textContent += t('badge_untranslatable', lang, { countPhrase });
+      contentBadge._textEl.textContent += t('badge_untranslatable', lang, { countPhrase });
     }
     // improvements.txt P31/P70: a result built on a pooled franken-segment
     // (several short, otherwise-unrelated page fragments concatenated
@@ -1133,12 +1271,33 @@ function renderBadges(best, adFlag, textFlag, untranslatableCount, lang) {
     // and the two badges are fully separate now anyway).
     const displayIsPooled = isFlagged ? !!textFlag.pooled : topPooled;
     if (displayIsPooled) {
-      contentBadge.textContent += t('badge_pooled', lang);
+      contentBadge._textEl.textContent += t('badge_pooled', lang);
     }
     children.push(contentBadge);
   }
 
   if (children.length === 0) return;
+
+  // P97: only offer to dismiss when something was actually flagged/acted
+  // on — not for a clean or borderline reading, where there's nothing a
+  // user would need recourse from.
+  if (adFlag || isFlagged) {
+    const dismissButton = document.createElement('button');
+    dismissButton.type = 'button';
+    dismissButton.textContent = t('badge_dismiss', lang);
+    Object.assign(dismissButton.style, {
+      background: 'rgba(255,255,255,0.9)',
+      color: '#374151',
+      border: '1px solid #d1d5db',
+      borderRadius: '6px',
+      padding: '3px 8px',
+      fontSize: '11px',
+      fontFamily: 'system-ui, sans-serif',
+      cursor: 'pointer'
+    });
+    dismissButton.addEventListener('click', dismissCurrentOrigin);
+    children.push(dismissButton);
+  }
 
   const container = document.createElement('div');
   container.id = '__risk_ext_badge_container';
@@ -1157,382 +1316,429 @@ function renderBadges(best, adFlag, textFlag, untranslatableCount, lang) {
 }
 
 (function main() {
-  const segments = extractSegments();
-
-  // Mutable state re-render() below closes over — updated both by the
-  // one-time classify round trip and by the ad-signal rescans further
-  // down (improvements.txt root cause N).
-  const initialAds = extractAdSignals();
-  let latestImageSignals = initialAds.signals;
-  let latestResults = [];
-  let latestUntranslatableCount = 0;
-  // P91: tracks what classifySegments() was last actually called with, so
-  // the debounced rescan below can tell "content genuinely changed since
-  // we last classified" from "nothing new, don't bother reclassifying".
-  let lastClassifiedSegmentsKey = null;
-  // P91: bounds how many late-boot reclassify retries this page/route
-  // gets — see TEXT_RECLASSIFY_MAX_ATTEMPTS's own comment. Reset on each
-  // genuine SPA route change (handleSoftNavigation() below), since a new
-  // route can independently need its own late-boot grace period.
-  let textReclassifyAttemptsRemaining = TEXT_RECLASSIFY_MAX_ATTEMPTS;
-  // P90: bumped on every classifySegments() call; a response is only
-  // applied if it's still the MOST RECENTLY issued request by the time it
-  // arrives — otherwise it's a stale response from a superseded call
-  // (now a real possibility with multiple classifySegments() call sites:
-  // initial load, P90's SPA-route reclassify, P91's late-boot retry) and
-  // applying it would overwrite newer, more correct state with older data.
-  let classifyRequestId = 0;
-  // P78 (i18n): sensible default while the real preference loads
-  // (matches i18n.js's DEFAULT_UI_LANGUAGE) — updated in place, then
-  // re-rendered, once chrome.storage.local resolves below. Async, so an
-  // extremely early render() (the very next line) may briefly use the
-  // default before the real value arrives; renderBadges() re-runs on
-  // every state change anyway, so this self-corrects immediately.
-  let uiLanguage = DEFAULT_UI_LANGUAGE;
-  removeAdElements(initialAds.elements); // P49 — see removeAdElements()'s own comment
-
-  function render() {
-    renderBadges(
-      aggregate(latestResults),
-      decideAdFlag(latestImageSignals),
-      decideTextFlag(latestResults),
-      latestUntranslatableCount,
-      uiLanguage
-    );
-  }
-
-  chrome.storage.local.get(UI_LANGUAGE_STORAGE_KEY, (result) => {
-    if (result && result[UI_LANGUAGE_STORAGE_KEY] && result[UI_LANGUAGE_STORAGE_KEY] !== uiLanguage) {
-      uiLanguage = result[UI_LANGUAGE_STORAGE_KEY];
-      render();
-    }
-  });
-
-  // P73: render immediately if the initial synchronous scan already found
-  // ads — the AD badge is independent of text classification (which can
-  // take several seconds, especially on the first run downloading the
-  // model) and shouldn't wait on it. Harmless no-op if nothing was found
-  // (render() itself is a no-op with nothing to show yet).
-  render();
-
-  // Root cause N / P37 (improvements.txt), from a user bug report: the ad
-  // detector "only worked once" — flagged a genuinely ad-filled page the
-  // first time, then found nothing on a refresh of the SAME page, then
-  // nothing on a different ad-filled site either. extractAdSignals() is
-  // pure/deterministic (no randomness), so the same page producing
-  // different results on a refresh pointed at a TIMING race instead: many
-  // ad networks inject their <img>/<iframe> creative well after the page
-  // finishes loading (real examples collected for this project used
-  // loading="lazy"), so a single one-shot scan at document_idle can miss
-  // ads that haven't been injected into the DOM yet — non-deterministic
-  // run to run depending on network/cache timing. A MutationObserver
-  // re-checks ad signals ONLY (cheap/synchronous, no NLI/translation)
-  // whenever the DOM changes, debounced, instead of scanning exactly
-  // once. Self-limiting: disconnects after 15s, since lazy ad networks
-  // typically finish well before then and this isn't meant to be a
-  // live-monitoring feature running for a page's entire lifetime.
-  // Late-discovered ads are removed too (P49), not just reported — the
-  // user explicitly confirmed this should apply retroactively.
-  //
-  // P54 (root cause Z): a real bug report — some ads (e.g. adcenter.cx
-  // banners) reappeared immediately after being deleted. Root cause:
-  // removeAdElements() used to be called ONLY inside the
-  // "signal count increased" branch below, but that count is checked
-  // against a running total (latestImageSignals.length) — if a site
-  // removes N ads and reinserts N replacement ads, the count never goes
-  // up, so the branch (and the removal call inside it) never re-fires,
-  // even though the freshly-reinserted elements themselves were never
-  // removed. Fix: call removeAdElements() unconditionally on every
-  // debounced rescan — it's idempotent (skips already-disconnected
-  // elements, see its own comment), so calling it every pass is safe.
-  // The count comparison is kept, but now only gates the badge
-  // re-render, which is a cheaper/cosmetic decision than removal.
-  // P83 (root cause QQ): refactored from an anonymous one-shot IIFE into
-  // a named, re-callable function — see the pageshow/bfcache handler
-  // below, which needs to start a FRESH observer window, not just run
-  // once at initial page load.
-  function watchForLateAds() {
-    let debounceTimer = null;
-    const observer = new MutationObserver((mutations) => {
-      // P57 (root cause BB): a fast path, checked synchronously on
-      // EVERY mutation batch (not just once per 500ms debounce window
-      // below) — a real user report found a freshly-inserted ad (a
-      // Next.js Image component, mounted by client-side hydration after
-      // the initial scan) visibly "persisting" for up to the 500ms
-      // debounce window before being removed. Only handles DIRECT
-      // signal matches on newly-added <img>/<iframe> elements (cheap:
-      // just the added nodes, not a full-document rescan) — P48 cluster
-      // inference still needs the complete candidate list and stays on
-      // the slower debounced rescan below.
-      //
-      // P60 (root cause FF): a follow-up report on the SAME cm88 catfish
-      // banner — it now injects almost as fast as every other ad (<1s
-      // slower) but still took 17-20s to actually be removed, a huge gap
-      // inconsistent with either the fast path above or the 500ms
-      // debounced rescan below. The observer below only ever watched
-      // `childList` (nodes being added/removed) — if this element is
-      // inserted early as a bare placeholder and only gets its
-      // identifying attributes (alt/src) populated moments later by a
-      // lazy-load script, without any OTHER node being added/removed
-      // anywhere on the page in between, NEITHER the fast path NOR the
-      // debounced rescan would ever re-fire — the element would sit
-      // there, already unqualifying at insertion time, until some
-      // unrelated childList mutation elsewhere on the page happened to
-      // restart the cycle. Now also watching `attributes` (scoped to the
-      // handful that actually matter for qualification) so an existing
-      // element becoming identifiable AFTER insertion is caught directly,
-      // not by coincidence.
-      // P73 (root cause KK): the fast path below used to ONLY remove
-      // qualifying elements — it never fed their signals into
-      // latestImageSignals or called render(), so the badge never
-      // reflected anything this path caught. A real report showed the
-      // consequence: 5 ad banners, all independently brand-matching
-      // (Net88/Gem88/UK88/cm88/Yo88), got found and removed together —
-      // almost certainly by THIS fast path, given they arrived in one
-      // mutation batch — but the badge still showed a stale "borderline"
-      // text-only reading, with no ad badge at all. Worse, because the
-      // debounced rescan below only finds elements STILL PRESENT in the
-      // DOM, and the fast path had already deleted them by the time it
-      // ran, the debounced rescan's own re-scan found nothing left to
-      // report either — the detection was real and the removal worked,
-      // but the badge silently never learned about it. Fixed by
-      // recording each qualifying element's signal here too.
-      const fastPathMatches = [];
-      const fastPathSignals = [];
-      for (const mutation of mutations) {
-        if (mutation.type === 'attributes') {
-          const el = mutation.target;
-          if (el.nodeType === Node.ELEMENT_NODE && el.matches('img, iframe') && !el.closest(AD_EXCLUDED_ANCESTOR_SELECTOR)) {
-            const evaluation = evaluateAdCandidate(el);
-            if (evaluation.qualifies) {
-              fastPathMatches.push(el);
-              fastPathSignals.push(evaluation.signal);
-            }
-          }
-          continue;
-        }
-        mutation.addedNodes.forEach((node) => {
-          if (node.nodeType !== Node.ELEMENT_NODE) return;
-          const targets =
-            node.matches('img, iframe') && !node.closest(AD_EXCLUDED_ANCESTOR_SELECTOR)
-              ? [node]
-              : Array.from(node.querySelectorAll ? node.querySelectorAll('img, iframe') : []).filter(
-                  (el) => !el.closest(AD_EXCLUDED_ANCESTOR_SELECTOR)
-                );
-          for (const el of targets) {
-            const evaluation = evaluateAdCandidate(el);
-            if (evaluation.qualifies) {
-              fastPathMatches.push(el);
-              fastPathSignals.push(evaluation.signal);
-            }
-          }
-        });
-      }
-      if (fastPathMatches.length > 0) {
-        removeAdElements(fastPathMatches);
-        latestImageSignals = latestImageSignals.concat(fastPathSignals);
-        render();
-      }
-
-      if (debounceTimer) return;
-      debounceTimer = setTimeout(() => {
-        debounceTimer = null;
-        const fresh = extractAdSignals();
-        removeAdElements(fresh.elements);
-        // P73: ACCUMULATE, don't replace — elements already found (and
-        // removed, by either this pass or the fast path above) are gone
-        // from the DOM and will never reappear in a later `fresh` scan,
-        // so replacing latestImageSignals wholesale would silently drop
-        // them from the badge the moment a LATER pass found even one
-        // new signal. Re-rendering on every non-empty fresh scan (not
-        // just when the running total increases) keeps the badge
-        // current without this footgun.
-        if (fresh.signals.length > 0) {
-          latestImageSignals = latestImageSignals.concat(fresh.signals);
-          render();
-        }
-        // P91 (root cause SS): a real report — a service-worker-backed
-        // site rendered only a loading-placeholder shell at document_idle
-        // (root went from 0 to 4 children ~536ms after `load`), so the
-        // one-shot classifySegments() call at the bottom of main() had
-        // nothing real to classify yet — it sent the placeholder text
-        // itself ("chikari didn't finish loading.") and never learned
-        // about the site's actual content once it finally mounted. This
-        // observer is already re-scanning the DOM for ad signals on every
-        // mutation batch; extending the same debounced pass to also
-        // re-extract TEXT segments and reclassify whenever they've
-        // genuinely changed since the last attempt closes the same gap
-        // for text that P54/P57/P60 already closed for ad images —
-        // capped via textReclassifyAttemptsRemaining so this can't turn
-        // into an unbounded reclassify loop on a page whose text keeps
-        // changing for other reasons (see TEXT_RECLASSIFY_MAX_ATTEMPTS's
-        // own comment).
-        if (textReclassifyAttemptsRemaining > 0) {
-          const freshSegments = extractSegments();
-          const freshKey = JSON.stringify(freshSegments);
-          if (freshKey !== lastClassifiedSegmentsKey) {
-            textReclassifyAttemptsRemaining--;
-            classifySegments(freshSegments);
-          }
-        }
-      }, 500);
-    });
-    if (document.body) {
-      observer.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['src', 'alt', 'title', 'width', 'height', 'class', 'id']
-      });
-    }
-    // P55 (root cause Z): 15s was long enough for one-time lazy-load
-    // injection (the original problem this observer solved) but too
-    // short to keep up with a site that actively re-inserts removed ads
-    // — a different, longer-running problem. Extended to ~2 minutes as
-    // reasonable hardening; this does NOT fully solve indefinite
-    // re-injection (a site retrying forever would still eventually
-    // outlast this), just outlasts realistic real-world cases.
-    setTimeout(() => observer.disconnect(), 120000);
-  }
-  watchForLateAds();
-
-  // P83 (root cause QQ): a real report — ad removal "didn't work at all"
-  // on some page loads (not a single ad removed), but a full refresh of
-  // the SAME page fixed it every time. Classic symptom of Chrome's back/
-  // forward cache (bfcache): restoring a page from it does NOT re-run
-  // content scripts — document_idle, and everything in main() above,
-  // never fires again — while a full refresh always bypasses bfcache
-  // entirely, which is exactly why it "just worked." The pageshow
-  // event's `persisted` flag is Chrome's own signal for "this page was
-  // just restored from bfcache, not freshly loaded." On that signal: an
-  // immediate rescan (catches ads already sitting in the DOM at the
-  // moment of restoration) AND a FRESH watchForLateAds() call (catches
-  // ads the site's own script inserts asynchronously shortly after
-  // resuming — the ORIGINAL 120-second observer window may have already
-  // elapsed and disconnected long before the user navigated away and
-  // back, especially for a page they'd already been browsing a while).
-  window.addEventListener('pageshow', (event) => {
-    if (!event.persisted) return;
-    const fresh = extractAdSignals();
-    removeAdElements(fresh.elements);
-    if (fresh.signals.length > 0) {
-      latestImageSignals = latestImageSignals.concat(fresh.signals);
-      render();
-    }
-    watchForLateAds();
-  });
-
-  // P87 (root cause QQ follow-up): P83's bfcache fix didn't fully resolve
-  // the "ad removal didn't work, refresh fixed it" report — SPA (single-
-  // page-app) client-side route changes are a separate, likely MORE
-  // common cause of the exact same symptom. Sites like the ones this
-  // project has been tested against (Next.js-based) commonly navigate
-  // between "pages" via the History API (history.pushState/replaceState)
-  // rather than a real browser navigation — the URL and on-screen content
-  // change, but document_idle never fires again, so main() never
-  // restarts, and if the ORIGINAL watchForLateAds() window (120s) had
-  // already elapsed by the time the user browsed to a DIFFERENT in-app
-  // route, nothing would ever notice that route's ads. A real refresh
-  // always forces a genuine navigation, restarting everything fresh —
-  // exactly why it "just worked" every time. Wrapping pushState/
-  // replaceState (a standard, low-risk technique — the original method
-  // is always called via .apply(), so page behavior is unaffected) plus
-  // listening for popstate (back/forward within an SPA) covers the two
-  // ways a client-side router changes the URL.
-  // P90 (root cause RR): a real report — the CONTENT badge showed a
-  // flagged score, but manually checking every segment actually on the
-  // page found nothing close to it. Root cause: a client-side (SPA) route
-  // change is logically a DIFFERENT page, but this handler never reset
-  // latestResults/latestUntranslatableCount, and never reset
-  // latestImageSignals either (only ever concatenated new ad signals onto
-  // it) — so both the TEXT classification (score, label, the "borderline"
-  // vs "flagged" state, and the console's "per-segment results" log) and
-  // the running ad-signal list kept describing whichever route was loaded
-  // at the ORIGINAL document_idle, no matter how many further in-app
-  // routes the user visited afterward. P83/P87 already re-scan ADS
-  // freshly on every route change (the elements themselves genuinely do
-  // get found/removed correctly) — the bug was specifically that the
-  // OLD route's accumulated results/signals were never cleared, so a
-  // stale reading kept being re-rendered (render() below) on top of
-  // whatever the new route's own scan found. Reset first, then treat this
-  // exactly like a fresh page: rescan ads AND re-run the full text
-  // extract+classify round trip (classifySegments(), factored out of
-  // main()'s own tail for exactly this reuse).
-  let lastKnownHref = location.href;
-  function handleSoftNavigation() {
-    if (location.href === lastKnownHref) return;
-    lastKnownHref = location.href;
-    latestImageSignals = [];
-    latestResults = [];
-    latestUntranslatableCount = 0;
-    // P91: a new route gets its own late-boot grace period — it can
-    // independently render an initial loading placeholder before its real
-    // content mounts, same as a fresh page load can.
-    textReclassifyAttemptsRemaining = TEXT_RECLASSIFY_MAX_ATTEMPTS;
-    const fresh = extractAdSignals();
-    removeAdElements(fresh.elements);
-    latestImageSignals = fresh.signals;
-    render(); // clears any stale badge immediately, before classifySegments()'s async round trip resolves
-    classifySegments(extractSegments());
-    watchForLateAds();
-  }
-  for (const method of ['pushState', 'replaceState']) {
-    const original = history[method];
-    history[method] = function (...args) {
-      const result = original.apply(this, args);
-      handleSoftNavigation();
-      return result;
-    };
-  }
-  window.addEventListener('popstate', handleSoftNavigation);
-
-  // P90 (root cause RR): factored out of the bottom of main() so
-  // handleSoftNavigation() (below) can re-run the SAME classify round
-  // trip for a new SPA route, not just the ad-signal rescan it already
-  // did — see handleSoftNavigation()'s own comment for the bug this
-  // closes. P91: also called from watchForLateAds()'s debounced rescan
-  // now (late-boot retry) — see classifyRequestId's own comment above for
-  // why a stale-response guard became necessary once there were multiple
-  // call sites that can each fire while an earlier call is still pending.
-  function classifySegments(newSegments) {
-    const requestId = ++classifyRequestId;
-    lastClassifiedSegmentsKey = JSON.stringify(newSegments);
-    if (newSegments.length === 0) {
-      // Nothing worth sending to the classifier (yet — the observer above
-      // is still watching for late ad injections even in this branch).
-      render();
+  // P97 (root cause WW): checked BEFORE any scanning at all — not just
+  // before rendering — so a dismissed origin gets neither ad detection/
+  // removal nor text classification on its next load, matching the
+  // motivating case (root cause Y's ad-detection false positive, not a
+  // text one). chrome.storage.local.get is async, so this adds one small
+  // round trip ahead of everything else in main() on EVERY page load
+  // (typically sub-millisecond) — accepted as the cost of not having a
+  // synchronous "am I whitelisted" check available.
+  chrome.storage.local.get(WHITELIST_STORAGE_KEY, (result) => {
+    const whitelist = (result && result[WHITELIST_STORAGE_KEY]) || {};
+    if (whitelist[location.hostname]) {
+      console.log(`[risk-ext] P97: "${location.hostname}" is dismissed — skipping all scanning`);
       return;
     }
+    runMain();
+  });
 
-    chrome.runtime.sendMessage({ target: 'background', type: 'ENSURE_OFFSCREEN' }, (ack) => {
-      if (chrome.runtime.lastError || !ack || !ack.ok) {
-        console.warn(
-          '[risk-ext] could not set up offscreen document:',
-          (chrome.runtime.lastError && chrome.runtime.lastError.message) || (ack && ack.error)
-        );
+  function runMain() {
+    const segments = extractSegments();
+
+    // Mutable state re-render() below closes over — updated both by the
+    // one-time classify round trip and by the ad-signal rescans further
+    // down (improvements.txt root cause N).
+    const initialAds = extractAdSignals();
+    let latestImageSignals = initialAds.signals;
+    let latestResults = [];
+    let latestUntranslatableCount = 0;
+    // P96: guards recordExposure('flagged', ...) below so a page/route logs
+    // AT MOST once, no matter how many times render() re-runs (every
+    // rescan) — reset on each genuine SPA route change (handleSoftNavigation
+    // below), since a new route is logically a new "page" for this count.
+    let exposureLoggedForThisPage = false;
+    // P91: tracks what classifySegments() was last actually called with, so
+    // the debounced rescan below can tell "content genuinely changed since
+    // we last classified" from "nothing new, don't bother reclassifying".
+    let lastClassifiedSegmentsKey = null;
+    // P91: bounds how many late-boot reclassify retries this page/route
+    // gets — see TEXT_RECLASSIFY_MAX_ATTEMPTS's own comment. Reset on each
+    // genuine SPA route change (handleSoftNavigation() below), since a new
+    // route can independently need its own late-boot grace period.
+    let textReclassifyAttemptsRemaining = TEXT_RECLASSIFY_MAX_ATTEMPTS;
+    // P90: bumped on every classifySegments() call; a response is only
+    // applied if it's still the MOST RECENTLY issued request by the time it
+    // arrives — otherwise it's a stale response from a superseded call
+    // (now a real possibility with multiple classifySegments() call sites:
+    // initial load, P90's SPA-route reclassify, P91's late-boot retry) and
+    // applying it would overwrite newer, more correct state with older data.
+    let classifyRequestId = 0;
+    // P78 (i18n): sensible default while the real preference loads
+    // (matches i18n.js's DEFAULT_UI_LANGUAGE) — updated in place, then
+    // re-rendered, once chrome.storage.local resolves below. Async, so an
+    // extremely early render() (the very next line) may briefly use the
+    // default before the real value arrives; renderBadges() re-runs on
+    // every state change anyway, so this self-corrects immediately.
+    let uiLanguage = DEFAULT_UI_LANGUAGE;
+    // 2026-09-11 UX fix: which badge "kind" ('ad'/'content') the user has
+    // closed via its own "×" — renderBadges() is rebuilt from scratch on
+    // every rescan, so without this a closed badge would just reappear on
+    // the next one. Session/route-scoped only (reset on SPA route change
+    // below), and purely visual — unrelated to P97's per-origin whitelist,
+    // and doesn't affect recordExposure() (computed from the raw flags,
+    // before this filter, in render() below).
+    let dismissedBadgeKinds = new Set();
+    removeAdElements(initialAds.elements); // P49 — see removeAdElements()'s own comment
+
+    function render() {
+      const adFlag = decideAdFlag(latestImageSignals);
+      const textFlag = decideTextFlag(latestResults);
+      // P96: log at most once per page/route, the first time either signal
+      // actually flags something — not on every re-render (render() runs on
+      // every rescan, which would otherwise massively over-count). Uses the
+      // RAW flags, not filtered by dismissedBadgeKinds — closing a badge
+      // visually shouldn't erase that it was actually found.
+      if ((adFlag || textFlag) && !exposureLoggedForThisPage) {
+        exposureLoggedForThisPage = true;
+        recordExposure('flagged', 1);
+      }
+      renderBadges(aggregate(latestResults), adFlag, textFlag, latestUntranslatableCount, uiLanguage, dismissedBadgeKinds, (kind) => {
+        dismissedBadgeKinds.add(kind);
+        render();
+      });
+    }
+
+    chrome.storage.local.get(UI_LANGUAGE_STORAGE_KEY, (result) => {
+      if (result && result[UI_LANGUAGE_STORAGE_KEY] && result[UI_LANGUAGE_STORAGE_KEY] !== uiLanguage) {
+        uiLanguage = result[UI_LANGUAGE_STORAGE_KEY];
+        render();
+      }
+    });
+
+    // P73: render immediately if the initial synchronous scan already found
+    // ads — the AD badge is independent of text classification (which can
+    // take several seconds, especially on the first run downloading the
+    // model) and shouldn't wait on it. Harmless no-op if nothing was found
+    // (render() itself is a no-op with nothing to show yet).
+    render();
+
+    // Root cause N / P37 (improvements.txt), from a user bug report: the ad
+    // detector "only worked once" — flagged a genuinely ad-filled page the
+    // first time, then found nothing on a refresh of the SAME page, then
+    // nothing on a different ad-filled site either. extractAdSignals() is
+    // pure/deterministic (no randomness), so the same page producing
+    // different results on a refresh pointed at a TIMING race instead: many
+    // ad networks inject their <img>/<iframe> creative well after the page
+    // finishes loading (real examples collected for this project used
+    // loading="lazy"), so a single one-shot scan at document_idle can miss
+    // ads that haven't been injected into the DOM yet — non-deterministic
+    // run to run depending on network/cache timing. A MutationObserver
+    // re-checks ad signals ONLY (cheap/synchronous, no NLI/translation)
+    // whenever the DOM changes, debounced, instead of scanning exactly
+    // once. Self-limiting: disconnects after 15s, since lazy ad networks
+    // typically finish well before then and this isn't meant to be a
+    // live-monitoring feature running for a page's entire lifetime.
+    // Late-discovered ads are removed too (P49), not just reported — the
+    // user explicitly confirmed this should apply retroactively.
+    //
+    // P54 (root cause Z): a real bug report — some ads (e.g. adcenter.cx
+    // banners) reappeared immediately after being deleted. Root cause:
+    // removeAdElements() used to be called ONLY inside the
+    // "signal count increased" branch below, but that count is checked
+    // against a running total (latestImageSignals.length) — if a site
+    // removes N ads and reinserts N replacement ads, the count never goes
+    // up, so the branch (and the removal call inside it) never re-fires,
+    // even though the freshly-reinserted elements themselves were never
+    // removed. Fix: call removeAdElements() unconditionally on every
+    // debounced rescan — it's idempotent (skips already-disconnected
+    // elements, see its own comment), so calling it every pass is safe.
+    // The count comparison is kept, but now only gates the badge
+    // re-render, which is a cheaper/cosmetic decision than removal.
+    // P83 (root cause QQ): refactored from an anonymous one-shot IIFE into
+    // a named, re-callable function — see the pageshow/bfcache handler
+    // below, which needs to start a FRESH observer window, not just run
+    // once at initial page load.
+    function watchForLateAds() {
+      let debounceTimer = null;
+      const observer = new MutationObserver((mutations) => {
+        // P57 (root cause BB): a fast path, checked synchronously on
+        // EVERY mutation batch (not just once per 500ms debounce window
+        // below) — a real user report found a freshly-inserted ad (a
+        // Next.js Image component, mounted by client-side hydration after
+        // the initial scan) visibly "persisting" for up to the 500ms
+        // debounce window before being removed. Only handles DIRECT
+        // signal matches on newly-added <img>/<iframe> elements (cheap:
+        // just the added nodes, not a full-document rescan) — P48 cluster
+        // inference still needs the complete candidate list and stays on
+        // the slower debounced rescan below.
+        //
+        // P60 (root cause FF): a follow-up report on the SAME cm88 catfish
+        // banner — it now injects almost as fast as every other ad (<1s
+        // slower) but still took 17-20s to actually be removed, a huge gap
+        // inconsistent with either the fast path above or the 500ms
+        // debounced rescan below. The observer below only ever watched
+        // `childList` (nodes being added/removed) — if this element is
+        // inserted early as a bare placeholder and only gets its
+        // identifying attributes (alt/src) populated moments later by a
+        // lazy-load script, without any OTHER node being added/removed
+        // anywhere on the page in between, NEITHER the fast path NOR the
+        // debounced rescan would ever re-fire — the element would sit
+        // there, already unqualifying at insertion time, until some
+        // unrelated childList mutation elsewhere on the page happened to
+        // restart the cycle. Now also watching `attributes` (scoped to the
+        // handful that actually matter for qualification) so an existing
+        // element becoming identifiable AFTER insertion is caught directly,
+        // not by coincidence.
+        // P73 (root cause KK): the fast path below used to ONLY remove
+        // qualifying elements — it never fed their signals into
+        // latestImageSignals or called render(), so the badge never
+        // reflected anything this path caught. A real report showed the
+        // consequence: 5 ad banners, all independently brand-matching
+        // (Net88/Gem88/UK88/cm88/Yo88), got found and removed together —
+        // almost certainly by THIS fast path, given they arrived in one
+        // mutation batch — but the badge still showed a stale "borderline"
+        // text-only reading, with no ad badge at all. Worse, because the
+        // debounced rescan below only finds elements STILL PRESENT in the
+        // DOM, and the fast path had already deleted them by the time it
+        // ran, the debounced rescan's own re-scan found nothing left to
+        // report either — the detection was real and the removal worked,
+        // but the badge silently never learned about it. Fixed by
+        // recording each qualifying element's signal here too.
+        const fastPathMatches = [];
+        const fastPathSignals = [];
+        for (const mutation of mutations) {
+          if (mutation.type === 'attributes') {
+            const el = mutation.target;
+            if (el.nodeType === Node.ELEMENT_NODE && el.matches('img, iframe') && !el.closest(AD_EXCLUDED_ANCESTOR_SELECTOR)) {
+              const evaluation = evaluateAdCandidate(el);
+              if (evaluation.qualifies) {
+                fastPathMatches.push(el);
+                fastPathSignals.push(evaluation.signal);
+              }
+            }
+            continue;
+          }
+          mutation.addedNodes.forEach((node) => {
+            if (node.nodeType !== Node.ELEMENT_NODE) return;
+            const targets =
+              node.matches('img, iframe') && !node.closest(AD_EXCLUDED_ANCESTOR_SELECTOR)
+                ? [node]
+                : Array.from(node.querySelectorAll ? node.querySelectorAll('img, iframe') : []).filter(
+                    (el) => !el.closest(AD_EXCLUDED_ANCESTOR_SELECTOR)
+                  );
+            for (const el of targets) {
+              const evaluation = evaluateAdCandidate(el);
+              if (evaluation.qualifies) {
+                fastPathMatches.push(el);
+                fastPathSignals.push(evaluation.signal);
+              }
+            }
+          });
+        }
+        if (fastPathMatches.length > 0) {
+          removeAdElements(fastPathMatches);
+          latestImageSignals = latestImageSignals.concat(fastPathSignals);
+          render();
+        }
+
+        if (debounceTimer) return;
+        debounceTimer = setTimeout(() => {
+          debounceTimer = null;
+          const fresh = extractAdSignals();
+          removeAdElements(fresh.elements);
+          // P73: ACCUMULATE, don't replace — elements already found (and
+          // removed, by either this pass or the fast path above) are gone
+          // from the DOM and will never reappear in a later `fresh` scan,
+          // so replacing latestImageSignals wholesale would silently drop
+          // them from the badge the moment a LATER pass found even one
+          // new signal. Re-rendering on every non-empty fresh scan (not
+          // just when the running total increases) keeps the badge
+          // current without this footgun.
+          if (fresh.signals.length > 0) {
+            latestImageSignals = latestImageSignals.concat(fresh.signals);
+            render();
+          }
+          // P91 (root cause SS): a real report — a service-worker-backed
+          // site rendered only a loading-placeholder shell at document_idle
+          // (root went from 0 to 4 children ~536ms after `load`), so the
+          // one-shot classifySegments() call at the bottom of main() had
+          // nothing real to classify yet — it sent the placeholder text
+          // itself ("chikari didn't finish loading.") and never learned
+          // about the site's actual content once it finally mounted. This
+          // observer is already re-scanning the DOM for ad signals on every
+          // mutation batch; extending the same debounced pass to also
+          // re-extract TEXT segments and reclassify whenever they've
+          // genuinely changed since the last attempt closes the same gap
+          // for text that P54/P57/P60 already closed for ad images —
+          // capped via textReclassifyAttemptsRemaining so this can't turn
+          // into an unbounded reclassify loop on a page whose text keeps
+          // changing for other reasons (see TEXT_RECLASSIFY_MAX_ATTEMPTS's
+          // own comment).
+          if (textReclassifyAttemptsRemaining > 0) {
+            const freshSegments = extractSegments();
+            const freshKey = JSON.stringify(freshSegments);
+            if (freshKey !== lastClassifiedSegmentsKey) {
+              textReclassifyAttemptsRemaining--;
+              classifySegments(freshSegments);
+            }
+          }
+        }, 500);
+      });
+      if (document.body) {
+        observer.observe(document.body, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['src', 'alt', 'title', 'width', 'height', 'class', 'id']
+        });
+      }
+      // P55 (root cause Z): 15s was long enough for one-time lazy-load
+      // injection (the original problem this observer solved) but too
+      // short to keep up with a site that actively re-inserts removed ads
+      // — a different, longer-running problem. Extended to ~2 minutes as
+      // reasonable hardening; this does NOT fully solve indefinite
+      // re-injection (a site retrying forever would still eventually
+      // outlast this), just outlasts realistic real-world cases.
+      setTimeout(() => observer.disconnect(), 120000);
+    }
+    watchForLateAds();
+
+    // P83 (root cause QQ): a real report — ad removal "didn't work at all"
+    // on some page loads (not a single ad removed), but a full refresh of
+    // the SAME page fixed it every time. Classic symptom of Chrome's back/
+    // forward cache (bfcache): restoring a page from it does NOT re-run
+    // content scripts — document_idle, and everything in main() above,
+    // never fires again — while a full refresh always bypasses bfcache
+    // entirely, which is exactly why it "just worked." The pageshow
+    // event's `persisted` flag is Chrome's own signal for "this page was
+    // just restored from bfcache, not freshly loaded." On that signal: an
+    // immediate rescan (catches ads already sitting in the DOM at the
+    // moment of restoration) AND a FRESH watchForLateAds() call (catches
+    // ads the site's own script inserts asynchronously shortly after
+    // resuming — the ORIGINAL 120-second observer window may have already
+    // elapsed and disconnected long before the user navigated away and
+    // back, especially for a page they'd already been browsing a while).
+    window.addEventListener('pageshow', (event) => {
+      if (!event.persisted) return;
+      const fresh = extractAdSignals();
+      removeAdElements(fresh.elements);
+      if (fresh.signals.length > 0) {
+        latestImageSignals = latestImageSignals.concat(fresh.signals);
+        render();
+      }
+      watchForLateAds();
+    });
+
+    // P87 (root cause QQ follow-up): P83's bfcache fix didn't fully resolve
+    // the "ad removal didn't work, refresh fixed it" report — SPA (single-
+    // page-app) client-side route changes are a separate, likely MORE
+    // common cause of the exact same symptom. Sites like the ones this
+    // project has been tested against (Next.js-based) commonly navigate
+    // between "pages" via the History API (history.pushState/replaceState)
+    // rather than a real browser navigation — the URL and on-screen content
+    // change, but document_idle never fires again, so main() never
+    // restarts, and if the ORIGINAL watchForLateAds() window (120s) had
+    // already elapsed by the time the user browsed to a DIFFERENT in-app
+    // route, nothing would ever notice that route's ads. A real refresh
+    // always forces a genuine navigation, restarting everything fresh —
+    // exactly why it "just worked" every time. Wrapping pushState/
+    // replaceState (a standard, low-risk technique — the original method
+    // is always called via .apply(), so page behavior is unaffected) plus
+    // listening for popstate (back/forward within an SPA) covers the two
+    // ways a client-side router changes the URL.
+    // P90 (root cause RR): a real report — the CONTENT badge showed a
+    // flagged score, but manually checking every segment actually on the
+    // page found nothing close to it. Root cause: a client-side (SPA) route
+    // change is logically a DIFFERENT page, but this handler never reset
+    // latestResults/latestUntranslatableCount, and never reset
+    // latestImageSignals either (only ever concatenated new ad signals onto
+    // it) — so both the TEXT classification (score, label, the "borderline"
+    // vs "flagged" state, and the console's "per-segment results" log) and
+    // the running ad-signal list kept describing whichever route was loaded
+    // at the ORIGINAL document_idle, no matter how many further in-app
+    // routes the user visited afterward. P83/P87 already re-scan ADS
+    // freshly on every route change (the elements themselves genuinely do
+    // get found/removed correctly) — the bug was specifically that the
+    // OLD route's accumulated results/signals were never cleared, so a
+    // stale reading kept being re-rendered (render() below) on top of
+    // whatever the new route's own scan found. Reset first, then treat this
+    // exactly like a fresh page: rescan ads AND re-run the full text
+    // extract+classify round trip (classifySegments(), factored out of
+    // main()'s own tail for exactly this reuse).
+    let lastKnownHref = location.href;
+    function handleSoftNavigation() {
+      if (location.href === lastKnownHref) return;
+      lastKnownHref = location.href;
+      latestImageSignals = [];
+      latestResults = [];
+      latestUntranslatableCount = 0;
+      // P96: a new SPA route is logically a new "page" for exposure-logging
+      // purposes too, same reasoning as the resets above.
+      exposureLoggedForThisPage = false;
+      // 2026-09-11 UX fix: a badge closed on the OLD route shouldn't stay
+      // hidden on a new one that hasn't shown anything yet — same "new
+      // route is a new page" reasoning as the other resets here.
+      dismissedBadgeKinds = new Set();
+      // P91: a new route gets its own late-boot grace period — it can
+      // independently render an initial loading placeholder before its real
+      // content mounts, same as a fresh page load can.
+      textReclassifyAttemptsRemaining = TEXT_RECLASSIFY_MAX_ATTEMPTS;
+      const fresh = extractAdSignals();
+      removeAdElements(fresh.elements);
+      latestImageSignals = fresh.signals;
+      render(); // clears any stale badge immediately, before classifySegments()'s async round trip resolves
+      classifySegments(extractSegments());
+      watchForLateAds();
+    }
+    for (const method of ['pushState', 'replaceState']) {
+      const original = history[method];
+      history[method] = function (...args) {
+        const result = original.apply(this, args);
+        handleSoftNavigation();
+        return result;
+      };
+    }
+    window.addEventListener('popstate', handleSoftNavigation);
+
+    // P90 (root cause RR): factored out of the bottom of main() so
+    // handleSoftNavigation() (below) can re-run the SAME classify round
+    // trip for a new SPA route, not just the ad-signal rescan it already
+    // did — see handleSoftNavigation()'s own comment for the bug this
+    // closes. P91: also called from watchForLateAds()'s debounced rescan
+    // now (late-boot retry) — see classifyRequestId's own comment above for
+    // why a stale-response guard became necessary once there were multiple
+    // call sites that can each fire while an earlier call is still pending.
+    function classifySegments(newSegments) {
+      const requestId = ++classifyRequestId;
+      lastClassifiedSegmentsKey = JSON.stringify(newSegments);
+      if (newSegments.length === 0) {
+        // Nothing worth sending to the classifier (yet — the observer above
+        // is still watching for late ad injections even in this branch).
+        render();
         return;
       }
 
-      chrome.runtime.sendMessage(
-        { target: 'offscreen', type: 'CLASSIFY_TEXT', payload: { segments: newSegments } },
-        (response) => {
-          if (requestId !== classifyRequestId) return; // superseded by a newer classifySegments() call — this response is stale, discard it
-          if (chrome.runtime.lastError) {
-            console.warn('[risk-ext] no response from offscreen:', chrome.runtime.lastError.message);
-            return;
-          }
-          if (!response || !response.ok) {
-            console.warn('[risk-ext] classification failed:', response && response.error);
-            return;
-          }
-          console.log('[risk-ext] per-segment results:', response.results);
-          latestResults = response.results;
-          latestUntranslatableCount = response.untranslatableCount || 0;
-          render();
+      chrome.runtime.sendMessage({ target: 'background', type: 'ENSURE_OFFSCREEN' }, (ack) => {
+        if (chrome.runtime.lastError || !ack || !ack.ok) {
+          console.warn(
+            '[risk-ext] could not set up offscreen document:',
+            (chrome.runtime.lastError && chrome.runtime.lastError.message) || (ack && ack.error)
+          );
+          return;
         }
-      );
-    });
-  }
 
-  classifySegments(segments);
+        chrome.runtime.sendMessage(
+          { target: 'offscreen', type: 'CLASSIFY_TEXT', payload: { segments: newSegments } },
+          (response) => {
+            if (requestId !== classifyRequestId) return; // superseded by a newer classifySegments() call — this response is stale, discard it
+            if (chrome.runtime.lastError) {
+              console.warn('[risk-ext] no response from offscreen:', chrome.runtime.lastError.message);
+              return;
+            }
+            if (!response || !response.ok) {
+              console.warn('[risk-ext] classification failed:', response && response.error);
+              return;
+            }
+            console.log('[risk-ext] per-segment results:', response.results);
+            latestResults = response.results;
+            latestUntranslatableCount = response.untranslatableCount || 0;
+            render();
+          }
+        );
+      });
+    }
+
+    classifySegments(segments);
+  } // end runMain()
 })();

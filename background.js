@@ -363,4 +363,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;
   }
+
+  // 2026-09-11 UX fix: welcome.html's English path used to just tell the
+  // user "you can close this tab" and leave it open indefinitely — real
+  // reported friction. window.close() from within the tab itself is
+  // unreliable for a tab chrome.tabs.create() opened (Chrome only allows
+  // script-initiated self-close for windows with a script-opener history
+  // of exactly one), so welcome.js asks the background script — which
+  // always has permission to close any tab — to do it instead.
+  // sender.tab is only populated for a message sent from a real tab (not
+  // from the toolbar action popup, which isn't one), so this is safely
+  // unreachable from anywhere else.
+  if (message.type === 'CLOSE_CURRENT_TAB') {
+    if (sender.tab && sender.tab.id != null) {
+      chrome.tabs.remove(sender.tab.id).catch((err) => console.warn('[background] could not close tab:', err));
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
 });

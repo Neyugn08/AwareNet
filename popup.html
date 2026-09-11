@@ -4,24 +4,61 @@
     <meta charset="utf-8" />
     <title>Digital Risk Awareness</title>
     <style>
+      :root {
+        color-scheme: light;
+      }
+      * {
+        box-sizing: border-box;
+      }
       body {
         font: 13px system-ui, sans-serif;
-        width: 280px;
-        padding: 12px;
-        /* auto side-margins: harmless in the real toolbar popup (Chrome
-           sizes that window to exactly fit this fixed width anyway), but
-           keeps this from being pinned to the top-left corner of a blank
-           tab when opened directly on install (see background.js). */
-        margin: 40px auto 0;
+        width: 300px;
+        margin: 0;
+        padding: 14px 16px 16px;
         color: #1f2937;
+        background: #fff;
       }
-      h1 {
+      /* 2026-09-11 UX fix: this used to be a fixed 40px top BODY margin,
+         present regardless of context — meant for the rare "opened as a
+         full tab from welcome.html" case (so content isn't pinned to the
+         corner) but showing up as a big, unexplained blank gap in the
+         much more common real-toolbar-popup case, especially once the
+         translation section below is hidden (P102) and there's nothing
+         else to fill that space. popup.js adds this class only when
+         chrome.tabs.getCurrent() confirms this really is a full tab, not
+         a popup window. */
+      body.as-tab {
+        margin: 40px auto 0;
+      }
+
+      .app-header {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding-bottom: 10px;
+        margin-bottom: 10px;
+        border-bottom: 1px solid #e5e7eb;
+      }
+      .app-header .icon {
+        font-size: 18px;
+        line-height: 1;
+      }
+      .app-header .title {
         font-size: 14px;
-        margin: 0 0 8px;
+        font-weight: 700;
+        color: #111827;
+        letter-spacing: -0.01em;
+      }
+
+      h1 {
+        font-size: 13px;
+        font-weight: 600;
+        margin: 0 0 6px;
+        color: #111827;
       }
       p {
         margin: 0 0 10px;
-        line-height: 1.4;
+        line-height: 1.45;
         color: #4b5563;
       }
       ul {
@@ -33,30 +70,163 @@
         width: 100%;
         padding: 8px 10px;
         font-size: 13px;
+        font-weight: 600;
         border: none;
-        border-radius: 6px;
+        border-radius: 8px;
         background: #2563eb;
         color: #fff;
         cursor: pointer;
+      }
+      button:hover {
+        background: #1d4ed8;
       }
       button:disabled {
         background: #93c5fd;
         cursor: default;
       }
+
+      #translationSection {
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-radius: 10px;
+        padding: 12px;
+        margin-bottom: 4px;
+      }
+      #translationSection p {
+        font-size: 12px;
+      }
+
       #status {
-        margin-top: 10px;
         font-size: 12px;
         color: #4b5563;
         white-space: pre-line;
+        margin-top: 8px;
+      }
+      /* Collapses to nothing when statusEl.textContent is '' — avoids a
+         reserved-but-invisible margin/line taking up space (part of the
+         2026-09-11 gap fix, alongside the top-margin change above). */
+      #status:empty {
+        display: none;
+      }
+
+      .section {
+        margin-top: 14px;
+        padding-top: 12px;
+        border-top: 1px solid #e5e7eb;
+      }
+      .section h2 {
+        font-size: 12px;
+        font-weight: 700;
+        margin: 0 0 8px;
+        color: #374151;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .emptyNote {
+        font-size: 12px;
+        color: #9ca3af;
+        font-style: italic;
+      }
+
+      .exposureRow {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 0;
+        border-bottom: 1px solid #f1f5f9;
+      }
+      .exposureRow:last-child {
+        border-bottom: none;
+      }
+      .exposureRow .site {
+        font-weight: 600;
+        color: #1f2937;
+        overflow-wrap: anywhere;
+        min-width: 0;
+      }
+      .exposureRow .stats {
+        display: flex;
+        gap: 4px;
+        flex-shrink: 0;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+      }
+      .stat {
+        font-size: 10.5px;
+        font-weight: 600;
+        padding: 2px 6px;
+        border-radius: 999px;
+        white-space: nowrap;
+      }
+      .stat-flagged {
+        background: #fee2e2;
+        color: #991b1b;
+      }
+      .stat-ads {
+        background: #dbeafe;
+        color: #1e40af;
+      }
+
+      .dismissedRow {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 5px 0;
+      }
+      .dismissedRow span {
+        overflow-wrap: anywhere;
+        min-width: 0;
+      }
+      .undoBtn {
+        width: auto;
+        flex-shrink: 0;
+        padding: 4px 9px;
+        font-size: 11px;
+        font-weight: 600;
+        background: #f3f4f6;
+        color: #374151;
+        border: 1px solid #d1d5db;
+        border-radius: 999px;
+      }
+      .undoBtn:hover {
+        background: #e5e7eb;
       }
     </style>
   </head>
   <body>
-    <h1 id="h1"></h1>
-    <p id="intro"></p>
-    <div id="pendingList"></div>
-    <button id="enableBtn"></button>
+    <!-- Always present, static — renders synchronously, no async wait —
+         so the popup is never visually empty while chrome.storage.local
+         reads below resolve (also part of the 2026-09-11 fix: a "no
+         popup appeared" report is plausibly the popup opening but staying
+         blank for a moment since NOTHING used to render until the very
+         first storage read finished, when the translation section is
+         hidden — see popup.js). -->
+    <div class="app-header">
+      <span class="icon">🛡️</span>
+      <span class="title">Digital Risk Awareness</span>
+    </div>
+
+    <div id="translationSection" hidden>
+      <h1 id="h1"></h1>
+      <p id="intro"></p>
+      <div id="pendingList"></div>
+      <button id="enableBtn"></button>
+    </div>
     <div id="status"></div>
+
+    <div class="section">
+      <h2 id="exposureHeading"></h2>
+      <div id="exposureList"></div>
+    </div>
+
+    <div class="section">
+      <h2 id="dismissedHeading"></h2>
+      <div id="dismissedList"></div>
+    </div>
+
     <script src="i18n.js"></script>
     <script src="popup.js"></script>
   </body>

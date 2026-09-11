@@ -43,6 +43,7 @@ const STRINGS = {
     badge_clean: 'no risk detected — top: {score}%',
     badge_untranslatable: ' ({countPhrase} need on-device translation to check — click the toolbar icon to enable)',
     badge_pooled: ' (this reading combined multiple short page fragments)',
+    badge_dismiss: "Not gambling? Don't check this site again",
     toolbar_title_default: 'Digital Risk Awareness',
     toolbar_title_pending: 'Digital Risk Awareness — click to enable on-device translation (needed to classify some pages)',
 
@@ -62,11 +63,17 @@ const STRINGS = {
     popup_status_translator_progress: '{label}: {pct}%',
     popup_status_done: '✓ Ready. Reload any open tabs to use on-device translation.',
     popup_status_error: "Couldn't enable translation: {err}",
-    popup_status_nothing_pending:
-      'Nothing pending right now. You can click Enable anytime to prepare the language detector, or visit a non-English page first so the extension knows which language to prepare.',
+
+    popup_exposure_heading: '📊 Exposure log',
+    popup_exposure_empty: 'No pages flagged yet.',
+    popup_exposure_flagged_stat: '{count} flagged',
+    popup_exposure_ads_stat: '{count} removed',
+    popup_dismissed_heading: '🚫 Dismissed sites',
+    popup_dismissed_empty: "You haven't dismissed any sites.",
+    popup_dismissed_undo: 'Show warnings again',
 
     welcome_done_heading: "You're all set!",
-    welcome_done_body: 'Digital Risk Awareness is ready to go. You can close this tab.'
+    welcome_done_body: 'Digital Risk Awareness is ready to go. This tab will close automatically.'
   },
   vi: {
     label_gambling_ad: 'quảng cáo hoặc khuyến mãi cờ bạc trực tuyến',
@@ -77,6 +84,7 @@ const STRINGS = {
     badge_clean: 'không phát hiện rủi ro — cao nhất: {score}%',
     badge_untranslatable: ' ({countPhrase} cần dịch trên thiết bị để kiểm tra — nhấn vào biểu tượng trên thanh công cụ để bật)',
     badge_pooled: ' (kết quả này kết hợp nhiều đoạn văn bản ngắn trên trang)',
+    badge_dismiss: 'Không phải cờ bạc? Ngừng kiểm tra trang này',
     toolbar_title_default: 'Digital Risk Awareness',
     toolbar_title_pending: 'Digital Risk Awareness — nhấn để bật dịch trên thiết bị (cần để kiểm tra một số trang)',
 
@@ -96,11 +104,17 @@ const STRINGS = {
     popup_status_translator_progress: '{label}: {pct}%',
     popup_status_done: '✓ Đã sẵn sàng. Tải lại các tab đang mở để sử dụng tính năng dịch trên thiết bị.',
     popup_status_error: 'Không thể bật dịch: {err}',
-    popup_status_nothing_pending:
-      'Hiện chưa có gì cần tải. Bạn có thể nhấn Bật bất cứ lúc nào để chuẩn bị sẵn bộ nhận diện ngôn ngữ, hoặc ghé một trang không phải tiếng Anh trước để tiện ích biết cần chuẩn bị ngôn ngữ nào.',
+
+    popup_exposure_heading: '📊 Nhật ký tiếp xúc',
+    popup_exposure_empty: 'Chưa có trang nào bị gắn cờ.',
+    popup_exposure_flagged_stat: '{count} lần gắn cờ',
+    popup_exposure_ads_stat: '{count} quảng cáo đã gỡ',
+    popup_dismissed_heading: '🚫 Trang đã bỏ qua',
+    popup_dismissed_empty: 'Bạn chưa bỏ qua trang nào.',
+    popup_dismissed_undo: 'Hiện cảnh báo lại',
 
     welcome_done_heading: 'Đã xong!',
-    welcome_done_body: 'Digital Risk Awareness đã sẵn sàng. Bạn có thể đóng tab này.'
+    welcome_done_body: 'Digital Risk Awareness đã sẵn sàng. Tab này sẽ tự đóng.'
   }
 };
 

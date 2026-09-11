@@ -9,11 +9,16 @@ terse (WHAT changed, which files/functions) since WHY lives in
 improvements.txt; consult that file for score evidence, investigation
 detail, and trade-off discussion.
 
-Condensed for length multiple times (most recently 2026-09-10) — CURRENT
+Condensed for length multiple times (most recently 2026-09-11) — CURRENT
 STATE sections rewritten against actual current code; round-by-round
 history compressed to short WHAT-changed entries, cross-referencing
 improvements.txt instead of re-explaining. Moved into docs/ on 2026-09-07
-(was at project root); see Round 26.
+(was at project root); see Round 26. The 2026-09-11 pass condensed
+Rounds 36-42's P92/P95-P108 saga (implement -> bug fixes -> full revert
+of P92/P95/P100/P104/P107, keep P96-P103/P105/P106/P108) down to short
+entries after the user confirmed the current build works in real
+testing — every P-number, root-cause cross-reference, and the revert/
+keep distinction was preserved; only the blow-by-blow narrative was cut.
 
 CURRENT STATE (content.js)
 -----------------------------------------------------------------------
@@ -74,28 +79,41 @@ HIGH_CONFIDENCE_THRESHOLD, no corroboration needed). decideTextFlag():
 same corroboration as the old decideFlag() (>=2 qualifying segments, or 1
 at HIGH_CONFIDENCE_THRESHOLD), scoped to `results`, carries `pooled` (P70).
 
-renderBadges(best, adFlag, textFlag, untranslatableCount, lang) (P73;
-P78 added `lang`): up to two children in a flex-column container. AD
-badge: adFlag non-null, via t('badge_ad_flagged'). CONTENT badge: whenever
-there's classifier data — flagged/borderline(P35)/clean — via
+renderBadges(best, adFlag, textFlag, untranslatableCount, lang,
+dismissedKinds, onDismissBadge) (P73; P78 added `lang`; P103 added the
+last two params): up to two children in a flex-column container, each
+gated on `!dismissedKinds.has('ad'|'content')` too. AD badge: adFlag
+non-null, via t('badge_ad_flagged'). CONTENT badge: whenever there's
+classifier data — flagged/borderline(P35)/clean — via
 t('badge_content_flagged'/'badge_borderline'/'badge_clean'), internal
-label translated via displayLabel(). Caveats (untranslatableCount, pooled)
-attach to the CONTENT badge, pooled gated per-displayed-entry (P70).
+label translated via displayLabel(). Caveats (untranslatableCount,
+pooled) attach to the CONTENT badge's `_textEl` specifically (P103 —
+see makeBadgeElement()), pooled gated per-displayed-entry (P70). Each
+badge (makeBadgeElement(), P103) carries its own "×" close button
+calling onDismissBadge(kind); main()'s render() owns the actual
+dismissedBadgeKinds Set (session/route-scoped, reset on SPA route
+change) and re-renders on close — purely visual, unrelated to P97,
+doesn't affect recordExposure() (computed from the raw, undismissed
+flags). A "dismiss this site" button (P97) also appears on any badge
+with adFlag or a real textFlag.
 
-main(): `uiLanguage` defaults to DEFAULT_UI_LANGUAGE while
-chrome.storage.local resolves async (P78), re-renders once it does.
-Initial extractAdSignals()+removeAdElements()+render(). watchForLateAds()
-(P83 — named, re-callable function; MutationObserver on document.body,
-childList+subtree+attributes with an attributeFilter, P61): on every
-mutation batch, (1) a synchronous fast path (P57) evaluates
-addedNodes/attribute changes directly, removes + records signals +
-render()s immediately on a match (P73 fix — previously only removed,
-never told the badge); (2) a 500ms-debounced full rescan calling
-extractAdSignals()+removeAdElements() unconditionally (P54), accumulating
-(not replacing, P73) into latestImageSignals; (3) P91 — also re-extracts
-TEXT segments and calls classifySegments() again if the segment set
-changed since the last attempt (JSON.stringify() key comparison), capped
-at TEXT_RECLASSIFY_MAX_ATTEMPTS=5 via textReclassifyAttemptsRemaining
+main(): wrapped in a WHITELIST_STORAGE_KEY check (P97) — the real body
+(below) only runs via runMain(), called once chrome.storage.local
+confirms location.hostname isn't in the dismissed list; a dismissed
+origin gets no scanning at all, not just a suppressed badge. `uiLanguage`
+defaults to DEFAULT_UI_LANGUAGE while chrome.storage.local resolves
+async (P78), re-renders once it does. Initial extractAdSignals()+
+removeAdElements()+render(). watchForLateAds() (P83 — named, re-callable
+function; MutationObserver on document.body, childList+subtree+
+attributes with an attributeFilter, P61): on every mutation batch, (1) a
+synchronous fast path (P57) evaluates addedNodes/attribute changes
+directly, removes + records signals + render()s immediately on a match
+(P73); (2) a 500ms-debounced full rescan calling extractAdSignals()+
+removeAdElements() unconditionally (P54), accumulating (not replacing,
+P73) into latestImageSignals; (3) P91 — also re-extracts TEXT segments
+and calls classifySegments() again if the segment set changed since the
+last attempt (JSON.stringify() key comparison), capped at
+TEXT_RECLASSIFY_MAX_ATTEMPTS=5 via textReclassifyAttemptsRemaining
 (reset on each SPA route change). Observer disconnects after 120000ms
 (P55).
 
@@ -103,42 +121,91 @@ pageshow(persisted) listener (P83, bfcache restore) and
 handleSoftNavigation() (P87, wraps history.pushState/replaceState +
 listens popstate — SPA route changes) both: rescan ads, restart
 watchForLateAds(). handleSoftNavigation() ADDITIONALLY (P90) resets
-latestImageSignals/latestResults/latestUntranslatableCount to empty first
-(a route change is logically a different page — these used to never
-reset, causing a stale badge to describe the ORIGINAL route forever),
-renders immediately, then calls classifySegments(extractSegments()) to
-redo the full text pipeline. The bfcache handler does NOT reset text state
-— a bfcache restore is the same page, its text hasn't changed.
+latestImageSignals/latestResults/latestUntranslatableCount, plus
+dismissedBadgeKinds/exposureLoggedForThisPage (P96/P103), to empty first
+(a route change is logically a different page), renders immediately,
+then calls classifySegments(extractSegments()) to redo the full text
+pipeline. The bfcache handler does NOT reset text state — a bfcache
+restore is the same page, its text hasn't changed.
 
 classifySegments(newSegments) (P90, factored out of main()'s tail for
-reuse by the above; P91 added the request-id guard): ENSURE_OFFSCREEN then
-CLASSIFY_TEXT; stamps each call with an incrementing classifyRequestId —
-a response is only applied (latestResults/latestUntranslatableCount
-updated, render()) if it's still the most recently issued request
-(guards against multiple concurrent call sites — initial load, P90 SPA
-reclassify, P91 retry — racing).
+reuse by the above; P91 added the request-id guard): ENSURE_OFFSCREEN
+then CLASSIFY_TEXT with every segment (capped at 20 inside
+extractSegments() itself); stamps each call with an incrementing
+classifyRequestId — a response is only applied if it's still the most
+recently issued request (guards against multiple concurrent call sites
+racing). No keyword pre-filter, no concurrency guard on this path — both
+were tried (P95, P107) and reverted in full the same day they shipped,
+after live testing still produced blank classification results — see
+improvements.txt root causes VV/YY before rebuilding either.
 
-CURRENT STATE (offscreen.js) — unchanged since Round 12
+P96: recordExposure(kind, count) — {flagged, adsRemoved} counts per
+origin per day in chrome.storage.local (EXPOSURE_LOG_STORAGE_KEY),
+pruned past 30 days per origin on write. Called from render()
+(kind='flagged', at most once per page/route) and removeAdElements()
+(kind='adsRemoved', by its own `removed.length`). Read by popup.js,
+shown as per-origin totals.
+
+P97: dismissCurrentOrigin() — writes {hostname: timestamp} to
+chrome.storage.local (WHITELIST_STORAGE_KEY), called by the "dismiss"
+button above. Checked by main() itself (see above), not just by
+renderBadges(). Undo lives in popup.js's "Dismissed sites" list.
+
+CURRENT STATE (offscreen.js)
 -----------------------------------------------------------------------
-CANDIDATE_LABELS: [gambling-ad, social-casino, NEUTRAL_LABEL].
-multi_label: true (root cause B). No local translation model —
-translateIfNeeded() returns {text,path}: 'none' for pure-ASCII (after
-stripping English typography punctuation, P40); else tries the built-in
-Translator API ('builtin' or {text:null, path:'unsupported'|'unavailable'}
-on failure). Non-ASCII surviving the punctuation strip overrides a
-detected 'en'/'und' source to 'vi' (P24). CLASSIFY_TEXT handler:
-translates every segment, skips (counts in untranslatableCount) any with
+CANDIDATE_LABELS: [gambling-ad, social-casino, NEUTRAL_LABEL] — 3
+labels, 3 forward-passes/segment (a 4th, operator-identity label, P92,
+was tried and reverted — improvements.txt root cause UU). multi_label:
+true (root cause B). No local translation model — translateIfNeeded()
+returns {text,path}: 'none' for pure-ASCII (after stripping English
+typography punctuation, P40); else tries the built-in Translator API
+('builtin' or {text:null, path:'unsupported'|'unavailable'} on failure).
+Non-ASCII surviving the punctuation strip overrides a detected 'en'/'und'
+source to 'vi' (P24). CLASSIFY_TEXT handler: translates every segment
+(in-document, unchanged), skips (counts in untranslatableCount) any with
 text===null, pools the rest (poolShortSegments(): SHORT_SEGMENT_WORD_
 THRESHOLD=8, MAX_POOLED_SEGMENT_WORDS=40, MIN_POST_TRANSLATION_WORDS=4 —
-P31/P32), classifies each with translationPath/pooled attached.
+P31/P32), sends the whole pooled batch to classifyBatch() (below) in ONE
+message, then attaches translationPath/pooled to each returned result.
 isDegenerateTranslation() (empty output, or length ratio <0.3 or >3)
-still guards the remaining path.
+still guards the translation path.
+
+The classifier itself runs in a dedicated Worker (P108, root cause YY —
+a response to a real "popup sometimes doesn't open" report tracking page
+load). offscreen.js has no transformers.js import at all anymore.
+classifyBatch(texts, candidateLabels) spawns/reuses a Worker
+(classifier-worker.js, new file, extension root) via
+getClassifierWorker(), posts ONE {type:'CLASSIFY_BATCH', requestId,
+texts, candidateLabels} message per CLASSIFY_TEXT call, resolves via a
+pendingWorkerRequests Map keyed by requestId (so overlapping
+classifyBatch() calls each get routed their own response). The worker's
+'error' listener fails every pending request and drops the worker
+reference so the next call spawns a fresh one. CLASSIFY_TEXT's external
+request/response shape to content.js is unchanged.
+
+classifier-worker.js: imports transformers.js itself, runs
+pipeline('zero-shot-classification', 'Xenova/bart-large-mnli',
+{dtype:'q8'}) lazily on first CLASSIFY_BATCH message. wasm path resolved
+via `new URL('libs/ort-wasm/', self.location.href)` — not
+chrome.runtime.getURL(), since dedicated Workers spawned from an
+extension page don't get the chrome.* namespace at all. Progress-logs to
+its OWN console (a real, minor observability change). Translation
+deliberately NOT moved here — stays in offscreen.js.
 
 CURRENT STATE (background.js)
 -----------------------------------------------------------------------
 Offscreen lifecycle: ensureOffscreenDocument() on ENSURE_OFFSCREEN;
 hasOffscreenDocument() queries live chrome.runtime.getContexts() (not a
 local variable), so it's robust to a service-worker restart.
+
+CLOSE_CURRENT_TAB handler (P101): chrome.tabs.remove(sender.tab.id)
+if sender.tab exists — sent by welcome.js so its own tab can close itself
+after the English "you're all set" confirmation, since window.close()
+from within a chrome.tabs.create()-opened tab is unreliable (Chrome only
+allows script-initiated self-close for a script-opened window with no
+further navigation history). sender.tab is only populated for a message
+from a real tab (not the toolbar action popup), so this can't be
+triggered from anywhere else.
 
 Translation-download bookkeeping: markTranslationPending()/
 clearTranslationPending() write chrome.storage.local (relayed from
@@ -187,24 +254,46 @@ the gambling-only mechanism above is exactly what remains.
 CURRENT STATE (i18n.js, welcome.html/welcome.js, popup.html/popup.js) — new/rewritten in P78
 -----------------------------------------------------------------------
 i18n.js: UI_LANGUAGE_STORAGE_KEY='uiLanguage', DEFAULT_UI_LANGUAGE='vi'.
-LABEL_DISPLAY_KEYS maps the two classifier labels to STRINGS keys (hand-
-synced duplicate of offscreen.js's CANDIDATE_LABELS, same "no shared-
-module setup" constraint as content.js/background.js's own duplicated
-regexes). STRINGS={en:{...}, vi:{...}}. t(key,lang,vars) does
-{placeholder} substitution, falling back to DEFAULT_UI_LANGUAGE then the
-raw key. displayLabel(internalLabel,lang) is the one place a classifier
-label gets translated for display. Loaded via content_scripts,
-importScripts(), and <script> tags.
+LABEL_DISPLAY_KEYS maps the classifier's non-neutral labels (a 3rd entry
+for P92's operator label was added then removed with the revert) to
+STRINGS keys (hand-synced duplicate of offscreen.js's CANDIDATE_LABELS,
+same "no shared-module setup" constraint as content.js/background.js's
+own duplicated regexes). STRINGS={en:{...}, vi:{...}}, also carrying
+badge_dismiss (P97) and the popup_exposure_*/popup_dismissed_* keys
+(P96/P97). t(key,lang,vars) does {placeholder} substitution, falling
+back to DEFAULT_UI_LANGUAGE then the raw key. displayLabel(internalLabel,
+lang) is the one place a classifier label gets translated for display.
+Loaded via content_scripts, importScripts(), and <script> tags.
+popup_status_nothing_pending removed (P102) — no longer referenced.
 
 welcome.html/welcome.js: opened by background.js on fresh install only.
 Static bilingual markup. On click: SET_UI_LANGUAGE to background.js; 'vi'
-redirects to popup.html to complete the translator download; 'en' shows a
-brief confirmation and stops.
+redirects to popup.html to complete the translator download (unchanged
+— still doesn't auto-close); 'en' shows a brief confirmation, then
+(P101) sends CLOSE_CURRENT_TAB to background.js ~1.2s later so the tab
+closes itself instead of sitting there needing a manual close.
 
-popup.html/popup.js: popup.html holds empty containers, popup.js fills
-via t() once uiLanguage resolves (default while async, same pattern as
-content.js). languageName() requests Intl.DisplayNames in the chosen
-language, not hardcoded ['vi'].
+popup.html/popup.js: a static `.app-header` (icon + "Digital Risk
+Awareness") renders immediately from markup, no JS/storage dependency
+(P106 — keeps the popup from ever painting fully blank). The
+translation-download block (h1/intro/pendingList/enableBtn) is wrapped
+in #translationSection, `hidden` by default — popup.js only un-hides it
+if getPending() finds something actually pending, checked once at
+popup-open; not re-hidden if pending later empties out mid-session
+(P102). Two more sections, filled the same way once uiLanguage resolves:
+renderExposureLog() (P96) reads EXPOSURE_LOG_STORAGE_KEY, sums each
+origin's per-day counts (sumExposure()) into a total, renders each as an
+`.exposureRow` (hostname + `.stat` pill spans) — top 10 by activity;
+renderDismissedList() (P97) reads WHITELIST_STORAGE_KEY, renders one row
+per dismissed origin with an undo button that deletes it from the stored
+object. Both storage key constants are hand-duplicated from content.js.
+Body width 300px, top margin 0 by default — a `.as-tab` class (added by
+a top-level chrome.tabs.getCurrent() call, only when this document is
+genuinely a full tab, e.g. reached via welcome.html's Vietnamese path)
+carries the old fixed 40px margin instead (P105). `#status:empty {
+display: none }` collapses the empty status div instead of it reserving
+space (P105). Each of the 3 init-time render calls has its own `.catch()`
+logging a warning instead of surfacing as a silent unhandled rejection.
 
 Round-by-round history
 =========================================================================
@@ -396,6 +485,92 @@ also reclassify text when the segment set changes, capped at 5 retries;
 added a classifyRequestId stale-response guard now that 3 call sites can
 race. See improvements.txt root cause SS.
 
+Round 36 (brainstorm only, no code) — reviewed a batch of user proposals
+(score reliability, label taxonomy, performance, feature gaps, testing
+protocol). Confirmed one live false-positive mechanism by hand against
+actual code: an unrelated short segment ("MySydney Entry and Scholarship
+Scheme") clears segmentQualifies()'s confidence-only path outright and
+can solo-flag a page, no keyword needed. Recorded as root causes TT-XX /
+proposals P92-P99, all [OPEN]. Rewritten tighter same-day after feedback
+that the first write-up was too dense.
+
+Round 37 (P92/P95/P96/P97/P98 implemented, P94 dropped — all at the
+user's explicit direction): P92 — a 3rd gambling-flavored classifier
+label, to fix an operator's-own-site mislabeling (REVERTED, Round 42).
+P94 — dropped outright, no code. P95 — a bilingual keyword pre-filter
+(page-level) gating whether classifySegments() even attempts translate+
+classify (REVERTED, Round 41, after 2 bug-fix rounds). P96 — per-origin/
+per-day exposure log in chrome.storage.local, shown in the popup. P97 —
+per-origin dismiss button + a stored allowlist checked before ANY
+scanning, with undo in the popup. P98 — docs/testing.md, a manual test
+protocol scaffold. None tested live yet.
+
+Round 38 (4 user-found bugs against Round 37's own output) — P95's
+keyword check was silently only seeing the first 20 segments
+(extractSegments()'s own cap ran before the check; moved the cap to
+classifySegments() instead — P100, REVERTED with P95). welcome.html's
+English path never auto-closed — new CLOSE_CURRENT_TAB message,
+background.js closes the tab ~1.2s after the confirmation (P101).
+Popup's translation-download section rendered unconditionally, including
+"Nothing pending" noise — hidden unless something's actually pending
+(P102). Badges had no per-badge close button — added one, session-
+scoped, unrelated to P97's persistent whitelist (P103).
+
+Round 39 (1 regression + 2 UX reports against Round 38) — REGRESSION:
+P95's skip branch cleared latestResults on every skip, including a
+RECLASSIFY of a page that had already found real gambling content —
+wiping a good result instead of declining to look again; fixed to leave
+existing results untouched on skip (P104, REVERTED with P95). UX: popup
+redesign — fixed 3 causes of a large blank gap (a fixed 40px top margin;
+an empty #status div reserving space; nothing painting before the first
+async storage read resolved) and restyled the exposure/dismissed lists
+as pill-based cards (P105). UX: "popup sometimes doesn't open" — added a
+static always-visible header so the popup is never fully blank pre-
+storage-read; REASONED, not confirmed (P106).
+
+Round 40 (first CONFIRMED classify-pipeline failure — via user-captured
+Chrome error-console screenshots, not just a report) — on a real ad-
+heavy site, overlapping ENSURE_OFFSCREEN+CLASSIFY_TEXT round trips
+(P91's retry logic firing every ~500ms, each call slower since P92's 4th
+label) starved each other on the single-threaded offscreen document
+until Chrome closed the message port — explaining "results still all
+blank." Fixed with a classifyInFlight concurrency guard + a 20s timeout
+safety net (P107, REVERTED with P95). The "no popup" report recurred
+despite P106; raised a plausible, unconfirmed connecting theory: shared-
+process CPU contention from a long classify() call.
+
+Round 41 (P95's whole sub-thread — P95/P100/P104/P107 — REVERTED IN
+FULL, at the user's explicit request: "this error didn't happen at all
+before") — blank results recurred even with P104/P107 in place.
+content.js has none of that code left; classifySegments()/
+extractSegments() are back to their exact pre-2026-09-11 form. Whether
+P107's confirmed bug was actually caused by P95 was never established —
+the user asked to roll the whole sub-thread back as one unit regardless.
+New, more specific "no popup" evidence: tracks page load/reload (works
+on one site, fails after navigating+reloading on another, recovers
+"after some time/clicks") — strengthens but doesn't confirm the CPU-
+contention theory. No code change made for it this round.
+
+Round 42 (P92 reverted + P108 implemented, both requested directly) —
+P92 reverted too, to rule out its 4th label's extra classify() cost as a
+"no popup" contributor — the operator-mislabeling bug (root cause UU) is
+open again. P108: asked directly whether popup-opening could be made
+structurally independent of classification. The classifier now runs in
+a dedicated Worker (new file, classifier-worker.js) instead of in-
+process in offscreen.js — a Worker gets its own OS thread, so its
+blocking WASM inference can no longer directly hold up whatever thread
+the popup needs, regardless of the exact process-sharing model.
+Translation deliberately left unchanged (unverified whether the built-in
+Translator/LanguageDetector APIs work in a Worker at all). CLASSIFY_
+TEXT's contract with content.js is unchanged. NOT independently
+confirmed to fix the popup report.
+
+Round 43 (user confirmed live testing) — tested the current build
+against real websites; reported it "seemed to work as intended." First
+positive field signal since the P92/P95/P100/P104/P107 revert and the
+P108 Worker change — see "Field validation" in improvements.txt. Both
+docs condensed for length this round (see top-of-file note).
+
 Not yet implemented
 ----------------------
 Everything marked [OPEN] in improvements.txt's status table: P6, P9, P11,
@@ -403,10 +578,22 @@ P13b/P13c (largely moot post-P38), P14b/P14c, P18 (out of scope), P20-P23
 (classification speed — deliberately excluded every round at the user's
 request), P26, P33/P34/P36 (tracking notes, not code), P44 (no fix
 identified), P64/P67 (deprioritized), P71 (implemented once, reverted,
-needs confirmation before rebuilding). General (non-gambling) anti-hijack
-protection (root cause PP) was implemented (P81-P89) and reverted in full
-after a live false-positive report (Round 33) — open/deferred again, not
-an implemented feature.
+needs confirmation before rebuilding), P93 (fine-tuned classifier —
+blocked on labeled data), P99 (pre-commit hijack block — needs its own
+design pass). P94 (multilingual classifier) was proposed then DROPPED at
+the user's explicit request (Round 37) — not pursued, not just deferred.
+General (non-gambling) anti-hijack protection (root cause PP) was
+implemented (P81-P89) and reverted in full after a live false-positive
+report (Round 33) — open/deferred again, not an implemented feature.
+Same pattern for P95/P100/P104/P107 (root cause VV/YY's keyword pre-
+filter + classify-concurrency guard): implemented, iterated on across 2
+follow-up bug rounds, then reverted in full (Round 41) after blank
+results recurred live — open/deferred again if wanted, not an
+implemented feature; a rebuild should be a fresh design (per root cause
+VV's own note), not a resurrection of P95's specific regex/gating logic.
+P92 (root cause UU's operator-mislabeling fix) is ALSO reverted (Round
+42, at the user's request, to rule it out as a "no popup" contributor) —
+open again; the LUCKY88-style mislabeling bug has no fix in place.
 
 Not yet verified
 -------------------
@@ -417,8 +604,39 @@ the user: the built-in translator (R5/7/8); gambling-redirect blocking on
 a real redirect (P58c/P62); the overlay hide-not-delete fix (P74-P77) on
 the real film site that originally crashed.
 
+2026-09-11 (Round 43): the user tested the CURRENT build — everything
+still standing after the P92/P95/P100/P104/P107 revert (i.e. P96/P97/
+P98/P101/P102/P103/P105/P106/P108) — against real websites and reported
+it "seemed to work as intended." This at minimum confirms the core
+translate+classify pipeline works end-to-end THROUGH the new Worker
+architecture (P108) — classification couldn't have produced a result at
+all if classifier-worker.js had failed to load — and that the
+previously-reported "blank results" bug did not recur. It does NOT
+specifically confirm each individual UI feature (badge close button,
+exposure log, per-origin dismiss, the popup redesign) was exercised, or
+that the "no popup appears" report (root cause YY) is actually resolved
+— that wasn't explicitly retargeted this round. Treat those as still
+open until confirmed directly.
+
 Everything else below is UNCONFIRMED live (reasoned from code/evidence
 only) unless noted otherwise, most recent first:
+- P95/P100/P104/P107 (root cause VV/YY) — REVERTED IN FULL (Round 41),
+  no longer applicable; not re-listed as verification targets.
+- P92 (root cause UU) — REVERTED (Round 42); not re-listed.
+- P101 (welcome.html auto-close) — depends on sender.tab being populated
+  for a message from a real tab, and the 1.2s delay being long enough to
+  read the confirmation without feeling like a glitch — reasoned, not
+  observed.
+- P105/P106 (popup redesign/static header) — low-risk (mostly CSS + a
+  DOM-structure change) but not specifically exercised in either
+  language; worth a visual check that the stat pills wrap sensibly for a
+  long hostname.
+- P103 (badge close button) — does closing one badge leave the other and
+  the P97 dismiss button intact, in a real render?
+- P96/P97 (exposure log / dismiss) — functionally simple but genuinely
+  unexercised as targeted checks: does the dismiss button actually
+  appear/work, does a dismissed origin get skipped on reload, do the
+  popup's two sections render correctly in either language?
 - P91/P90 — not re-tested against their original reports (chikari.moe
   slow boot; a real SPA route change). P91's retry cap/interval unvalidated.
 - P87 — not confirmed to actually explain the recurring ad-removal
