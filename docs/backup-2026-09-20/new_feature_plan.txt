@@ -1,0 +1,1108 @@
+# Plan: Custom Fine-Tuned Classifier + Temporal Risk-Scoring Layer
+
+## Context
+
+`docs/product_story.txt` frames this extension as a Digital Wellbeing/Risk
+Awareness tool (gambling as the case study, not the whole scope — confirmed
+with the user; scam/phishing/dark-patterns and the survey/school-integration
+material are explicitly out of scope for the current product phase). Two
+gaps between that vision and the current build were identified and the user
+greenlit both to move from "documented limitation" to active work:
+
+1. The classifier is an off-the-shelf **zero-shot** model
+   (`Xenova/bart-large-mnli`), not the self-trained model the vision
+   describes. This isn't just a vision/reality gap — `docs/improvements.txt`
+   root cause TT already hand-confirmed a live failure mode of the zero-shot
+   approach (an unrelated short segment, "MySydney Entry and Scholarship
+   Scheme," clears the confidence gate outright and can solo-flag a page,
+   while a real gambling example only qualified via a keyword bypass, not
+   model confidence). Root cause VV's "3x forward-pass" cost problem is the
+   same underlying zero-shot-framing issue. **User decision: start now.**
+2. The product vision's middle architectural layer — tracking exposure
+   *over time* (frequency/duration/trend) and responding gradually — doesn't
+   exist. Today's detection is stateless per-page (flag → badge / flag →
+   delete ad), with only a simple non-gating count log (P96). **User
+   decision: start designing now.**
+3. Canvas-rendered social casino games are undetectable by the current
+   pipeline (root cause H, P18: "out of scope, OCR territory") — the game
+   itself has no text nodes. Added 2026-09-13 from a user-submitted
+   proposal (see Initiative 3), reviewed and revised here rather than
+   adopted as-is.
+
+Both were planned with a Plan subagent given full codebase/doc context, then
+reviewed and refined here. **User confirmed**: once trained, the custom
+model's weights go to a **public Hugging Face Hub repo**, reusing the exact
+existing fetch-from-Hub-and-cache architecture (`env.allowLocalModels =
+false` stays unchanged) — not bundled locally.
+
+This plan does not re-litigate settled prior art: root cause B
+(`multi_label:true`), the P92/P95/P107 reverts, or P94's drop (translate-
+then-classify stays; the custom model is English-only, consistent with the
+already-active P93 direction).
+
+---
+
+## Implementation order across all three initiatives
+
+The three initiatives touch almost entirely different files — Initiative 1:
+`classifier-worker.js`/`offscreen.js`/`i18n.js`/`training/`; Initiative 2:
+`content.js`'s exposure-log/visibility/badge-tier code + `popup.html`;
+Initiative 3: `content.js`'s ad-signal code + `manifest.json` — so they can
+be worked on **in parallel as independent tracks**. Within each track, most
+steps are sequential. One soft cross-track conflict: Initiative 2's PR-3
+and Initiative 3's PR-2/PR-3 all add to `content.js`'s badge-rendering
+area — not a hard blocker, just avoid doing both in the same sitting.
+
+**Track A — Initiative 1 (classifier).** The long pole of the three: real
+data volume (~150-300 labeled examples/class) is the slowest thing to
+accumulate and gates the most valuable fix (root cause TT). Start data
+collection immediately and let it run in the background of everything
+else.
+1. **[DONE 2026-09-13]** `training/collector/` (Playwright, both modes) +
+   the `EXTRACTION_CORE` marker comments in `content.js`.
+2. **Now unblocked, ongoing/background for the rest of this plan**: start
+   real data collection (`npm run collect:interactive` while browsing,
+   build up `training/urls.txt` for `npm run collect:automated`).
+3. **Independent, can start now in parallel with #2**: hand-author the
+   ~15-20-example seed set JSONL.
+4. **Independent, can start now in parallel**: `train.py`/`export_onnx.py`
+   + `kaggle_train.ipynb`, smoke-tested against the seed set only (expect
+   poor generalization at that size — mechanics check, not a quality bar).
+5. **Independent, can start now in parallel**: the
+   `classifier-worker.js`/`offscreen.js` integration diff + `i18n.js`
+   label-string update — reviewable without a trained model, since the new
+   model ID is a placeholder until step 7.
+6. **Blocked on #2/#3 reaching meaningful volume**: `training/label.py`
+   (LLM pre-label + review-flagging) — needs an LLM provider/API key
+   decision from the user; small hand-labeled batches don't need this
+   script at all, so it doesn't block anything else in the meantime.
+7. **Blocked on #2+#3 reaching ~150-300 examples/class**: actually train on
+   Kaggle, export, push to the HF Hub repo.
+8. **Blocked on #7**: cut `classifier-worker.js` over to the real model
+   ID; run the acceptance test (the two root-cause-TT phrases); live-test
+   round; only then is Initiative 1 shippable.
+
+**Track B — Initiative 2 (risk-scoring).** Fully independent of Track A
+and C — start immediately in parallel. Cheapest of the three to reach real
+value: PR-1+PR-2 is a few hours of work and produces real validation data
+almost right away.
+1. PR-1 (storage schema + Page Visibility instrumentation) — no
+   dependency on anything else in this plan.
+2. PR-2 (shadow-mode scoring) — needs a few days of PR-1's real data
+   accumulated to be worth sanity-checking against.
+3. PR-3/PR-4/PR-5 — depend on PR-2's formula looking reasonable against
+   real data first.
+
+**Track C — Initiative 3 (canvas detection). Layer 1 [DONE 2026-09-16]** —
+happened out of the order originally planned here (all_frames + attribute
+detection landed together, directly, rather than the staged PR-1→PR-2→
+PR-3 below) because the user's concrete Facebook use case made the
+3-question verification step moot — real markup was already in hand,
+answering "is this reachable/worth building on" directly. See
+`docs/changes.txt` Round 51 and `docs/improvements.txt` root cause H's
+revisit for the full writeup, including one thing NOT done: no cross-
+frame classify-request dedup in `background.js`/`offscreen.js` — a real,
+flagged gap (compounds root cause YY), not silently dropped. Original
+staged plan, kept for reference / what's left:
+1. ~~3-question real-site verification~~ — superseded by having real
+   markup directly from the user.
+2. ~~PR-1 (canvas-presence detector, log-only)~~ — done, shipped straight
+   to a real badge, not log-only (the attribute corroboration made a
+   log-only intermediate step unnecessary).
+3. ~~PR-2 (domain signatures + `CANVAS_GAME_KEYWORDS` bypass)~~ —
+   superseded by the attribute-pattern-match approach; domain/script
+   signatures and a separate keyword list were never built (not needed).
+4. **PR-3 (cross-frame classify-request dedup) — still genuinely open.**
+   The one piece of the original plan not done. Needed before Initiative
+   3 can be considered fully settled, given root cause YY's history.
+
+**Recommended order for a single person who can't run 3 tracks at once**:
+(1) kick off Track A's data collection now (near-zero daily cost, but
+slow — start the clock immediately); (2) Track B PR-1+PR-2 next (fast,
+independent, produces real data quickly); (3) Track C's verification step
+(cheap, settles whether Layer 1 is worth pursuing at all); (4) Track A's
+parallelizable code (`train.py`/`export_onnx.py`, the integration diff)
+alongside continued data collection; (5) Track C's Layer 1 PRs if
+verification passed, whenever convenient — lower priority than A/B; (6)
+Track B PR-3/4/5 once PR-2's shadow data looks reasonable; (7) Track A's
+actual training/cutover once enough real data exists — the last of the
+three to actually ship, by design.
+
+---
+
+## Initiative 1 — Fine-tuned English classifier (replaces zero-shot)
+
+### Taxonomy (revised per user feedback): drop the ad label, add operator; v1 = 3 "must" classes
+
+**User's amendment, adopted**: drop `an advertisement or promotion for online
+gambling` — every real ad example in this project's history (P45-P77:
+haywin/group, lh3.googleusercontent banners, Net88/Gem88/UK88/cm88/Yo88,
+bare click-trap anchors) was caught by the *image/pattern-match* path
+(`extractAdSignals()`), never by the text classifier. The only case the old
+"ad" label was really pulling weight for (LUCKY88) is root cause UU's own
+example of a *mislabeled* case — it's the operator's own site, not an ad.
+Dropping it removes a label that was actively causing wrong badges, not
+real coverage.
+
+**v1 label set — 3 "must" classes, trained now:**
+- `a social casino or free-coin casino-style game` (`social_casino`)
+- `general content unrelated to gambling or casino games` (`non_gambling`,
+  = `NEUTRAL_LABEL`)
+- `gambling operator websites` (`gambling_operator`)
+
+**2 "optional" classes — metadata only in v1, promoted to real classes once
+enough `sub_tags`-tagged data exists (v2, alongside root cause UU's other
+deferred splits):**
+- `gambling news` (`gambling_news`)
+- `anti-gambling` (`anti_gambling`) — genuinely useful future class: today's
+  keyword bypass (`GAMBLING_KEYWORDS`) cannot distinguish an article
+  *promoting* gambling from one *warning about* it, since both are full of
+  the same keywords ("gambling," "casino," "addiction"). A real
+  `anti_gambling` class is the only thing that actually fixes that
+  mis-flagging risk — but it's deprioritized per the user's own call, since
+  it's rarely encountered and needs its own labeled data.
+
+**Known residual gap, accepted not blocked on**: third-party text that
+promotes gambling but isn't on the operator's own domain and isn't
+image-based (e.g. a forum/blog post with affiliate-style copy) has no clean
+home in this label set — closest fit is `gambling_operator`, which isn't
+quite accurate. This project's history shows almost no real examples of
+this specific pattern, so it's an accepted trade-off, not a blocker.
+
+**Code impact (revised from the original "zero changes" claim)**: because
+the label strings themselves change, `i18n.js`'s `LABEL_DISPLAY_KEYS` needs
+a new entry (`label_gambling_operator`) replacing `label_gambling_ad`, in
+both `en` and `vi` `STRINGS` tables — this is a real, if small, diff, not a
+mechanism-only change like the softmax swap. `content.js`'s `NEUTRAL_LABEL`,
+`aggregate()`, `decideTextFlag()`, `neutralScoreOf()` still need **zero**
+changes, since `NEUTRAL_LABEL`'s literal string is unchanged and those
+functions are label-count-agnostic. The single-pass-softmax architecture
+(vs. 3 independent zero-shot NLI passes) is still what fixes root cause TT
+and root cause B's independent-sigmoid problem, and root cause VV's "3x
+multiplier" (1 pass regardless of class count) — unaffected by the label
+rename.
+
+### Data pipeline (new `training/` directory, dev-only, not shipped)
+
+**Format** — JSONL, one example per line:
+```json
+{"text": "...", "label": "gambling_operator|social_casino|non_gambling", "sub_tags": ["gambling_news"], "lang": "en", "source": "seed_mined|user_capture|public_corpus|hard_negative", "labeled_by": "human|llm", "reviewed": true, "date_added": "2026-09-12", "notes": "..."}
+```
+`sub_tags` now captures the two **optional v2 classes** (`gambling_news`,
+`anti_gambling`) as metadata only — not trained against in v1.
+`labeled_by`/`reviewed` support the LLM-assisted labeling workflow below —
+`reviewed: true` marks an example a human has actually checked, distinct
+from just having a label at all.
+
+**Segment size (revised 2026-09-14 — see docs/improvements.txt root cause
+ZZ/P109 for the full writeup)**: originally raised as a labeling-effort
+question ("save computations" by labeling once per page); first pass here
+recommended keeping small segment-level units as-is. The user pushed back
+with a stronger, correct point: a transformer attends across its whole
+input, so small isolated chunks lose cross-referential context — the same
+problem naive chunking causes in RAG pipelines — and "production classifies
+per-segment" isn't an immovable wall, just a design choice. Re-examined
+rather than defended: landed on **larger, context-preserving chunks**, not
+full-page (full-page has real problems of its own — 512-token truncation
+risk on DistilBERT, no clean single label for genuinely mixed pages, lost
+badge attribution — not just a stylistic preference against it), and
+**shipped to content.js itself** (not just the collector), since
+`EXTRACTION_CORE` is shared between production and training by design —
+confirmed with the user this should apply to today's live zero-shot
+classifier too, not only future training data.
+
+`extractSegments()` now groups a heading with EVERY following paragraph
+(not just the next one) up to `MAX_CHUNK_WORDS = 300` (placeholder) or the
+next heading; `extractLeafTextSegments()` merges adjacent qualifying
+leaves the same way instead of one-leaf-one-segment, and no longer drops
+individually-short leaves before they get a chance to combine into
+something substantial. This is a genuine trade-off, not a free win: a
+sequence-classification model collapses its whole input into ONE decision,
+so a chunk that's too large can dilute one small gambling mention within
+otherwise-neutral text — the same dilution `aggregate()`'s MAX-pooling
+already prevents ACROSS segments, recreated WITHIN one if the budget is
+too generous. Mitigated on the training-data side (below), not by the
+mechanism alone: deliberately include "mostly neutral chunk, one small
+gambling snippet" examples in the seed/collected data, same convention as
+root cause D's hard-negative bucket.
+
+**Consequence for thresholds**: `FLAG_THRESHOLD`/`HIGH_CONFIDENCE_
+THRESHOLD`/`NEUTRAL_MARGIN` were tuned (informally) against the OLD, finer
+chunk granularity — this is now a second, independent reason they need
+live re-validation, on top of the new model's different score
+distribution already noted below. Verified only via synthetic Playwright
+tests against local HTML fixtures so far (3 cases — section grouping,
+leaf merging with dedup, budget-triggered splitting — see
+`docs/changes.txt` Round 49); **not yet tested on any real page live in a
+browser**.
+
+The original labeling-effort concern is still worth solving on its own
+terms separately: `training/label.py`'s LLM-assisted pass (above) is the
+real fix for labeling at volume; a possible smaller near-term aid, not yet
+built, is a "label all remaining segments from this page as X" bulk action
+in `label_cli.js` for the (still-common, even with bigger chunks) case
+where a whole page is uniformly one category. Flagged as a future
+addition, not built without confirmation first.
+
+**Seed set** (mine from this session's own memory + `docs/changes.txt`/
+`docs/improvements.txt` — do this by hand-writing the JSONL now, don't rely
+on grep alone since the 2026-09-11 condensation pass trimmed some full
+quoted strings out of the docs): "LUCKY88 - The bookmaker plays football
+betting..." (`gambling_operator`), "1,047,690,633,338 VND Recent big win Big
+win in the month Top fish shooting jar..." (`social_casino`), "At Ty Phu
+Quy..." (`social_casino`), "MySydney Entry and Scholarship Scheme"
+(`non_gambling`, hard negative — root cause TT), "Deals around the world"
+(`non_gambling`, hard negative — root cause TT), "Pre-Communicator"
+(`non_gambling`, hard negative — root cause A), "Adjust how often you
+receive digest emails..." (`non_gambling`, hard negative — root cause D),
+"net88 popup ads" / "rikvip" (`gambling_operator`, alt-text style). ~15-20
+examples — a mechanics smoke-test set, not a training set.
+
+**Negative-class bootstrap** (buildable now, no browsing needed): pull a
+public English text corpus via the `datasets` library (e.g. AG News) and
+relabel wholesale as `non_gambling` for volume. **Refinement on top of the
+Plan agent's draft**: AG News is straight news prose — it under-represents
+exactly the hardest confusion class this project has already hit (root
+cause D: *promotional/marketing-toned* copy triggering false gambling
+signals). Add a **second, smaller hard-negative bucket** sourced the same
+way (a public marketing/product-copy or e-commerce-listing dataset, or
+hand-collected snippets) tagged `source: hard_negative` specifically for
+promotional-tone-but-not-gambling text — this is the class of example that
+actually broke the model before (root cause D), so it needs deliberate
+over-representation relative to its real-world frequency, not just generic
+volume.
+
+**Public gambling-specific datasets — assessed 2026-09-13, none is a
+drop-in**: the user surfaced 3 candidates; each was actually fetched and
+checked against this taxonomy rather than judged by name alone.
+- `0xRafie/indonesian-gambling-multimodal-dataset` (5,028 rows, text+image,
+  HF Hub) — **skip**. Text is Indonesian, a hard mismatch with this
+  project's confirmed English-only architecture (P93). Labels are binary
+  (gambling-promo/non-gambling), collapsing exactly the operator/
+  social-casino split v1's taxonomy exists to make. Content is social-media
+  captions, a different register from DOM-extracted segments. Not worth
+  machine-translating for negatives either — wrong genre, and the AG-News +
+  hard-negative plan above already covers that need in-genre.
+- `pritamdeb68/Online-Casino-Text-Data` (37,856 rows, English, MIT,
+  HF Hub) — **usable as a small `gambling_operator` supplement, after
+  curation, not wholesale**. Two problems: (1) rows are 236-85,200
+  characters (full articles), nothing like the short segments this
+  pipeline actually classifies — needs chunking into sentence/short-
+  paragraph units first. (2) content reads as third-party affiliate/
+  comparison-site copy ("casino reviews," "betting platform comparisons"),
+  not operator-owned pages — precisely the "known residual gap" already
+  named above (no clean v1 label for third-party promotional copy;
+  `gambling_operator` "isn't quite accurate" for it). Bulk-labeling this
+  corpus as `gambling_operator` would inject that exact confusion into
+  training data — spot-check a filtered sample before using it, don't
+  ingest wholesale. No dataset card/provenance shown either, so also
+  spot-check for scrape/generation quality. Contributes **nothing** to the
+  `social_casino` class or to hard negatives.
+- ICAST-ES 2025 paper, "Dataset Construction for Multimodal Detection of
+  Online Gambling Advertisements" — **not worth chasing**. No public
+  dataset link (would need to email the authors, as the user already
+  noted); even if obtained, it's 600 samples (300/300), binary
+  (ad-infiltration vs. not, not this project's 3-way split), and the
+  content language is unclear (Indonesian keywords were used only to find
+  candidate URLs, not confirmed as the harvested text's language). Low
+  priority — an email costs little if wanted, but don't block on it.
+
+**Net effect**: none of the three supply the `social_casino` class at all
+(all three are gambling-*advertising*/review content, not social/free-coin
+casino *game* content) — confirms the user's own conclusion that
+`training/collector/` + real browsing stays the only real source for that
+class, not something an external dataset can shortcut.
+
+**Dedicated data-collection tool — [DONE 2026-09-13]** (per user's
+explicit preference — a separate tool, not the shipped extension):
+`training/collector/`, a Node.js + Playwright script, **not** a second
+Chrome extension. Rationale
+for Playwright over a second extension: it needs to run both interactively
+and headless from the same codebase, and a real ML-relevant risk is
+extraction drift — if the collection tool extracts text even slightly
+differently than the shipped extension, the model trains on a distribution
+it won't see in production. To avoid that, `content.js` now has
+`EXTRACTION_CORE_START`/`_END` marker comments bracketing
+`extractSegments()`/`extractAdSignals()` and their dependencies (lines
+~13-992); `training/collector/extract.js` slices exactly that region out
+of `content.js` at collection time and injects it into a Playwright page
+via `page.addScriptTag()` — literally the same source, not a port — so any
+future extraction change flows through automatically as long as it stays
+inside the markers.
+
+Two modes, both built now (`training/collector/interactive.js`/
+`automated.js`), sharing the same extraction/output code path
+(`extract.js`):
+1. **Interactive mode**: a headed Chromium window you browse normally;
+   `Alt+C` captures the current page's segments/ad-signals to
+   `training/data/collected_raw.jsonl`. No URL list needed, works on sites
+   with anti-bot/heavy-JS defenses since it's a real browsing session.
+   Run by the user on their own machine across two rounds, surfacing 5
+   real issues, all fixed:
+   - (Round 45) the window opened with Playwright's fixed 1280x720
+     viewport inside a larger OS window, leaving a wide blank strip —
+     fixed via `chromium.launch()`'s `args: ['--start-maximized']` +
+     `viewport: null` together.
+   - (Round 45) frequent, difficult CAPTCHAs on ad/gambling-heavy sites —
+     not primarily a headless-vs-headed issue (this mode is already
+     headed) but a combination of Playwright's CDP connection being a
+     known automation fingerprint and every session starting as a fresh,
+     cookie-less "anonymous browser," itself a strong bot-detection
+     signal. **Not solved by evasion tooling** (stealth-plugin packages
+     exist but are a fragile arms race and a different thing from what
+     this tool needs) — instead switched to
+     `chromium.launchPersistentContext()` with a dedicated profile at
+     `training/collector/.chrome-profile/` (gitignored — it accumulates
+     real cookies/session state) so the browser looks like a normal
+     returning session instead of a disposable one across runs. You still
+     see and solve any CAPTCHA yourself — this only aims to reduce how
+     often one appears. `channel: 'chrome'` (commented out, opt-in) may
+     help further if real Chrome, not just bundled Chromium, is installed.
+   - (Round 47) **the actual capture bug**: the hotkey/extraction-core
+     injection was only ever wired to the single `page` object created at
+     startup. Ad/gambling-heavy sites open new tabs/popups constantly —
+     the moment the user's active tab became one of those, the hotkey
+     silently did nothing there, matching the reported "stopped capturing
+     after the first couple of pages." Fixed by moving the capture binding
+     to `context.exposeBinding()` (context-level, auto-applies to every
+     current AND future page, and hands back `source.page` so we capture
+     whichever tab actually triggered it) and listening for
+     `context.on('page', ...)` to wire the same injection/hotkey-arming
+     logic onto every new tab/popup as it opens, not just the first.
+   - (Round 47) rapid/held-key presses could capture the same page more
+     than once — fixed two ways: `e.repeat` is checked in the page-side
+     keydown listener (ignores OS auto-repeat while the key is held,
+     cheapest fix), plus a 1500ms cooldown (placeholder) on the Node side
+     in the capture handler itself, which covers any other duplicate-
+     trigger path regardless of cause.
+   - (Round 47) `Alt+Shift+C` (3 simultaneous keys) was reported awkward
+     to hold — changed to `Alt+C` (2 keys, easier one-handed press). Chrome
+     doesn't bind bare `Alt+C` to anything, and — a small correctness
+     bonus, not just ergonomics — Windows/Linux Chrome's own `accesskey`
+     HTML-attribute trigger convention is `Alt+Shift+<key>`, so the old
+     hotkey could in principle have collided with a page's own accesskey;
+     plain `Alt+<key>` sidesteps that entirely.
+   - (Round 48) user reported the browser becoming extremely laggy,
+     unable to click reliably, and guessed the capture cooldown as the
+     cause. Traced through the cooldown code with the user: it only ever
+     runs inside the exposeBinding capture callback (triggered solely by
+     an actual Alt+C press), so it mechanically cannot affect clicking —
+     ruled out, not the cause. More likely culprit, not yet confirmed:
+     Round 47's fix wires EVERY new tab/popup via
+     `context.exposeBinding()`/injected scripts, which instrument every
+     frame (including ad iframes) of every wired page — on ad-heavy sites
+     that spawn many short-lived pop-unders, this is a real, unbounded
+     CDP-instrumentation cost, landing in the same round the user first
+     noticed lag. Mitigation: `context.on('page', ...)` now waits 500ms
+     (placeholder) before wiring a new page, and skips it entirely if
+     already closed by then (`page.isClosed()`) — many ad pop-unders close
+     themselves within a few hundred ms right after firing their tracking
+     pixel, so this avoids wasted instrumentation on throwaway popups
+     without auto-closing anything the user might actually want. **Not
+     confirmed to be the actual cause** — needs the user to report back
+     whether this helps, and ideally whether the lag correlated with many
+     tabs being open, so this can be revisited if not.
+2. **Automated mode**: headless, reads `training/urls.txt` (user-supplied,
+   one URL per line) and visits each in sequence, capturing the same way.
+   Faster for volume once a site list exists; some gambling/ad-heavy sites
+   may resist headless automation (anti-bot, heavy client-side rendering)
+   — the interactive mode is the fallback for those. Uses
+   `waitUntil: 'domcontentloaded'` + a fixed settle delay rather than
+   `'networkidle'`, since ad-heavy pages rarely go network-idle at all.
+   Smoke-tested end-to-end against `https://example.com` and Wikipedia's
+   "Gambling" article — confirmed real extraction, not yet run against an
+   actual gambling/social-casino site. Still uses a plain, ephemeral
+   `browser.newContext()` (not the persistent profile) — headless
+   automated runs don't benefit from carried-over login state the same
+   way, and a shared profile being written by two collector processes at
+   once would conflict.
+
+Both use `{ bypassCSP: true }`: `addScriptTag` injects into the page's own
+main JS world, unlike the shipped extension's content script (which runs
+in an isolated world exempt from the page's CSP) — a strict `script-src`
+would otherwise silently block injection.
+
+Output of both modes is unlabeled
+(`{url, title, segments, adSignals, adElementCount, timestamp, source}`)
+— labeling is a separate pass, below, not yet built.
+
+**Translation pipeline — [DONE 2026-09-14]**: the collector captures pages
+in their **original** language — the classifier stays English-only
+(P93/P94, translate-then-classify), so raw non-English captures can't be
+labeled/trained on directly. Raised by the user once real Vietnamese-
+language captures existed; considered and rejected switching to a
+Vietnamese-only or multilingual classifier instead (both would reverse the
+already-settled P93/P94 direction, and a Vietnamese-only model would
+regress the extension's actual any-source-language capability, not just
+narrow the classifier). `training/collector/translate.js` runs
+`self.Translator`/`self.LanguageDetector` — confirmed accessible from a
+plain Playwright page, no extension privileges needed — against every
+unique text in `collected_raw.jsonl`, writing
+`training/data/translated.jsonl` as a **separate** file
+(`{originalText, translatedText, lang, url, title}`); `collected_raw.jsonl`
+is never modified. Both are kept deliberately, per the user's explicit
+choice: `translated.jsonl` for training, `collected_raw.jsonl` preserved
+for other uses (Vietnamese-language gambling data being comparatively rare
+on its own). Runs **headed**, not headless — `Translator.availability()`
+was observed to hang indefinitely in a headless sandbox during
+development; the shipped extension only ever uses this API in a real,
+non-headless context, so this mirrors that. Reuses `interactive.js`'s
+persistent profile (may already have the on-device model downloaded from
+earlier use). Resumable like the rest of this pipeline: failed/timed-out
+items are deliberately left **unwritten** (not recorded with a same-as-
+original fallback) so they're retried on the next run rather than
+permanently stuck as untranslated. Run via `npm run translate` from
+`training/collector/`.
+
+**Environment note for whoever runs this**: `npm install`'s `postinstall`
+hook runs `playwright install chromium` (downloads the browser binary
+only). This dev sandbox was additionally missing a few OS shared libraries
+that binary needs at runtime (`libnspr4`/`libnss3`/`libasound2`) and had no
+passwordless `sudo` to install them — worked around manually for the
+smoke test only (`apt-get download` + `dpkg -x` extraction + a temporary
+`LD_LIBRARY_PATH`), not baked into any repo script. A normal machine or CI
+runner should instead run `npx playwright install-deps` (needs sudo) once,
+which installs these system libraries properly.
+
+**Labeling workflow (LLM pre-label + mandatory human recheck on hard
+cases)**: every captured example gets an LLM-suggested label first for
+volume, but a **flagging rule** routes specific cases to mandatory manual
+review rather than a uniform light skim over everything:
+- short segments (below a length threshold, placeholder ~40 chars — this is
+  exactly root cause TT's failure shape, an under-specified short segment),
+- any segment matching `GAMBLING_KEYWORDS` but LLM-labeled `non_gambling`
+  (or vice versa) — a keyword/label disagreement is itself a good hard-case
+  signal,
+- anything LLM-labeled with below-threshold confidence, if the labeling
+  prompt is asked to self-report confidence.
+
+This targets review effort at exactly the cases that matter: general
+volume can lean on the LLM, but root cause TT/D's known failure modes (short
+ambiguous text, promotional-tone-but-not-gambling text) get a human check
+so the fine-tuned model doesn't just learn to reproduce the LLM labeler's
+own blind spots on the hardest examples — a real circularity risk when using
+an LLM to label training data meant to fix a *known* zero-shot/LLM weakness.
+Reviewed examples get `reviewed: true`; a `training/label.py` script runs
+the LLM pass and applies the flagging rule to mark rows needing review.
+
+**Immediate manual path — [DONE 2026-09-13, translation-aware since
+2026-09-14]**: `training/label_cli.js`, a terminal labeler (plain Node
+`readline`, no new dependencies), built ahead of `training/label.py` since
+it needs neither an LLM provider decision nor data volume to be useful.
+Reads `training/data/collected_raw.jsonl`, flattens every page's segments +
+ad-signal text into a deduped candidate list, and cross-references
+`training/data/translated.jsonl` (above) — **only candidates with a
+translation available are shown for labeling**; anything not yet
+translated is counted and reported with a hint to run `npm run translate`
+first, rather than silently letting original-language text get labeled and
+stored as if it were the final English training input. For each shown
+candidate, both the original text and its English translation are
+displayed (so you can judge whether an imperfect on-device translation
+preserved the meaning before assigning a label), but only the
+**translated** text is what gets stored/trained on and what dedup against
+`contributed.jsonl`/`seed.jsonl` is keyed on. Appends each label straight
+into `training/data/contributed.jsonl` in this exact schema (`1`/`2`/`3`
+for the 3 v1 "must" classes, `g`/`a` for optional `sub_tags`,
+`lang: 'en'` always (since `text` is now guaranteed English post-
+translation), `source: 'user_capture'`, `labeled_by: 'human'`,
+`reviewed: true`, `notes` carrying the source URL and, when translated,
+the detected original language — the canonical schema has no dedicated
+URL/original-language field). Run via `npm run label` from
+`training/collector/` (a convenience script — the file itself lives at
+`training/label_cli.js`, one level up, since it needs neither Playwright
+nor `collector/`'s `node_modules`). The in-extension "this looks wrong"
+badge affordance from the original draft stays **dropped** in favor of
+this — it would have duplicated the collector's job through a different,
+extension-embedded path, and adds popup UI surface the user didn't ask for
+here.
+
+### Model, training, export
+
+- **Base model**: `distilbert-base-uncased`, fine-tuned as a standard
+  3-class sequence classifier (`AutoModelForSequenceClassification`,
+  `num_labels=3`, `id2label`/`label2id` set to the exact 3 strings above).
+- **Training location: Kaggle notebook, not this environment** (user's
+  call — their local RTX 5060 is roughly on par with Kaggle's free GPU
+  tier, so Kaggle's free compute is preferred over local/session use).
+  `distilbert-base-uncased` fine-tuning on a 3-class head is light compute
+  (66M params, small dataset), so the GPU choice isn't very consequential
+  either way. Deliverable is a Kaggle notebook
+  (`training/kaggle_train.ipynb`, kept in the repo alongside the plain
+  scripts) rather than a local venv setup:
+  1. Upload `training/data/*.jsonl` as a Kaggle Dataset.
+  2. Notebook installs `transformers datasets scikit-learn optimum onnx
+     onnxruntime` (torch is preinstalled on Kaggle GPU notebooks), runs the
+     same training/export logic as `train.py`/`export_onnx.py` below.
+  3. HF Hub push uses a token stored in Kaggle Secrets, not a local env var.
+  4. Exported ONNX artifacts are downloaded from the Kaggle notebook output
+     back into `training/checkpoints/` locally (or pushed straight to the
+     HF Hub repo from the notebook, skipping the round-trip) for the
+     `classifier-worker.js` integration step below.
+  No local Python env is needed for training itself; a local venv is still
+  useful for iterating on `train.py`/`export_onnx.py`'s logic before
+  pasting it into the notebook, or for local smoke-testing on the tiny seed
+  set — Python 3.14.4, a GPU (`nvidia-smi` succeeds), ~932GB free disk, and
+  outbound network/PyPI access are all available in this environment if
+  that's wanted.
+- **`training/train.py`**: HF `Trainer`, stratified train/val split, class
+  weighting (the seed set is extremely imbalanced), checkpoints under
+  `training/checkpoints/` (gitignored — see Housekeeping below). Written as
+  a plain script first, then copied into the Kaggle notebook cells.
+- **`training/export_onnx.py`**: `optimum-cli export onnx ... --task
+  text-classification`, then int8/dynamic quantization, producing the same
+  file layout Transformers.js expects (`config.json`, `tokenizer.json`,
+  `tokenizer_config.json`, `special_tokens_map.json`,
+  `onnx/model_quantized.onnx`) — mirrors how `Xenova/bart-large-mnli` is
+  already structured for the exact same vendored runtime
+  (`libs/transformers.web.min.js` + `libs/ort-wasm/`).
+- **Hosting**: push the exported model to a new public Hugging Face Hub
+  repo under the user's account (confirmed direction). Reference it by ID
+  in `classifier-worker.js` exactly like `Xenova/bart-large-mnli` is
+  referenced today — `env.allowLocalModels = false` is unchanged, and
+  `manifest.json` needs **no changes** (model fetching from the Hub is
+  already how this extension works; this only changes which model ID is
+  fetched).
+
+### Integration — `classifier-worker.js` only, `content.js`/`offscreen.js` untouched
+
+`content.js` expects `{sequence, labels: [...], scores: [...]}` per result.
+Transformers.js's `text-classification` pipeline (with `top_k: null`)
+returns `[{label, score}, ...]` instead — reshape **inside
+`classifier-worker.js`**, nowhere else:
+```js
+const out = await classifier(text, { top_k: null }); // [{label, score}, ...], all 3 classes
+results.push({ sequence: text, labels: out.map(o => o.label), scores: out.map(o => o.score) });
+```
+- `CLASSIFIER_MODEL_ID` → new HF repo ID; `pipeline('zero-shot-classification', ...)` → `pipeline('text-classification', ...)`.
+- The `candidateLabels` param round-tripped through `offscreen.js`'s
+  `classifyBatch()` → worker `postMessage` becomes dead weight for the new
+  model (classes are baked into the fine-tuned head) — remove it from that
+  message shape in the same change.
+- `offscreen.js` keeps attaching `translationPath`/`pooled` by index
+  exactly as it does today — unaffected, that logic is shape-agnostic.
+
+**Thresholds need re-validation, not blind carryover**: `FLAG_THRESHOLD`
+(0.75), `HIGH_CONFIDENCE_THRESHOLD` (0.85), `NEUTRAL_MARGIN` (0.15) were
+tuned against independent-sigmoid zero-shot scores; a softmax head produces
+a fundamentally different (competing, sums-to-1) score distribution. Keep
+`segmentQualifies()`'s two-path structure (confidence path + keyword
+corroboration) as a transition-period safety net; only drop the keyword
+bypass once a validation round shows the new model's confidence path alone
+is trustworthy. **Acceptance test before calling v1 "working"**: re-check
+root cause TT's two adversarial cases specifically — "MySydney Entry and
+Scholarship Scheme" must NOT clear the new confidence path, and "LUCKY88 -
+The bookmaker plays football betting..." SHOULD qualify on raw model
+confidence, not only via the keyword bypass.
+
+### What's buildable now vs. blocked on real data
+
+**Now, no real dataset required**: JSONL schema; **[DONE]** the
+`training/collector/` Playwright tool (both modes); `training/label.py`'s
+LLM-pre-label + review-flagging logic (not built yet — needs an LLM
+provider/API key decision first); seed-set hand-authoring; negative +
+hard-negative corpus bootstrap; `train.py` / `export_onnx.py`; the
+`training/kaggle_train.ipynb` notebook; the `classifier-worker.js`/
+`offscreen.js` integration diff and `i18n.js` label-string update (written
+and reviewable, not yet cut over to production traffic). Running the
+pipeline end-to-end on the ~15-20-example seed set is a mechanics smoke
+test only (train → export → loads correctly in Transformers.js) — expect
+poor generalization at that size, not a production-quality result.
+
+**Blocked on the user actually collecting + reviewing real examples over
+time** (via the collector tool + labeling workflow above): an actually
+production-ready model. Placeholder target (explicitly unvalidated, same
+convention as this project's other thresholds): **~150-300 labeled
+examples per class** before expecting the model to beat zero-shot's
+documented TT failure in practice. Don't cut `classifier-worker.js`'s
+production model ID over until (a) the acceptance test above passes and
+(b) a live-test round on real sites confirms — same ship→validate→confirm
+pattern this project already uses everywhere else.
+
+**Deferred to v2**: promoting `gambling_news`/`anti_gambling` from
+`sub_tags` metadata to real trained classes, once enough tagged data exists
+— per the user's own call, deprioritized since both are rarely encountered.
+
+---
+
+## Initiative 2 — Temporal risk-scoring + graduated intervention
+
+### Scoping: per-origin gates behavior; one coarse global scalar is context-only
+
+**Per-origin** stays the only thing that gates any intervention tier —
+extends P96/P97's existing scoping, smallest architectural change. A true
+cross-site aggregate profile ("flagged on 4 different gambling-adjacent
+domains this week") is a materially bigger privacy-sensitive surface than
+today's per-origin log — closer to a sensitive-site browsing-history dump
+than a single-site visit count, cutting against `product_story.txt`
+§8-9's own minimal-data, local-first framing.
+
+To still honor the vision doc's "overall exposure" language without that
+risk: add one separate, deliberately coarse key with **no per-origin
+breakdown** — a running daily scalar total only:
+```
+GLOBAL_EXPOSURE_SUMMARY_STORAGE_KEY = { "2026-09-12": { flaggedLoads: N, flaggedVisibleMs: M }, ... }
+```
+Cannot be used to reconstruct *which* sites were visited. Surfaced in
+`popup.html` only (e.g. "flagged content across N page loads this week,"
+no site names); does not gate any tier in v1 — informational only.
+
+### Storage: extend `EXPOSURE_LOG_STORAGE_KEY`, one new field
+
+```
+exposureLog[hostname][dateKey] = { flagged: N, adsRemoved: N, flaggedVisibleMs: N }
+```
+Backward compatible (old entries just lack `flaggedVisibleMs`, treated as
+0). No new per-origin key needed — rolling windows are derived on demand
+from the existing 30-day-retained per-day buckets.
+
+Deliberately **not** logging total (non-flagged) page visits for
+normalization — that would mean logging every page load per origin
+regardless of flag status, a broader data-collection surface than P96 has
+ever had (P96 only ever writes on an actual flag/removal event). Score off
+flagged-load rate and flagged-visible-duration directly across time
+windows instead of normalizing by total visits.
+
+### Duration instrumentation (new)
+
+Page Visibility API, not raw tab-open time — accumulate `visibleMs` only
+while `document.visibilityState === 'visible'` AND the page is currently
+flagged (`adFlag || textFlag` from `render()`), via `performance.now()`
+deltas across `visibilitychange`. Flush to `recordExposure('flaggedVisibleMs',
+ms)` on whichever comes first: `visibilitychange`→hidden, `pagehide`, or a
+~15s periodic safety-flush (placeholder interval) — the periodic flush
+matters because a hard tab close won't reliably fire `pagehide`, and P96's
+own "best-effort, not a ledger" precedent already accepts this class of
+imprecision.
+
+### Scoring — explainable formula, not ML, weights explicitly placeholder
+
+Computed on demand per origin from the extended log, not stored:
+```
+flaggedLoadsLast7 = sum(flagged) over last 7 days
+flaggedMsLast7     = sum(flaggedVisibleMs) over last 7 days
+baselineDailyRate  = avg(flagged)/day over days 8-30 (0 if no history → trendScore = 0, neutral)
+
+freqScore     = min(1, flaggedLoadsLast7 / FREQ_CAP)            // FREQ_CAP = 5 (placeholder)
+durationScore = min(1, flaggedMsLast7 / DURATION_CAP_MS)        // DURATION_CAP_MS = 30*60*1000 (placeholder)
+trendRatio    = (flaggedLoadsLast7/7) / max(baselineDailyRate, 0.01)
+trendScore    = clamp((trendRatio - 1) / 2, 0, 1)               // placeholder scaling
+
+riskScore = 100 * (0.4*freqScore + 0.3*durationScore + 0.3*trendScore)   // placeholder weights
+```
+Return the component breakdown alongside the score (not just the number) so
+console logging and the popup can show *why* a tier was reached — matches
+root cause TT/F's repeated caution against an unvalidated opaque score.
+
+### Tiers, reusing the existing badge system — no new destructive DOM power
+
+- **Tier 0** (`score < 25`, placeholder): unchanged, today's badge only.
+- **Tier 1** (`25-59`): append one plain-language line to the existing
+  content badge's `_textEl` (same pattern as `badge_untranslatable`/
+  `badge_pooled` today) — e.g. "Flagged on {flaggedLoadsLast7} loads this
+  week." No new UI component.
+- **Tier 2** (`60-84`): a new, separate dismissible "pause and reconsider"
+  panel, same `position: fixed` corner/z-index convention as the existing
+  badge container, shown once per page load, 1-2 sentences + a link into
+  `popup.html` for detail. No forced delay, no blocking — matches
+  `product_story.txt` §4's explicit "không ép buộc đọc" (not forced) and
+  this project's established no-hard-block ethos.
+- **Tier 3** (`≥85`, placeholder): a full-viewport dimmed **additive**
+  overlay (visually similar family to the ad-detection path's overlay
+  handling, but inverted — added, not removed) with the explanation + an
+  always-available "I understand, continue" dismiss. Deliberately NOT
+  deletion/hiding of the page's own content: irreversible DOM deletion is
+  already this project's single biggest documented false-positive risk
+  (root cause V/Y), and root cause HH's age-gate warning applies to any
+  full-viewport intervention. This overlay is purely additive and reversible,
+  and is triggered by the **temporal score**, not by per-page text
+  classification — so it does not hand the text classifier any new
+  DOM-mutation power (root cause UU's constraint stays intact).
+- One settings toggle in `popup.html` (`INTERVENTION_ENABLED_STORAGE_KEY`,
+  checkbox, default ON) gates Tier 1+; Tier 0's existing badge is
+  unaffected either way. Directly satisfies `product_story.txt` §4/§8's
+  explicit requirement that intervention level be user-adjustable/
+  off-able — nothing in the current codebase provides this yet.
+
+### Phased, shippable-soon slices
+
+1. **PR-1**: extend `recordExposure()`/schema with `flaggedVisibleMs` via
+   Page Visibility instrumentation. Additive only, no visible change.
+2. **PR-2** ("shadow mode"): a pure scoring function reading the extended
+   log, `console.log`-ing `{score, tier, breakdown}` on every render — no
+   UI change. Lets the formula be sanity-checked against the user's own
+   real accumulated exposure data before any visible behavior changes.
+3. **PR-3**: wire Tier 1 into the existing badge text-append pattern; add
+   the intervention toggle to `popup.html`.
+4. **PR-4**: Tier 2 nudge panel + `render()` wiring.
+5. **PR-5** (later, own design pass): Tier 3 overlay +
+   `GLOBAL_EXPOSURE_SUMMARY_STORAGE_KEY` + popup surfacing.
+
+**Recommended first concrete slice to hand to a coding session: PR-1 + PR-2
+together** — additive-only, no threshold-tuning debate needed yet, and
+produces real data to sanity-check the formula's placeholder weights before
+committing to any visible tier UI.
+
+---
+
+## Initiative 3 — Canvas-rendered social casino detection
+
+### Context: what the user's proposal gets right, and where it needs revision
+
+Root cause H already documents the gap precisely: canvas has no text
+nodes, so P18 was marked out-of-scope ("OCR territory") rather than solved.
+The user's submitted proposal is right to reject a pixel-first approach and
+right about the specific technical reason (cross-origin canvas tainting) —
+but two parts need correction before adopting it, and one layer duplicates
+work already shipped:
+
+- **Layer 1 as proposed largely restates P19, already shipped.** "Text/
+  labels in sibling/parent DOM nodes... daily wheels, login, and other UI
+  stay in the DOM" is exactly root cause H's P19 fix (the leaf-text-node
+  walk), which already feeds `social_casino`-label NLI classification
+  today. Re-proposing "classify the text around the canvas" isn't new work.
+  What actually IS missing: **nothing in the pipeline today knows a
+  `<canvas>` element exists at all.** That's the real, novel gap — not the
+  surrounding text (already handled), but the total absence of a
+  canvas-presence signal.
+- **The cross-origin framing conflates two different barriers.** "If a
+  canvas game is drawn inside a cross-origin iframe... toDataURL()/
+  getImageData() will throw" bundles together (a) a content script's
+  inability to reach *across* into a cross-origin iframe's DOM from the
+  parent frame's script, and (b) canvas tainting from cross-origin-sourced
+  *pixel content* (images/textures/video drawn into the canvas without
+  permissive CORS). These have different fixes: (a) is solved cheaply by
+  adding `"all_frames": true` to `manifest.json`'s `content_scripts` entry
+  — content scripts already run inside cross-origin iframes as an isolated
+  instance per frame (this is standard content-script behavior, not a CORS
+  workaround), so a script running *inside* the game's own iframe can reach
+  its own canvas without crossing any boundary. (b) is NOT fixed by that —
+  it's a property of how the game's assets were loaded (CDN images without
+  `crossOrigin="anonymous"` + CORS headers), and can taint a canvas
+  regardless of whether the enclosing page is same-origin or an iframe.
+  **Practical consequence**: "same-origin canvas" (as the proposal frames
+  Layer 3's gate) is neither necessary (all_frames reaches same-origin-
+  *content* canvases inside cross-origin iframes) nor sufficient (a
+  same-origin page can still taint its own canvas via a cross-origin
+  asset) — taint status should be checked defensively at runtime
+  (`try { ctx.getImageData(...) } catch (e) { /* SecurityError, skip */ }`),
+  not assumed from page/iframe origin structure.
+- **Layer 2 (network fingerprinting) costs more than the proposal states.**
+  `webRequest` for observation is usable in MV3 without `blocking`, but it
+  is a **new permission** this project has never requested — today's
+  manifest only has `storage`, `offscreen`, `webNavigation` (host
+  permissions are already `<all_urls>`, that part doesn't change). A
+  background listener recording every outgoing request domain across every
+  page load is also a materially bigger data-surface than anything else in
+  this codebase, cutting against the same minimal-data framing Initiative
+  2 was designed around (`product_story.txt` §8-9). Given Layer 1 (revised
+  below) already captures iframe/script `src` domains — which is most of
+  what Layer 2 would also see, since a game's own iframe/script tag
+  usually reveals its platform domain directly — Layer 2's *marginal*
+  coverage is only same-origin-relay cases that hide the real SDK domain
+  behind a proxy. That's a narrow enough case to defer entirely for v1,
+  not just "medium-effort, uncertain payoff."
+
+### Layer 1 — [DONE 2026-09-16, built differently than originally drafted here — see below]
+
+Triggered by the user wanting to start real Facebook social-casino data
+collection and hitting both gaps below directly. Built as `P110`/`P111`
+(see `docs/changes.txt` Round 51, `docs/improvements.txt` root cause H's
+revisit) — smaller and more evidence-grounded than this section's
+original draft, since real markup from the user's own DevTools inspection
+was available to seed vocabulary from, rather than guessing:
+
+- **`all_frames: true`** — shipped as drafted (necessary for content.js to
+  run inside a cross-origin game iframe at all; confirmed the target
+  iframe's `sandbox` attribute includes `allow-scripts`, so injection
+  isn't blocked). **The duplicate-request-multiplication cost this
+  section already flagged is real and NOT yet mitigated** — no dedup was
+  added to `background.js`/`offscreen.js`. Worth flagging more sharply
+  than the original draft did: this compounds root cause YY (overlapping
+  `classifySegments()` calls already starving each other on the single-
+  threaded offscreen document, CONFIRMED via real user-captured errors) —
+  multiple frames of the same tab now each independently fire their own
+  `CLASSIFY_TEXT` round trip, a genuinely higher-risk version of a
+  problem already known to cause live failures. Not fixed in this round
+  (out of scope for what was asked); flagged here as a concrete follow-up,
+  not silently dropped.
+- **Canvas-presence detector**: built as `hasQualifyingCanvas()`,
+  `CANVAS_MIN_SIZE_PX = 150` (placeholder) — as drafted.
+- **Attribute-pattern-match, not domain/script signatures**: this
+  section's original draft proposed matching `<iframe src>`/`<script
+  src>` hostnames against a hand-guessed list of social-casino platform
+  names (Zynga, Playtika, etc.). What actually got built instead:
+  `extractCanvasGameSignals()` scans `id`/`class`/`onclick` ATTRIBUTE
+  VALUES (not text, not hostnames) against `SOCIAL_CASINO_ATTR_KEYWORDS`,
+  seeded directly from the user's real Facebook Instant Games markup
+  (`chipBalance`/`recharge`, `contest`/`tournament`, `table_<id>`/
+  `slot_player`/`password_protected`, plus Vietnamese equivalents). This
+  is a better fit than a guessed platform-domain list: it doesn't require
+  maintaining a list of known SDK vendors (which goes stale and needs
+  ongoing research, exactly the concern this doc's own Layer 2 section
+  raised about domain lists), and it caught the ACTUAL real example
+  immediately. The domain/script-signature approach and the
+  `CANVAS_GAME_KEYWORDS`-as-a-separate-list idea from the original draft
+  were both superseded by this single, real-vocabulary-seeded regex —
+  not built, since the attribute approach already worked without them.
+- **Meta-tag extraction (`<meta name="description">`/`og:title`) — NOT
+  built.** Deferred, not dropped: genuinely useful but unrelated to the
+  concrete Facebook case that prompted this round; revisit if a future
+  real example specifically needs it.
+- New label `SOCIAL_CASINO_LABEL` (= `CANDIDATE_LABELS[1]`, not the ad
+  label — reusing it would show wrong "this page itself may not be a
+  gambling site" wording for content that IS the gambling content) and
+  its own badge kind, rather than the shared ad-badge path this section
+  didn't originally specify a UI treatment for.
+- **The collector needed its own separate fix**, not anticipated in this
+  section's original draft: `all_frames: true` only governs the shipped
+  extension; `training/collector/`'s Playwright tool has no relationship
+  to `manifest.json` and still couldn't see iframe content without its
+  own rework. `extract.js`'s `capturePage()` now walks `page.frames()`;
+  `interactive.js`'s hotkey-arming was reworked per-frame (mirroring
+  Round 47's tab/popup fix, but for iframes — keyboard focus is commonly
+  inside a game iframe while playing it).
+- **P112 [DONE 2026-09-17] — frame-scoping fix, found on first real use.**
+  Shipping `all_frames: true` as a blanket change (as this section
+  originally drafted it) meant the FULL text/ad pipeline started running
+  independently inside every iframe on every page, not just canvas-game
+  detection — producing spurious duplicate badges from an iframe's own
+  unrelated content, and compounding the classify-request-multiplication
+  risk this section already flagged as unmitigated. Fixed: a non-top
+  frame (`window !== window.top`) now runs ONLY canvas-game detection
+  (`runIframeCanvasGameOnly()`); the ordinary pipeline stays top-frame-
+  only. This also resolves the request-multiplication risk as a side
+  effect — iframes no longer call `classifySegments()` at all — without
+  needing the separate `background.js`/`offscreen.js` dedup work. Also
+  added: proper console logging in `extractCanvasGameSignals()` (a real
+  gap — there was none), and a dedicated canvas-game-specific poll (3s/
+  5min, placeholders) replacing reliance on `watchForLateAds()`'s ad-
+  tuned timing, since a game plausibly takes longer to reach an
+  identifiable state than a lazy-loaded ad creative. See
+  `docs/improvements.txt`'s root cause H/UU follow-up and
+  `docs/changes.txt` Round 52 for the full writeup, including a bundled,
+  unrelated fix (interactive.js's persistent Chrome profile — 677MB from
+  real browsing — moved outside the repo, since it was sitting inside the
+  same directory loaded as the unpacked extension).
+- **P113 [DONE 2026-09-17] — closed a remaining silent-logging gap.**
+  P112's own logging fix still skipped logging entirely when zero
+  `<canvas>` elements existed at all — exactly what the real Facebook
+  page turned out to have (see P114 below). Made
+  `extractCanvasGameSignals()`'s logging fully unconditional, and added a
+  new startup log at the top of `main()` (`frame: top|iframe, url: ...`)
+  that fires before anything else can return early — this is what
+  actually let the NEXT real report be diagnosable.
+- **P114 [DONE 2026-09-17] — dropped the canvas-presence gate this
+  section's original design was built around.** Real console output
+  (via P113) showed content.js correctly running in Facebook's own game-
+  hosting iframe (`www.fbsbx.com/maw_proxy_page/...`) with "0 canvas
+  elements" — genuinely true: the lobby/pre-game screen has no canvas
+  until a specific game starts, but the identifying peripheral UI (chip
+  balance, tournament button, table listing) is present the whole time.
+  User's explicit direction: scan regardless of canvas presence. Rather
+  than dropping corroboration entirely (several existing keywords —
+  `contest`, `tournament`, `table_\d+`, `password_protected` — are common
+  enough that an unrelated page's own naming could coincidentally match),
+  split the vocabulary into STRONG (qualifies alone) and WEAK (needs 2+
+  distinct matches) terms — the same "one confident signal OR several
+  corroborating ones" shape used elsewhere in this codebase. Verified
+  honestly, not just asserted: a Playwright test built specifically to
+  try to trigger a false positive under the new rule (an unrelated photo-
+  contest + pricing-table page) DOES qualify — a real, confirmed, accepted
+  trade-off, not a hypothetical one. See `docs/improvements.txt`'s root
+  cause H/UU follow-up (parts 2 and the P114 section) and
+  `docs/changes.txt` Rounds 53-54 for the full writeup.
+  **CONFIRMED WORKING (2026-09-17)** — user verified this against several
+  real Facebook card games. First fully-confirmed win on Initiative 3
+  end to end (detection → badge), not just a code-reasoned/synthetic-test
+  claim.
+- **P115 [DONE 2026-09-17] — efficiency follow-ups, requested only after
+  P114's confirmation above.** Two asks: stop re-scanning a game iframe
+  once it's already been identified (nothing left to learn —
+  `decideAdFlag()` only reads the first signal), and stop logging the
+  iframe's scan result unless it actually qualifies (the verbose
+  diagnostic logging existed to debug a not-yet-working feature — no
+  longer needed now that it works). `extractCanvasGameSignals()` gained
+  an optional `{ quiet: true }`, applied only to
+  `runIframeCanvasGameOnly()`'s poll/pageshow calls (the top frame's own
+  one-shot check was never the noise source, so it stays verbose); a
+  genuine match always still logs regardless of `quiet`. Verified end-to-
+  end against the real `content.js` (not a synthetic slice — a bug was
+  actually caught in an early test harness that used only the
+  `EXTRACTION_CORE` slice, which excludes `mergeCanvasGameSignals()` by
+  design; re-run against the full file confirmed correct): exactly 2
+  total scan logs across a 6s window with delayed matching content, no
+  repeated polling/logging after identification. See
+  `docs/improvements.txt`/`docs/changes.txt` Round 55 for the full
+  writeup.
+- **P116 [PARTIAL — leaf-text half REVERTED 2026-09-19; see P117] — a second, genuinely new detection path for
+  games that render ENTIRELY via `<canvas>`.** P111's attribute-based
+  path can only ever find peripheral DOM UI around a canvas — some games
+  (real example: a bare `<canvas id="GameCanvas" class="gameCanvas" ...>`
+  with nothing else in the DOM) have none at all, so that path is
+  structurally unable to help regardless of vocabulary. User proposed:
+  canvas id/class containing "game" + "casino" (or related) anywhere in
+  leaf text. Reviewed honestly before implementing (explicitly requested):
+  the "canvas name contains 'game'" half barely discriminates alone —
+  near-default naming for ANY HTML5 canvas game (Phaser, PixiJS,
+  Construct, etc.) — so the proposal as raw-stated effectively reduces to
+  "does 'casino' appear anywhere on the page," a broad false-positive
+  surface matching this project's own history (root causes A/D/M).
+  Refined and confirmed with the user: 2+ distinct gambling-related terms
+  in genuine leaf text (not one whole-page blob), plus a reintroduced
+  canvas size check specific to this path. User supplied real Facebook
+  Games-hub markup validating the leaf-text approach directly. Reuses
+  `GAMBLING_KEYWORDS` (not a new list) and the existing leaf-scanning
+  helpers (without `extractLeafTextSegments()`'s word-count floor, which
+  would drop exactly the short labels this needs). Caught and fixed a
+  real duplicate-signal bug during verification (a single leaf supplying
+  2 distinct terms produced a duplicate entry before sequence-based
+  dedup was added). Verified via 4 targeted tests plus a full real-
+  pipeline (not extraction-function-only) re-check. See
+  `docs/improvements.txt`'s "Root cause H, part 3" and `docs/changes.txt`
+  Round 56 for the full writeup.
+
+- **P117 [DONE 2026-09-19] — page identity + canvas game, top frame only
+  (replaces P116's reverted text half).** P116 missed a real, obvious
+  canvas game: its leaf-text premise was wrong (its examples came from a
+  Facebook Games hub listing, not a game's own page). The real page:
+  no iframe, a bare `<canvas id="canvas">` inside `div#gameContainer`.
+  New rule: hostname/title/og:title/og:site_name has 1 casino term (meta
+  description: 2 distinct) AND a >=150px canvas that is game-named (own
+  id/class or an ancestor within 4 levels) or covers >=25% of the viewport
+  at a game-like aspect. Top frame only, since those fields identify the
+  page the user visited; iframe games stay covered by the attribute path.
+  Re-measured live by a shared 3s/5min poll (canvases resize with the
+  window — confirmed by the user). NFC-normalizes Vietnamese text (NFD
+  matched nothing before). Confirmed residual false positive: a casino-
+  titled page with a game-shaped non-game canvas. Verified on 24 synthetic
+  Playwright cases, not a live page. See docs/improvements.txt "Root cause
+  H, part 4" and docs/changes.txt Round 57.
+
+- **P119 [SHIPPED 2026-09-20] — iframe games.** (Design text below; built as
+  written. Open question resolved: blank-class frames skip the attribute
+  path. Verified on the real extension in headless Chromium, 14 cases; live
+  sites unverified. See docs/changes.txt Round 59.)
+  P117's identity+canvas path is top-frame only, so a game canvas inside
+  an iframe never qualifies, and a `document.write`-filled iframe (no
+  `src`, e.g. fortunesultimateslots.com's `iframe#content_fr`) doesn't
+  even receive the content script. Plan: (a) new background message
+  returning the top tab's hostname + title (+ size) from `sender.tab` —
+  verified to need no new permission; iframes apply the same identity
+  regexes to it (meta tags unavailable there); (b) `match_about_blank` +
+  `match_origin_as_fallback` in the manifest so blank-class frames get
+  the script, with cheap self-gating (delay, size gate + resize wake,
+  canvas-present gate, lazy identity request) because the real cost is
+  per-frame footprint/noise, not CPU; (c) keep the viewport-dominant test,
+  measured against the top tab's size inside iframes. Open: whether
+  blank-class frames should skip the attribute path (recommended). See
+  docs/improvements.txt "Root cause H, part 5".
+
+### Layer 2 — network fingerprinting: dropped for v1
+
+Not built. Revisit only if a live-test round on real canvas-based social
+casino sites shows Layer 1's iframe/script-domain signature list
+measurably under-covers — specifically the same-origin-relay case
+described above — and only then re-evaluate the `webRequest` permission
+ask on its own merits, separately from this initiative's initial scope.
+
+### Layer 3 — same-origin canvas pixel classification: deferred, reframed as a distinct future initiative
+
+Agreed with the user's own skepticism, and going further: this is not
+"Layers 1-2 first, then maybe this" as a same-initiative follow-on — it's
+a separate vision-modality ML project (image classification, not text),
+with its own data collection (screenshots, not text segments), its own
+ONNX export/runtime story (a second model loaded alongside Initiative 1's
+text classifier, compounding the CPU/storage budget root cause VV already
+flags as a concern), and its own false-positive risk profile (a WebGL data
+-viz, drawing app, or photo editor misclassified as a slot machine). Given
+the current product phase hasn't shipped Initiative 1 yet, this is a v3/
+future-phase candidate, not a parallel workstream now. If ever pursued:
+- Gate on a runtime taint check (`try/catch` around `getImageData()`), not
+  an assumed same-origin/cross-origin split — see the Context section
+  above for why origin structure doesn't predict taint status.
+- Badge-only, exactly like every other detection path in this project —
+  never interact with, hide, or attempt to close the canvas itself. A
+  false positive on a legitimate interactive canvas app (drawing tool, data
+  visualization, WebGL demo) misidentified as a slot machine would be a
+  worse UX hit than a badge, and this project's history (root cause V/Y,
+  the reverted root cause PP hijack-detection experiment) already shows
+  what over-scoped automatic intervention costs in false positives.
+
+### Verification before committing further design/build effort
+
+**Do this first, before writing any Layer 1 code** — verify against 2-3
+real canvas-based social casino sites/pages what the actual constraints
+are, since the proposal's own uncertainty here is well-founded:
+1. Does adding `all_frames: true` actually let a content script reach the
+   game iframe's own `<canvas>` element/context at all (confirms or
+   refutes the Context section's claim above)?
+2. Is that canvas's content tainted regardless (try `getImageData()` in a
+   throwaway test, expect `SecurityError` on tainted canvases) — this
+   determines whether Layer 3 is *ever* viable for real examples, not just
+   a same-origin/iframe structural question.
+3. What do the iframe `src`/`script src` hostnames on those 2-3 sites
+   actually look like — do they reveal the platform domain directly
+   (supports Layer 1's domain-signature approach) or route through a
+   generic same-origin relay (would support Layer 2's deferred network
+   approach instead)?
+
+**Phased slices** (Layer 1 only, per the above):
+1. **PR-1**: canvas-presence detector + size threshold, logged only (no
+   badge yet) — confirms real-world hit rate before building on top of it.
+2. **PR-2**: known-platform domain/script signature list +
+   `CANVAS_GAME_KEYWORDS` corroboration bypass, wired into
+   `extractAdSignals()`'s existing signal/badge pipeline.
+3. **PR-3**: `all_frames: true` + cross-frame message dedup, plus the meta
+   -tag extraction addition to `extractSegments()`.
+
+**Verification for PR-1 through PR-3**: `node --check` on modified files;
+manually visit the 2-3 verification sites from above plus 2-3 unrelated
+canvas-heavy sites (a drawing app, a WebGL demo, a data dashboard) to
+confirm no false-positive badge fires on legitimate canvas use — this
+project's standing false-positive bar applies here exactly as it does
+everywhere else.
+
+---
+
+## Housekeeping (small, do alongside PR-1 of whichever initiative starts first)
+
+- Extend `.gitignore` (currently only excludes `docs/product_story.txt`) to
+  exclude `training/.venv/`, `training/checkpoints/`, any exported ONNX
+  artifacts under `training/`, and `training/collector/node_modules/` — but
+  **not** `training/data/*.jsonl` (the seed/collected/contributed dataset
+  is worth committing) or `training/collector/*.js` (the tool itself).
+- All three initiatives get their usual `docs/changes.txt` (append-as-you-
+  go, per standing convention) and `docs/improvements.txt` (root-cause-
+  tagged reasoning) entries — root cause TT/UU/VV for Initiative 1, a new
+  root cause for Initiative 2's temporal-scoring design, and root cause H
+  (already exists — P18 gets superseded/updated, not a new root cause) for
+  Initiative 3.
+- `docs/testing.md` (P98)'s manual protocol should gain entries for all
+  three: the two root-cause-TT adversarial phrases as a standing regression
+  check for Initiative 1, a rough "does the risk score match my own real
+  browsing pattern" sanity check for Initiative 2's PR-2 shadow mode, and
+  the false-positive canvas sites (drawing app/WebGL demo/dashboard) as a
+  standing regression check for Initiative 3.
+
+## Verification
+
+- **Initiative 1**: run `training/collector/` in both modes against a
+  handful of real pages and confirm captured segments match what
+  `content.js` would extract on the same page; `node --check` on the
+  modified `classifier-worker.js`/`offscreen.js`; run `train.py` →
+  `export_onnx.py` end-to-end on the seed set as a mechanics smoke test
+  locally before porting to the Kaggle notebook; load the unpacked
+  extension and confirm the two root-cause-TT adversarial phrases classify
+  correctly before considering the swap validated; keep the old zero-shot
+  path easy to revert to (git history) until a live-test round confirms the
+  new model.
+- **Initiative 2**: PR-1/PR-2 verification is `node --check` + manually
+  browsing a flagged page and checking `chrome.storage.local` (via the
+  extension's DevTools) for the new `flaggedVisibleMs` field and the
+  console-logged score breakdown — no user-visible behavior to test yet by
+  design.
+- **Initiative 3**: run the 3-question real-site verification above BEFORE
+  writing PR-1; then per-PR `node --check` + manual browsing of both real
+  canvas-based social casino sites and unrelated canvas-heavy sites (see
+  Initiative 3's own Verification section) to confirm no false-positive
+  badge on legitimate canvas use.

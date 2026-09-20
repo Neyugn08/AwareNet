@@ -1,0 +1,1476 @@
+Changes log for the gambling-risk classification pipeline
+=============================================================
+
+Chronological implementation log. See improvements.txt for the reasoning,
+root-cause analysis, and non-obvious rationale behind each change (cross-
+referenced below by P-number/root-cause letter) — this file is what was
+actually done to the code, in order. Round entries below are deliberately
+terse (WHAT changed, which files/functions) since WHY lives in
+improvements.txt; consult that file for score evidence, investigation
+detail, and trade-off discussion.
+
+Condensed for length multiple times (most recently 2026-09-11) — CURRENT
+STATE sections rewritten against actual current code; round-by-round
+history compressed to short WHAT-changed entries, cross-referencing
+improvements.txt instead of re-explaining. Moved into docs/ on 2026-09-07
+(was at project root); see Round 26. The 2026-09-11 pass condensed
+Rounds 36-42's P92/P95-P108 saga (implement -> bug fixes -> full revert
+of P92/P95/P100/P104/P107, keep P96-P103/P105/P106/P108) down to short
+entries after the user confirmed the current build works in real
+testing — every P-number, root-cause cross-reference, and the revert/
+keep distinction was preserved; only the blow-by-blow narrative was cut.
+
+CURRENT STATE (content.js)
+-----------------------------------------------------------------------
+Text extraction (extractSegments()): h1/h2/h3/p, filtered by
+EXCLUDED_ANCESTOR_SELECTOR ('nav, header, footer, button, aside,
+[role="button"]'); each heading immediately followed by a <p> merges into
+one segment (P10); document.title prepends to whichever unit comes first,
+three-way chain (P12). Every <img> not excluded also contributes alt+title
+text (P15). Gated by isSubstantial() (MIN_SEGMENT_WORDS=4). Sparse pages
+(<=1 segment) fall back to extractLeafTextSegments() (leaf-DOM walk,
+LEAF_SCAN_ELEMENT_CAP=4000, P19), then sentence-split body.innerText. Both
+fallbacks exclude NON_TEXT_TAGS and apply looksLikeCodeOrData() (P42).
+
+Ad detection (extractAdSignals()): scans <img>/<iframe> +
+findAdSlotContainers()'s <div>/<ins> matches (AD_SLOT_SCAN_ELEMENT_CAP=
+3000), filtered by AD_EXCLUDED_ANCESTOR_SELECTOR = 'nav, [data-risk-ext-
+hidden]' (P66/P76 — separate from the text selector). evaluateAdCandidate
+(el) (P57, shared with the fast path): haystack = alt+title+src+id+class +
+nearest wrapping <a>'s href+id+class (P68). qualifies = (brandMatch &&
+pathMatch) || (dimensionMatch && (brandMatch||pathMatch)) ||
+(genericMatch && (brandMatch||pathMatch)) || (cdnMatch && brandMatch),
+where: brandMatch = AD_BRAND_PATTERN or AD_BRAND_PATTERN_HOSTNAME_PREFIX
+against the wrapping anchor's hostname (P68); pathMatch = AD_PATH_PATTERN;
+genericMatch = GENERIC_AD_MARKERS (corroboration only); dimensionMatch =
+looksLikeAdBannerCreative() (parseInt, P50); cdnMatch =
+hasSuspiciousImageCdnHost() = /^lh\d+\.googleusercontent\.com$/i (P51).
+Direct matches uncapped (P56). findContainer() (P48) then walks up to
+CONTAINER_SEARCH_MAX_DEPTH=3 (P53) for a shared-ancestor cluster; skipped
+if that container holds > CONTAINER_MAX_CANDIDATES=15 (P52); otherwise
+every sharing candidate qualifies too. findBareOverlayAdAnchors() (P74)
+merged in — see below. Logs results (P27). Returns {signals, elements}.
+
+Bare click-trap anchors (findBareOverlayAdAnchors(), P74):
+BARE_ANCHOR_SCAN_ELEMENT_CAP=3000, structurally bare (no children/text) +
+brand token in linked hostname (AD_BRAND_PATTERN_HOSTNAME_PREFIX) +
+(AD_PATH_PATTERN or rel="sponsored"). findEnclosingOverlayLoose() walks up
+OVERLAY_SEARCH_MAX_DEPTH accepting inline (looksLikeFullViewportOverlay())
+OR computed-style (looksLikeFullViewportOverlayComputed(), P75 — checks
+computed inset 0 first, immune to transform animation, before width/
+height then getBoundingClientRect()) full-viewport matches.
+
+Ad removal (removeAdElements(elements)): checks whether `el` itself is a
+full-viewport overlay first (P77), else findEnclosingOverlay() (P69,
+inline-only, depth 6). If either finds one: hideOverlayElement(overlay)
+(P76 — display:none + pointer-events:none via setProperty(...,
+'important'), marks `data-risk-ext-hidden`) instead of .remove() (deleting
+a framework-managed subtree crashed a real React/Next.js site). Also calls
+ensureHideStyleInjected() (P79 — one idempotent `<style>` rule,
+`[data-risk-ext-hidden]{display:none !important;...}`, since a site's own
+script resetting inline `style.display` later silently defeats an inline
+!important). No overlay found: el.remove() outright (P49, unchanged for
+leaf elements). Logs via describeRemovedElement() (P75, tag-aware).
+
+decideAdFlag(imageSignals)/decideTextFlag(results) (P73, replacing merged
+decideFlag()): independent decisions. decideAdFlag() non-null whenever
+imageSignals has >=1 entry (AD_MATCH_CONFIDENCE always exceeds
+HIGH_CONFIDENCE_THRESHOLD, no corroboration needed). decideTextFlag():
+same corroboration as the old decideFlag() (>=2 qualifying segments, or 1
+at HIGH_CONFIDENCE_THRESHOLD), scoped to `results`, carries `pooled` (P70).
+
+renderBadges(best, adFlag, textFlag, untranslatableCount, lang,
+dismissedKinds, onDismissBadge) (P73; P78 added `lang`; P103 added the
+last two params): up to two children in a flex-column container, each
+gated on `!dismissedKinds.has('ad'|'content')` too. AD badge: adFlag
+non-null, via t('badge_ad_flagged'). CONTENT badge: whenever there's
+classifier data — flagged/borderline(P35)/clean — via
+t('badge_content_flagged'/'badge_borderline'/'badge_clean'), internal
+label translated via displayLabel(). Caveats (untranslatableCount,
+pooled) attach to the CONTENT badge's `_textEl` specifically (P103 —
+see makeBadgeElement()), pooled gated per-displayed-entry (P70). Each
+badge (makeBadgeElement(), P103) carries its own "×" close button
+calling onDismissBadge(kind); main()'s render() owns the actual
+dismissedBadgeKinds Set (session/route-scoped, reset on SPA route
+change) and re-renders on close — purely visual, unrelated to P97,
+doesn't affect recordExposure() (computed from the raw, undismissed
+flags). A "dismiss this site" button (P97) also appears on any badge
+with adFlag or a real textFlag.
+
+main(): wrapped in a WHITELIST_STORAGE_KEY check (P97) — the real body
+(below) only runs via runMain(), called once chrome.storage.local
+confirms location.hostname isn't in the dismissed list; a dismissed
+origin gets no scanning at all, not just a suppressed badge. `uiLanguage`
+defaults to DEFAULT_UI_LANGUAGE while chrome.storage.local resolves
+async (P78), re-renders once it does. Initial extractAdSignals()+
+removeAdElements()+render(). watchForLateAds() (P83 — named, re-callable
+function; MutationObserver on document.body, childList+subtree+
+attributes with an attributeFilter, P61): on every mutation batch, (1) a
+synchronous fast path (P57) evaluates addedNodes/attribute changes
+directly, removes + records signals + render()s immediately on a match
+(P73); (2) a 500ms-debounced full rescan calling extractAdSignals()+
+removeAdElements() unconditionally (P54), accumulating (not replacing,
+P73) into latestImageSignals; (3) P91 — also re-extracts TEXT segments
+and calls classifySegments() again if the segment set changed since the
+last attempt (JSON.stringify() key comparison), capped at
+TEXT_RECLASSIFY_MAX_ATTEMPTS=5 via textReclassifyAttemptsRemaining
+(reset on each SPA route change). Observer disconnects after 120000ms
+(P55).
+
+pageshow(persisted) listener (P83, bfcache restore) and
+handleSoftNavigation() (P87, wraps history.pushState/replaceState +
+listens popstate — SPA route changes) both: rescan ads, restart
+watchForLateAds(). handleSoftNavigation() ADDITIONALLY (P90) resets
+latestImageSignals/latestResults/latestUntranslatableCount, plus
+dismissedBadgeKinds/exposureLoggedForThisPage (P96/P103), to empty first
+(a route change is logically a different page), renders immediately,
+then calls classifySegments(extractSegments()) to redo the full text
+pipeline. The bfcache handler does NOT reset text state — a bfcache
+restore is the same page, its text hasn't changed.
+
+classifySegments(newSegments) (P90, factored out of main()'s tail for
+reuse by the above; P91 added the request-id guard): ENSURE_OFFSCREEN
+then CLASSIFY_TEXT with every segment (capped at 20 inside
+extractSegments() itself); stamps each call with an incrementing
+classifyRequestId — a response is only applied if it's still the most
+recently issued request (guards against multiple concurrent call sites
+racing). No keyword pre-filter, no concurrency guard on this path — both
+were tried (P95, P107) and reverted in full the same day they shipped,
+after live testing still produced blank classification results — see
+improvements.txt root causes VV/YY before rebuilding either.
+
+P96: recordExposure(kind, count) — {flagged, adsRemoved} counts per
+origin per day in chrome.storage.local (EXPOSURE_LOG_STORAGE_KEY),
+pruned past 30 days per origin on write. Called from render()
+(kind='flagged', at most once per page/route) and removeAdElements()
+(kind='adsRemoved', by its own `removed.length`). Read by popup.js,
+shown as per-origin totals.
+
+P97: dismissCurrentOrigin() — writes {hostname: timestamp} to
+chrome.storage.local (WHITELIST_STORAGE_KEY), called by the "dismiss"
+button above. Checked by main() itself (see above), not just by
+renderBadges(). Undo lives in popup.js's "Dismissed sites" list.
+
+CURRENT STATE (offscreen.js)
+-----------------------------------------------------------------------
+CANDIDATE_LABELS: [gambling-ad, social-casino, NEUTRAL_LABEL] — 3
+labels, 3 forward-passes/segment (a 4th, operator-identity label, P92,
+was tried and reverted — improvements.txt root cause UU). multi_label:
+true (root cause B). No local translation model — translateIfNeeded()
+returns {text,path}: 'none' for pure-ASCII (after stripping English
+typography punctuation, P40); else tries the built-in Translator API
+('builtin' or {text:null, path:'unsupported'|'unavailable'} on failure).
+Non-ASCII surviving the punctuation strip overrides a detected 'en'/'und'
+source to 'vi' (P24). CLASSIFY_TEXT handler: translates every segment
+(in-document, unchanged), skips (counts in untranslatableCount) any with
+text===null, pools the rest (poolShortSegments(): SHORT_SEGMENT_WORD_
+THRESHOLD=8, MAX_POOLED_SEGMENT_WORDS=40, MIN_POST_TRANSLATION_WORDS=4 —
+P31/P32), sends the whole pooled batch to classifyBatch() (below) in ONE
+message, then attaches translationPath/pooled to each returned result.
+isDegenerateTranslation() (empty output, or length ratio <0.3 or >3)
+still guards the translation path.
+
+The classifier itself runs in a dedicated Worker (P108, root cause YY —
+a response to a real "popup sometimes doesn't open" report tracking page
+load). offscreen.js has no transformers.js import at all anymore.
+classifyBatch(texts, candidateLabels) spawns/reuses a Worker
+(classifier-worker.js, new file, extension root) via
+getClassifierWorker(), posts ONE {type:'CLASSIFY_BATCH', requestId,
+texts, candidateLabels} message per CLASSIFY_TEXT call, resolves via a
+pendingWorkerRequests Map keyed by requestId (so overlapping
+classifyBatch() calls each get routed their own response). The worker's
+'error' listener fails every pending request and drops the worker
+reference so the next call spawns a fresh one. CLASSIFY_TEXT's external
+request/response shape to content.js is unchanged.
+
+classifier-worker.js: imports transformers.js itself, runs
+pipeline('zero-shot-classification', 'Xenova/bart-large-mnli',
+{dtype:'q8'}) lazily on first CLASSIFY_BATCH message. wasm path resolved
+via `new URL('libs/ort-wasm/', self.location.href)` — not
+chrome.runtime.getURL(), since dedicated Workers spawned from an
+extension page don't get the chrome.* namespace at all. Progress-logs to
+its OWN console (a real, minor observability change). Translation
+deliberately NOT moved here — stays in offscreen.js.
+
+CURRENT STATE (background.js)
+-----------------------------------------------------------------------
+Offscreen lifecycle: ensureOffscreenDocument() on ENSURE_OFFSCREEN;
+hasOffscreenDocument() queries live chrome.runtime.getContexts() (not a
+local variable), so it's robust to a service-worker restart.
+
+CLOSE_CURRENT_TAB handler (P101): chrome.tabs.remove(sender.tab.id)
+if sender.tab exists — sent by welcome.js so its own tab can close itself
+after the English "you're all set" confirmation, since window.close()
+from within a chrome.tabs.create()-opened tab is unreliable (Chrome only
+allows script-initiated self-close for a script-opened window with no
+further navigation history). sender.tab is only populated for a message
+from a real tab (not the toolbar action popup), so this can't be
+triggered from anywhere else.
+
+Translation-download bookkeeping: markTranslationPending()/
+clearTranslationPending() write chrome.storage.local (relayed from
+offscreen.js, which can't use that API directly). First real install
+opens welcome.html (P78). updateToolbarBadge() sets/clears a red "!" via
+chrome.storage.onChanged (now also watching uiLanguage); title text via
+i18n.js's t().
+
+i18n (P78): importScripts('i18n.js'). setUiLanguage(language): writes
+uiLanguage, seeds the vi->en translator ONLY if 'vi', refreshes the
+toolbar tooltip. SET_UI_LANGUAGE handler (from welcome.js) calls it.
+
+Gambling redirect-hijack protection (P58c/P60/P62, root cause CC/JJ,
+UNCHANGED through the whole P80-P89/root-cause-PP saga — see below):
+GAMBLING_BRAND_PATTERN/GAMBLING_KEYWORD_PATTERN duplicated BY HAND from
+content.js's equivalents (separate execution context, no shared-module
+setup). looksLikeGamblingUrl() tests hostname+pathname. chrome.
+webNavigation.onCommitted (requires "webNavigation" permission): logs
+every navigation (TEMPORARY diagnostic logging — tabId/frameId/url/
+transitionType/qualifiers/hasRedirectQualifier/matchesGamblingPattern;
+kept until root cause CC is confirmed fully working live, then should be
+removed). Main frame only: if transitionQualifiers include
+'client_redirect' OR 'server_redirect' (P62) AND the destination matches
+gambling patterns, revertOrCloseGamblingTab(tabId, url, sourceLabel)
+reverts via chrome.tabs.update() to lastSafeUrlByTab.get(tabId) (a Map
+cleared on chrome.tabs.onRemoved), or closes the tab if there's no real
+prior URL (P60). A plain 'link' navigation with no redirect qualifier is
+left alone regardless of destination. New-tab fallback (P72, root cause
+JJ): chrome.webNavigation.onCreatedNavigationTarget flags freshly-created
+tabs (pendingNewTabs, tabId->timestamp) unless the requested URL already
+matches gambling patterns (immediate revert); a chrome.tabs.onUpdated
+listener acts ONLY on flagged tabIds, within PENDING_NEW_TAB_WATCH_MS=
+10000ms — catches a brand-new tab's first navigation if onCommitted
+misses it (a suspected Chromium registration race — see root cause JJ).
+Both paths clean up pendingNewTabs on whichever reaches a tab first;
+underlying actions are idempotent either way. (P71 — a second, UNSCOPED
+chrome.tabs.onUpdated path — was implemented then REVERTED at the user's
+request; remains an unimplemented fallback proposal, root cause JJ.)
+
+Root cause PP (P81-P89, general non-gambling hijack detection) was built
+on TOP of the above as a second, fully independent onCommitted branch,
+iterated on across 4 follow-up bug rounds (32-33 below), then REVERTED IN
+FULL (Round 33) — background.js today has NO general-hijack code left;
+the gambling-only mechanism above is exactly what remains.
+
+CURRENT STATE (i18n.js, welcome.html/welcome.js, popup.html/popup.js) — new/rewritten in P78
+-----------------------------------------------------------------------
+i18n.js: UI_LANGUAGE_STORAGE_KEY='uiLanguage', DEFAULT_UI_LANGUAGE='vi'.
+LABEL_DISPLAY_KEYS maps the classifier's non-neutral labels (a 3rd entry
+for P92's operator label was added then removed with the revert) to
+STRINGS keys (hand-synced duplicate of offscreen.js's CANDIDATE_LABELS,
+same "no shared-module setup" constraint as content.js/background.js's
+own duplicated regexes). STRINGS={en:{...}, vi:{...}}, also carrying
+badge_dismiss (P97) and the popup_exposure_*/popup_dismissed_* keys
+(P96/P97). t(key,lang,vars) does {placeholder} substitution, falling
+back to DEFAULT_UI_LANGUAGE then the raw key. displayLabel(internalLabel,
+lang) is the one place a classifier label gets translated for display.
+Loaded via content_scripts, importScripts(), and <script> tags.
+popup_status_nothing_pending removed (P102) — no longer referenced.
+
+welcome.html/welcome.js: opened by background.js on fresh install only.
+Static bilingual markup. On click: SET_UI_LANGUAGE to background.js; 'vi'
+redirects to popup.html to complete the translator download (unchanged
+— still doesn't auto-close); 'en' shows a brief confirmation, then
+(P101) sends CLOSE_CURRENT_TAB to background.js ~1.2s later so the tab
+closes itself instead of sitting there needing a manual close.
+
+popup.html/popup.js: a static `.app-header` (icon + "Digital Risk
+Awareness") renders immediately from markup, no JS/storage dependency
+(P106 — keeps the popup from ever painting fully blank). The
+translation-download block (h1/intro/pendingList/enableBtn) is wrapped
+in #translationSection, `hidden` by default — popup.js only un-hides it
+if getPending() finds something actually pending, checked once at
+popup-open; not re-hidden if pending later empties out mid-session
+(P102). Two more sections, filled the same way once uiLanguage resolves:
+renderExposureLog() (P96) reads EXPOSURE_LOG_STORAGE_KEY, sums each
+origin's per-day counts (sumExposure()) into a total, renders each as an
+`.exposureRow` (hostname + `.stat` pill spans) — top 10 by activity;
+renderDismissedList() (P97) reads WHITELIST_STORAGE_KEY, renders one row
+per dismissed origin with an undo button that deletes it from the stored
+object. Both storage key constants are hand-duplicated from content.js.
+Body width 300px, top margin 0 by default — a `.as-tab` class (added by
+a top-level chrome.tabs.getCurrent() call, only when this document is
+genuinely a full tab, e.g. reached via welcome.html's Vietnamese path)
+carries the old fixed 40px margin instead (P105). `#status:empty {
+display: none }` collapses the empty status div instead of it reserving
+space (P105). Each of the 3 init-time render calls has its own `.catch()`
+logging a warning instead of surfacing as a silent unhandled rejection.
+
+Round-by-round history
+=========================================================================
+Rounds 1-13 (P1-P44) — see improvements.txt root causes A-T for full
+detail; summary only here.
+R1 (P1-P5,P7): EXCLUDED_ANCESTOR_SELECTOR/isSubstantial(); FLAG_THRESHOLD
+0.5->0.65; GAMBLING_KEYWORDS; decideFlag() >=2-or-solo-confidence;
+NEUTRAL_LABEL + multi_label:false (reverted next round).
+R2 (P2 corrected): reverted to multi_label:true; explicit NEUTRAL_MARGIN
+check (root cause B).
+R3 (P10): heading+following-paragraph merge.
+R4 (P12,P13a,P14a): title folded into the merge (three-way chain);
+translationPath tracking (superseded by P38); tightened GAMBLING_KEYWORDS.
+R5-R7: toolbar popup added for the translator-download gesture; a
+bookkeeping-call crash fixed properly by moving chrome.storage access out
+of offscreen.js entirely (it can't use that API).
+R8 (P8): segmentQualifies() two-path OR (margin-confirmed, or keyword
+bypass) — fixed a real false negative.
+R9: onInstalled (reason==='install' only) seeds vi + language detector,
+opens popup.html.
+R10 (P15-P17,P19,P24,P25): image ad detection; leaf-text DOM tier;
+mixed-language translation fixes.
+R11 (P27-P32,P35): ad-scan logging; broadened <iframe>/ad-slot scanning;
+two-tier ad signal; segment pooling; borderline badge state.
+R12 (P37-P40): MutationObserver ad rescan; removed local translation
+fallback; toolbar "!" badge; stripped typography punctuation before the
+non-ASCII test.
+R13 (P41-P44): excluded script/style tags + code-density guard from
+fallback extractors; "gambling"/"gamble" keywords + cross-label
+corroboration; popup.js translated to Vietnamese; investigated (no fix) a
+reported size increase.
+
+Round 14 (P45-P49) — 8 real undetected ad examples (lh3.googleusercontent.
+com CDN, no file extension) fixed via broadened AD_BRAND_PATTERN, a new
+CDN corroborating signal, relaxed extension requirement. New P48 cluster
+inference ("whole container," user's choice) and P49: qualifying ad
+elements DELETED outright (user's choice over a placeholder). Root cause U/V/W.
+
+Round 15 (P50-P55) — 3 bugs from R14: parseInt() not Number() ("px"
+suffix); CDN host regex not exact-string (missed lh6); capped/depth-
+limited P48 cluster inference (2 unrelated movie posters wrongly swept
+in); decoupled ad removal from a signal-count comparison that never
+re-triggered on 1-for-1 replacement; observer timeout 15s->120000ms.
+Root cause X/Y/Z.
+
+Round 16 (P56-P57) — removed an undocumented 10-direct-match cap; added a
+synchronous fast path for newly-inserted ads (evaluateAdCandidate()
+factored out). Proposed but NOT implemented pending confirmation: the
+redirect-hijack report (root cause CC) and skip-classification-if-ad-
+detected idea (root cause DD). Root cause AA/BB.
+
+Round 17 (P58c,P59) + follow-ups (P60-P69) — chrome.webNavigation.
+onCommitted added for click-hijack redirects (new "webNavigation"
+permission); ad-vs-text badge disambiguation. Follow-ups: close-tab
+fallback + attribute-watching MutationObserver (P60/P61); broadened
+trigger to server_redirect after a real captured example (P62, CONFIRMED
+working end-to-end); two answered non-bugs (P63/P65); ad detection's own
+ancestor selector + wrapping-anchor haystack fold + hostname-boundary fix
+(P66/P68); enclosing full-viewport overlay removal (P69). Root cause
+CC/DD/FF(partial)/GG/HH.
+
+Round 18 (P70) + follow-up (P71, IMPLEMENTED THEN REVERTED) — fixed a
+fixed-constant ad score being shown indistinguishable from a real
+classifier score, and a page-wide pooled-caveat gate that should have
+been per-displayed-segment (P70, root cause II). Then: two real gambling
+redirects produced zero console output at all — a second, unscoped
+chrome.tabs.onUpdated path was implemented as a mitigation, then reverted
+at the user's request (non-trivial change, needed confirmation first);
+kept as a proposal only. Root cause JJ investigation continued.
+
+Round 19 (P72) — root cause JJ narrowed to a suspected Chromium-level
+registration race for a brand-new tab's first navigation (full
+investigation chain in improvements.txt). Implemented, at the user's
+explicit request: onCreatedNavigationTarget + a SCOPED tabs.onUpdated
+fallback (only watches tabs it flagged itself, unlike the reverted P71).
+
+Round 20 (P73,P74) — two reports: a stale text-only badge hid an already-
+acted-on ad detection (fast path never updated latestImageSignals/never
+rendered, compounded by the debounced rescan replacing instead of
+accumulating) — split into decideAdFlag()/decideTextFlag() + two
+independent badges. A bare, image-less click-trap overlay was invisible
+to ad detection entirely — added findBareOverlayAdAnchors() + a computed-
+style-aware overlay walk-up. Root cause KK/LL.
+
+Round 21 (P75) — the SAME popup from R20 still wasn't removed;
+getBoundingClientRect()-only overlay detection under-measured a popup
+mid-CSS-transition — fixed by checking computed inset first. Also fixed a
+blank/uninformative removal log for anchors.
+
+Round 22 (P76) — overlay removal via .remove() crashed a real React/
+Next.js site's own bundle (framework virtual-DOM desync) — switched to
+hide (display:none) instead of delete for the overlay-subtree case only;
+leaf elements still deleted outright. Root cause MM.
+
+Round 23 (P77) — identical crash persisted: removeAdElements() only
+checked for an overlay ABOVE the element, never whether the element
+itself already WAS one (which P74/P75 can already resolve to directly) —
+fixed. CONFIRMED by the user on a retest against the real film site.
+
+Round 24 (P78) — i18n: first-run welcome.html language choice
+(Vietnamese/English) driving all user-facing text; Vietnamese specifically
+triggers the translator pre-seed. New i18n.js/welcome.html/welcome.js;
+rewrote popup.html/content.js's renderBadges()/background.js to route
+through t()/displayLabel(). Developer console logs and the classifier's
+own candidate labels stay English (scope decision, root cause NN).
+
+Round 25 (P79) — the SAME uk88chinhhang.com popup (P74-P77) resurfaced:
+its own timer script directly reassigned style.display, silently
+defeating an inline !important (no cascade conflict within one
+declaration) — fixed with an injected stylesheet !important rule instead.
+An unrelated third-party "startTime" console error recurred (root cause
+OO) — same no-fix conclusion as before.
+
+Round 26 (project reorganization, no code behavior change) — moved
+changes.txt/improvements.txt into docs/ (git mv, preserves history).
+Deliberately did NOT nest the extension's runtime files — checked actual
+cross-reference rules first (chrome.* APIs resolve relative to the
+extension root; <script src>/ES-module imports resolve relative to the
+document/module) and judged the regression risk too high for a purely
+cosmetic change, in a project with no test suite or bundler to catch a
+wrong path. README.md updated.
+
+Round 27 (P80, IMPLEMENTED THEN REVERTED) — user asked whether a real
+click can be distinguished from a script-driven one; proposed two rules
+(block on synthetic click; block on real-click href-vs-destination
+mismatch), implemented gated behind matchesGamblingPattern. User then
+clarified this was meant as building blocks for GENERAL hijack detection,
+not a refinement to the gambling-scoped mechanism — reverted via
+`git checkout` (confirmed via `git diff --stat` these were the only
+uncommitted changes first). See improvements.txt root cause PP for what
+this became.
+
+Round 28 (P81) — design discussed and confirmed before any code
+(proposal 3b: dismissible notice; a weighted risk score with a 6th
+signal, threshold 50). Implemented: onCommitted split into an unchanged
+gambling branch + a new computeHijackRiskScore() general branch;
+revertOrCloseGamblingTab() renamed/generalized to revertOrCloseTab();
+content.js's watchForLinkClicks()/checkPendingHijackNotice()/
+renderHijackNotice() added.
+
+Round 29 (P82) — 3 bugs from real usage: reload false-triggering "no
+recent click" (BROWSER_CHROME_TRANSITION_TYPES exemption); inconsistent
+1/2-button notice (always one action button + Dismiss); a notice
+surviving a separate gambling auto-block for the same redirect chain
+(pendingHijackNoticeByTab cleared from inside revertOrCloseTab()
+unconditionally).
+
+Round 30 (P83,P84,P85,P86) — 4 reports: bfcache ad-removal failure fixed
+(P83, root cause QQ); an unrelated third-party console error recurred
+(no fix, as before); P82's transitionType trust was too broad —
+tightened with 2 corroborating checks (P85); "Go back" could land on a
+still-suspicious page — a threshold-crossing commit is no longer recorded
+as safe (P86); same-site new-tab exemption, user-proposed and confirmed
+safe first (P84).
+
+Round 31 (P87,P88) — the bfcache report recurred (SPA route changes are a
+separate cause) — added history API wrapping (P87). Redesigned the
+general-hijack response to block-first-then-offer-to-proceed (matching
+the gambling path's existing pattern) after a real report that the notice
+appeared on the wrong (redirected) page — new blocked.html for the no-
+safe-page case, approvedNavigationByTab to prevent re-blocking an
+approved continuation (P88).
+
+Round 32 (P89) — P88 introduced a real infinite-reload-loop regression
+(its own chrome.tabs.update() calls were never exempted from the scoring
+they exist to act on) plus a related offscreen "channel closed" console
+error (investigated, not separately confirmed as a distinct bug — likely
+a symptom of the loop). Fixed via expectedNavigationByTab, generalized
+from P88's approvedNavigationByTab to cover every extension-initiated
+navigation.
+
+Round 33 (root cause PP REVERTED) — user tested P81-P89 live: false-
+positive rate "incredibly high." Reverted everything under root cause PP;
+kept P83/P87 (unrelated ad-removal fixes) and the pre-existing gambling-
+only mechanism untouched. See improvements.txt for the full removed/kept
+breakdown and CURRENT STATE (background.js) above for what remains.
+
+Round 34 (P90) — two reports: a borderline-badge/NEUTRAL_MARGIN question
+(investigated, not a bug — see improvements.txt root cause RR); and a
+flagged badge score with no matching segment on the actual page — traced
+to P83/P87's handlers rescanning ads but never resetting/re-running TEXT
+classification across a route change. Fixed via classifySegments()
+factored out + reset-then-reclassify in handleSoftNavigation() specifically.
+
+Round 35 (P91) — a slow-booting (service-worker-backed) site's real
+content mounted well after document_idle; only its loading-placeholder
+text ever got classified. Extended the existing debounced ad-rescan to
+also reclassify text when the segment set changes, capped at 5 retries;
+added a classifyRequestId stale-response guard now that 3 call sites can
+race. See improvements.txt root cause SS.
+
+Round 36 (brainstorm only, no code) — reviewed a batch of user proposals
+(score reliability, label taxonomy, performance, feature gaps, testing
+protocol). Confirmed one live false-positive mechanism by hand against
+actual code: an unrelated short segment ("MySydney Entry and Scholarship
+Scheme") clears segmentQualifies()'s confidence-only path outright and
+can solo-flag a page, no keyword needed. Recorded as root causes TT-XX /
+proposals P92-P99, all [OPEN]. Rewritten tighter same-day after feedback
+that the first write-up was too dense.
+
+Round 37 (P92/P95/P96/P97/P98 implemented, P94 dropped — all at the
+user's explicit direction): P92 — a 3rd gambling-flavored classifier
+label, to fix an operator's-own-site mislabeling (REVERTED, Round 42).
+P94 — dropped outright, no code. P95 — a bilingual keyword pre-filter
+(page-level) gating whether classifySegments() even attempts translate+
+classify (REVERTED, Round 41, after 2 bug-fix rounds). P96 — per-origin/
+per-day exposure log in chrome.storage.local, shown in the popup. P97 —
+per-origin dismiss button + a stored allowlist checked before ANY
+scanning, with undo in the popup. P98 — docs/testing.md, a manual test
+protocol scaffold. None tested live yet.
+
+Round 38 (4 user-found bugs against Round 37's own output) — P95's
+keyword check was silently only seeing the first 20 segments
+(extractSegments()'s own cap ran before the check; moved the cap to
+classifySegments() instead — P100, REVERTED with P95). welcome.html's
+English path never auto-closed — new CLOSE_CURRENT_TAB message,
+background.js closes the tab ~1.2s after the confirmation (P101).
+Popup's translation-download section rendered unconditionally, including
+"Nothing pending" noise — hidden unless something's actually pending
+(P102). Badges had no per-badge close button — added one, session-
+scoped, unrelated to P97's persistent whitelist (P103).
+
+Round 39 (1 regression + 2 UX reports against Round 38) — REGRESSION:
+P95's skip branch cleared latestResults on every skip, including a
+RECLASSIFY of a page that had already found real gambling content —
+wiping a good result instead of declining to look again; fixed to leave
+existing results untouched on skip (P104, REVERTED with P95). UX: popup
+redesign — fixed 3 causes of a large blank gap (a fixed 40px top margin;
+an empty #status div reserving space; nothing painting before the first
+async storage read resolved) and restyled the exposure/dismissed lists
+as pill-based cards (P105). UX: "popup sometimes doesn't open" — added a
+static always-visible header so the popup is never fully blank pre-
+storage-read; REASONED, not confirmed (P106).
+
+Round 40 (first CONFIRMED classify-pipeline failure — via user-captured
+Chrome error-console screenshots, not just a report) — on a real ad-
+heavy site, overlapping ENSURE_OFFSCREEN+CLASSIFY_TEXT round trips
+(P91's retry logic firing every ~500ms, each call slower since P92's 4th
+label) starved each other on the single-threaded offscreen document
+until Chrome closed the message port — explaining "results still all
+blank." Fixed with a classifyInFlight concurrency guard + a 20s timeout
+safety net (P107, REVERTED with P95). The "no popup" report recurred
+despite P106; raised a plausible, unconfirmed connecting theory: shared-
+process CPU contention from a long classify() call.
+
+Round 41 (P95's whole sub-thread — P95/P100/P104/P107 — REVERTED IN
+FULL, at the user's explicit request: "this error didn't happen at all
+before") — blank results recurred even with P104/P107 in place.
+content.js has none of that code left; classifySegments()/
+extractSegments() are back to their exact pre-2026-09-11 form. Whether
+P107's confirmed bug was actually caused by P95 was never established —
+the user asked to roll the whole sub-thread back as one unit regardless.
+New, more specific "no popup" evidence: tracks page load/reload (works
+on one site, fails after navigating+reloading on another, recovers
+"after some time/clicks") — strengthens but doesn't confirm the CPU-
+contention theory. No code change made for it this round.
+
+Round 42 (P92 reverted + P108 implemented, both requested directly) —
+P92 reverted too, to rule out its 4th label's extra classify() cost as a
+"no popup" contributor — the operator-mislabeling bug (root cause UU) is
+open again. P108: asked directly whether popup-opening could be made
+structurally independent of classification. The classifier now runs in
+a dedicated Worker (new file, classifier-worker.js) instead of in-
+process in offscreen.js — a Worker gets its own OS thread, so its
+blocking WASM inference can no longer directly hold up whatever thread
+the popup needs, regardless of the exact process-sharing model.
+Translation deliberately left unchanged (unverified whether the built-in
+Translator/LanguageDetector APIs work in a Worker at all). CLASSIFY_
+TEXT's contract with content.js is unchanged. NOT independently
+confirmed to fix the popup report.
+
+Round 43 (user confirmed live testing) — tested the current build
+against real websites; reported it "seemed to work as intended." First
+positive field signal since the P92/P95/P100/P104/P107 revert and the
+P108 Worker change — see "Field validation" in improvements.txt. Both
+docs condensed for length this round (see top-of-file note).
+
+Not yet implemented
+----------------------
+Everything marked [OPEN] in improvements.txt's status table: P6, P9, P11,
+P13b/P13c (largely moot post-P38), P14b/P14c, P18 (out of scope), P20-P23
+(classification speed — deliberately excluded every round at the user's
+request), P26, P33/P34/P36 (tracking notes, not code), P44 (no fix
+identified), P64/P67 (deprioritized), P71 (implemented once, reverted,
+needs confirmation before rebuilding), P93 (fine-tuned classifier —
+blocked on labeled data), P99 (pre-commit hijack block — needs its own
+design pass). P94 (multilingual classifier) was proposed then DROPPED at
+the user's explicit request (Round 37) — not pursued, not just deferred.
+General (non-gambling) anti-hijack protection (root cause PP) was
+implemented (P81-P89) and reverted in full after a live false-positive
+report (Round 33) — open/deferred again, not an implemented feature.
+Same pattern for P95/P100/P104/P107 (root cause VV/YY's keyword pre-
+filter + classify-concurrency guard): implemented, iterated on across 2
+follow-up bug rounds, then reverted in full (Round 41) after blank
+results recurred live — open/deferred again if wanted, not an
+implemented feature; a rebuild should be a fresh design (per root cause
+VV's own note), not a resurrection of P95's specific regex/gating logic.
+P92 (root cause UU's operator-mislabeling fix) is ALSO reverted (Round
+42, at the user's request, to rule it out as a "no popup" contributor) —
+open again; the LUCKY88-style mislabeling bug has no fix in place.
+
+Not yet verified
+-------------------
+No automated test run or live browser load against test-pages/ for any
+round in this file — every threshold/margin/cap is a reasoned starting
+value, not tuned against a labeled set. Confirmed working end-to-end by
+the user: the built-in translator (R5/7/8); gambling-redirect blocking on
+a real redirect (P58c/P62); the overlay hide-not-delete fix (P74-P77) on
+the real film site that originally crashed.
+
+2026-09-11 (Round 43): the user tested the CURRENT build — everything
+still standing after the P92/P95/P100/P104/P107 revert (i.e. P96/P97/
+P98/P101/P102/P103/P105/P106/P108) — against real websites and reported
+it "seemed to work as intended." This at minimum confirms the core
+translate+classify pipeline works end-to-end THROUGH the new Worker
+architecture (P108) — classification couldn't have produced a result at
+all if classifier-worker.js had failed to load — and that the
+previously-reported "blank results" bug did not recur. It does NOT
+specifically confirm each individual UI feature (badge close button,
+exposure log, per-origin dismiss, the popup redesign) was exercised, or
+that the "no popup appears" report (root cause YY) is actually resolved
+— that wasn't explicitly retargeted this round. Treat those as still
+open until confirmed directly.
+
+2026-09-13 (Round 44, training/collector/ — data-collection tool for
+Initiative 1, docs/new_feature_plan.txt): built the Playwright-based
+collector discussed in the plan. content.js got two new marker comments
+(`EXTRACTION_CORE_START`/`_END`) bracketing extractSegments()/
+extractAdSignals() and their dependencies (lines ~13-992, confirmed
+chrome.*-free except two unrelated, uncalled functions in between —
+recordExposure()/dismissCurrentOrigin() — which are harmless to include
+since they're never invoked). training/collector/extract.js slices that
+exact region out of content.js at collection time and injects it into a
+Playwright page via addScriptTag, so collected data uses the SAME
+extraction code as production, not a reimplementation — any future
+extraction change flows through automatically as long as it stays inside
+the markers. Two modes: interactive.js (headed browser, Alt+Shift+C
+captures the current page to training/data/collected_raw.jsonl) and
+automated.js (headless, visits every URL in training/urls.txt in
+sequence, domcontentloaded + a fixed settle delay rather than
+'networkidle' since ad-heavy pages rarely go network-idle). Both use
+`context({ bypassCSP: true })` since addScriptTag injects into the page's
+main JS world, unlike the shipped extension's isolated-world content
+script (which is exempt from page CSP) — without this, a strict
+script-src CSP would silently block injection.
+
+Smoke-tested end-to-end via automated.js against https://example.com and
+the Wikipedia "Gambling" article: confirmed the sliced extraction core
+runs correctly in a real Playwright page (title-prefixed segment folding,
+heading+paragraph pairing) and output matches extractSegments()'s actual
+shape. NOT yet tested against a real gambling/social-casino site, against
+anti-bot defenses, or interactive.js's hotkey/exposeFunction wiring (this
+sandbox has no display server to run a headed browser at all) — verify
+interactive.js on a real machine before relying on it. Environment note,
+not a repo change: this sandbox was missing several shared libraries
+Chromium needs (libnspr4, libnss3, libasound2) and had no passwordless
+sudo to `apt install` them; worked around via `apt-get download` (no root
+needed) + `dpkg -x` extraction + a temporary LD_LIBRARY_PATH for the
+smoke test only. A normal machine/CI runner just needs `npx playwright
+install-deps` (with sudo) once — this workaround is not baked into the
+repo scripts.
+
+Also added: `.gitignore` entries for `training/.venv/`,
+`training/checkpoints/`, `training/collector/node_modules/`;
+`training/urls.txt` template (empty). `training/label.py` (LLM-pre-label +
+review-flagging) is NOT built yet — out of scope for this round, which
+was scoped to data collection only per explicit request. No seed-set
+JSONL authored yet either.
+
+2026-09-13 (Round 45): the user actually ran Round 44's tools on their own
+machine and reported 2 real issues (not this sandbox's environment
+quirks). Fixed both:
+- `interactive.js` opened with a small fixed 1280x720 viewport inside a
+  much larger OS window, leaving a wide blank strip next to the rendered
+  page (confirmed via a user screenshot). Fixed by launching with
+  `args: ['--start-maximized']` and `context({ viewport: null })` together
+  — `viewport: null` lets the page size itself to the actual window
+  instead of Playwright's fixed default. NOT independently re-confirmed
+  with another screenshot from the user yet.
+- The user hit the exact same missing-shared-library error this sandbox
+  hit in Round 44 (`libnspr4.so` not found) — but on their own real
+  machine, where (unlike this sandbox) they should have normal sudo.
+  Added a `training/collector/package.json` `"install-deps"` script
+  (`playwright install-deps`) as a discoverable one-command fix; told the
+  user to run it with `sudo`, or `sudo apt-get install libnspr4 libnss3
+  libasound2t64` directly if sudo isn't available — the exact 3 packages
+  confirmed sufficient in this sandbox's own earlier workaround.
+
+Also built `training/label_cli.js` (new, not in the original plan's PR
+list — added per direct request): a terminal labeler for
+`training/data/collected_raw.jsonl`. Flattens every page capture's
+segments + ad-signal sequences into a deduped candidate list, skips
+anything already present in `contributed.jsonl`/`seed.jsonl` by exact text
+match (resumable across sessions), shows each candidate with its source
+URL/title, and appends the label straight into
+`training/data/contributed.jsonl` in the schema `docs/new_feature_plan.txt`
+already defines (`label` from the 3 v1 "must" classes via `1`/`2`/`3`,
+optional `sub_tags` via `g`/`a`, `source: 'user_capture'`,
+`labeled_by: 'human'`, `reviewed: true`, `notes` carrying the source URL
+since the canonical schema has no dedicated URL field). Deliberately a
+plain Node CLI (readline, no new dependencies) rather than a browser UI —
+directly produces correctly-shaped training data in one step instead of a
+separate read-then-transcribe pass.
+
+Verification note: a first smoke test via a one-shot piped stdin
+(`printf ... | node label_cli.js`) hung/silently failed after the first
+prompt — root-caused to a genuine Node `readline` quirk when an entire
+scripted answer sequence arrives as one instantly-buffered chunk followed
+by immediate EOF (reproduced in a ~10-line isolated repro, independent of
+any of this tool's own logic, and it happened even through a pty via
+`script`). Re-tested using a FIFO with delayed writes (~0.3s apart, closer
+to real typing pace) and it worked correctly end-to-end, including the
+resume/dedup path on a second run. This strongly suggests real interactive
+terminal use (a human actually typing) is unaffected — the failure mode
+needs input arriving faster than any human types — but it has NOT been
+confirmed by the user actually using the tool at a real keyboard yet.
+
+2026-09-13 (Round 46): user asked (a) whether the maximize fix needs a
+different run command — no, `npm run collect:interactive` is unchanged,
+the fix lives inside interactive.js; (b) whether frequent, difficult
+CAPTCHAs in the interactive session can be worked around. Diagnosed as
+NOT primarily a headless-detection issue (interactive mode is already
+headed) — more likely Playwright's CDP connection (a known automation
+fingerprint) plus every session starting from a fresh, cookie-less
+profile, itself a strong bot-detection signal independent of CDP.
+Deliberately did NOT reach for stealth/anti-detection npm packages
+(`playwright-extra` + stealth plugins) — that's evading a site's anti-abuse
+defenses, a different thing from what this tool needs, and a fragile
+arms race. Instead switched `interactive.js` from
+`chromium.launch()`+`browser.newContext()` to
+`chromium.launchPersistentContext()` against a new dedicated profile dir
+(`training/collector/.chrome-profile/`, added to `.gitignore` since real
+cookies/session state accumulate there) so the browser looks like a
+normal returning session instead of a disposable one across runs. The
+user still sees and solves any CAPTCHA themselves — this only aims to
+reduce frequency, not eliminate the need. Also left an opt-in commented
+`channel: 'chrome'` line for if real Chrome (not bundled Chromium) is
+installed. `automated.js` intentionally left on the old
+`browser.newContext()` path — headless batch runs don't benefit from
+carried-over login state the same way, and a shared profile written by
+two collector processes at once would conflict.
+`context.on('close', ...)` replaces the old `browser.on('disconnected',
+...)` wait, since `launchPersistentContext()` returns a `BrowserContext`
+directly, not a `Browser`. `docs/new_feature_plan.txt`'s Initiative 1 data
+-pipeline section updated to match.
+
+2026-09-13 (Round 47): user actually ran Round 45/46's `interactive.js`
+and `label_cli.js` for real and reported 4 issues. Fixed all:
+- `npm run label` (from `training/collector/`) failed with
+  `Cannot find module '.../collector/label_cli.js'` — the file lives at
+  `training/label_cli.js`, one level up (deliberately — it needs neither
+  Playwright nor `collector/`'s `node_modules`), but there was no
+  discoverable command for it. Added a `"label": "node ../label_cli.js"`
+  script to `training/collector/package.json`; confirmed it now resolves
+  and correctly found the user's 14 real page captures (42 unique
+  candidates) already sitting in `training/data/collected_raw.jsonl` —
+  did NOT feed it any input, so nothing was written to
+  `contributed.jsonl`; that real data is untouched.
+- Same page captured multiple times on one Alt-hotkey press (holding the
+  key triggers repeated OS-level keydown auto-repeat events, each
+  re-triggering a capture) — fixed two ways: `e.repeat` checked in the
+  page-side keydown listener (cheapest, ignores auto-repeat before it
+  even reaches Node), plus a 1500ms cooldown (placeholder, unvalidated)
+  in the Node-side capture handler as a second line of defense against
+  any other duplicate-trigger path.
+- `Alt+Shift+C` (3 simultaneous keys) reported awkward to hold — changed
+  to `Alt+C` (2 keys). Also incidentally sidesteps Windows/Linux Chrome's
+  own `Alt+Shift+<key>` `accesskey` HTML-attribute convention, which the
+  old hotkey could in principle have collided with on some page.
+- **The real bug**: "nothing captured at all after the first 2 pages."
+  Root cause: the hotkey + extraction-core injection was wired only to
+  the single `page` object created at startup
+  (`page.exposeFunction`/`page.on('load', ...)` called once, directly on
+  it). Ad/gambling-heavy sites open new tabs/popups constantly — this
+  project's own ad-signal-detection history (P45-P77) is built around
+  exactly that pattern — so the moment the user's active tab became a new
+  one, none of the injected code existed there and the hotkey silently
+  did nothing. Fixed by moving to `context.exposeBinding()` (context-
+  level; Playwright auto-applies it to every current AND future page, and
+  its callback receives `source.page` — the actual tab that triggered the
+  capture) plus a `context.on('page', ...)` listener that wires the same
+  injection/hotkey-arming logic onto every new tab/popup as it opens, not
+  just the first. `docs/new_feature_plan.txt`'s Initiative 1 data-pipeline
+  section updated to match all 4 fixes, plus a new paragraph documenting
+  `label_cli.js` itself (which the plan had never actually described).
+
+2026-09-14 (Round 48): user raised 3 points against Round 47's output.
+
+(1) Language/translation: the collector captures pages in their ORIGINAL
+language, but the classifier is English-only (P93/P94) — asked whether to
+translate back to English, fine-tune Vietnamese-only, or go multilingual.
+Tested empirically first (not assumed): `self.Translator`/
+`self.LanguageDetector` ARE accessible from a plain Playwright page (no
+extension needed) — confirmed via `typeof` checks. `Translator.
+availability()` hung indefinitely in headless mode in this sandbox
+(no GPU/display) — inconclusive on headed behavior, which this sandbox
+can't test, but the shipped extension already proves the API works
+end-to-end on the user's real machine. Recommended translating to English
+(keeps the twice-already-settled P93/P94 architecture; a Vietnamese-only
+model would regress the extension's actual any-language capability, not
+just narrow the classifier) and confirmed via AskUserQuestion before
+building. User's answer added a requirement beyond the 3 options offered:
+keep BOTH `collected_raw.jsonl` (original) and a new, separate
+`translated.jsonl` — not merged — since Vietnamese gambling data is
+comparatively rare and may be useful on its own later. Built
+`training/collector/translate.js` (runs HEADED, reusing interactive.js's
+persistent profile; resumable, with failed/timed-out items deliberately
+left UNWRITTEN so they retry next run instead of getting stuck); updated
+`training/label_cli.js` to cross-reference `translated.jsonl` — only
+translated candidates are shown, both original and translated text are
+displayed, but only the translated text is stored/trained on and used for
+dedup. `extract.js` gained `TRANSLATED_OUTPUT_PATH`/`readJsonlLines`
+exports for both to share. Tested end-to-end with synthetic Vietnamese
+text via the same FIFO-delayed-input technique as label_cli.js's original
+test (confirmed correct in Round 45) — worked correctly. The user's real
+`collected_raw.jsonl` (15 real captures) was backed up to `/tmp` before
+any test and byte-diffed back to identical after — confirmed untouched.
+
+(2) Segment-vs-page-level labeling: user asked to discuss why not label
+whole pages instead of segments, to save effort. Discussed, did NOT
+implement a change — production already classifies per-segment
+deliberately (`aggregate()`'s own MAX-pooling logic, so one clear gambling
+sentence isn't averaged down by an unrelated page around it); training on
+page-level labels while deploying segment-level would be the same
+train/inference mismatch this whole collector already exists to avoid, one
+level up. Documented in `docs/new_feature_plan.txt` with the actual
+labeling-effort fix proposed instead (LLM-assisted `label.py` at volume;
+optionally a future "bulk-label this whole page" affordance in
+`label_cli.js`, not built, offered not assumed).
+
+(3) Interactive.js lag: user reported the browser going extremely laggy,
+unable to click, guessing the capture cooldown was responsible. Walked
+through why the cooldown mechanically can't cause that (it only runs
+inside the exposeBinding capture callback, triggered solely by an actual
+Alt+C press — never touches click handling). More likely cause, NOT
+confirmed: Round 47's fix wires every new tab/popup via
+`context.exposeBinding()`, instrumenting every frame (including ad
+iframes) of every wired page — a real, unbounded cost on ad-heavy sites
+that spawn many short-lived pop-unders, and it landed in the same round
+the user first noticed lag. Mitigation: `context.on('page', ...)` now
+waits 500ms before wiring a new page and skips it entirely if already
+closed by then (`page.isClosed()`) — avoids wasted instrumentation on
+throwaway popups without auto-closing anything real. Explicitly flagged to
+the user as unconfirmed, asking them to report back whether it helps.
+
+2026-09-14 (Round 49, P109/root cause ZZ): user pushed back on Round 48's
+"keep segment-level" recommendation — argued segment-level loses cross-
+referential context a transformer's attention could use (the RAG-chunking
+analogy), and that "production must match training" isn't a hard wall
+since the extension itself is modifiable. Both points were fair; re-
+examined rather than defended the prior answer. Landed on a middle
+ground: larger, context-preserving chunks (not full-page — real problems
+there too: 512-token truncation on DistilBERT, no clean single label for
+mixed pages, lost badge attribution), confirmed via AskUserQuestion.
+Separately confirmed via a second AskUserQuestion that this should ship
+to LIVE production (content.js), not just the training collector — a
+materially different risk than anything else built this session, since
+EXTRACTION_CORE is shared, so this immediately changes extraction for
+today's already-deployed zero-shot classifier, not just future training
+data.
+
+Implemented: `MAX_CHUNK_WORDS = 300` (placeholder); extractSegments()
+groups a heading with ALL following paragraphs up to budget (was: just
+the next one); extractLeafTextSegments() merges adjacent qualifying
+leaves the same way (was: one leaf = one segment, and short leaves below
+MIN_SEGMENT_WORDS were dropped before ever getting a chance to combine —
+no longer). Caught and fixed one real side effect before shipping: the
+sentence-split last-resort fallback's gate was `parts.length <= 1`, which
+now fires redundantly right after the leaf-text tier's typical single
+well-merged chunk (previously that tier rarely landed at exactly 1);
+tightened to `=== 0`. Verified via 3 synthetic Playwright tests against
+local HTML fixtures (multi-paragraph section grouping — confirmed 3
+paragraphs correctly merged under one heading vs. the old 1; div-soup
+leaf merging with dedup — confirmed short Vietnamese UI fragments merged
+into one substantial chunk; budget-triggered splitting — confirmed a
+19-paragraph section split into a ~300-word chunk plus leftover
+paragraphs as their own segments, no content lost). NOT yet tested on any
+real page live in a browser.
+
+Documented as root cause ZZ/P109 in `docs/improvements.txt` (full
+reasoning, including the dilution trade-off: bigger chunks fix context-
+loss but risk diluting a small gambling mention within a now-larger
+single-classification input — the same problem aggregate()'s MAX-pooling
+already solves across segments, recreated within one). Flagged: this
+means FLAG_THRESHOLD/HIGH_CONFIDENCE_THRESHOLD/NEUTRAL_MARGIN now need
+re-validation against the CURRENT live model too, not only once the new
+fine-tuned model ships — a second, independent reason on top of the one
+`new_feature_plan.txt` already recorded for the model swap itself.
+
+2026-09-15 (Round 50): user reported 2 problems wanting Facebook social-
+casino data specifically (Initiative 1's `social_casino` class has no
+other real source per the 2026-09-13 external-dataset assessment).
+
+(1) Facebook login loop: typed correct credentials, solved a CAPTCHA
+correctly, then got bounced back to the login form and forced to retype —
+not a wrong-password/failed-CAPTCHA loop, a known pattern for "server
+accepted the login, then separately detected automation and killed the
+session." Added `--disable-blink-features=AutomationControlled` to
+`interactive.js`'s launch args — a standard Chromium flag (not a third-
+party stealth/evasion package) that suppresses `navigator.webdriver =
+true` and related CDP-visible automation signals Chromium sets by
+default; a human is already doing the actual typing/CAPTCHA-solving
+(headed, interactive session), this just stops the browser itself from
+self-reporting as automated. Also pointed the existing commented-out
+`channel: 'chrome'` option out more explicitly as a secondary step if the
+flag alone isn't enough. **Cannot verify this actually fixes Facebook
+specifically** — no display in this sandbox, and even with one, Facebook's
+detection is a black box from outside. Needs the user's direct retry.
+
+(2) Popup exposure/dismissed lists growing the popup window itself taller
+without bound as more sites get flagged over time (screenshot showed 8
+rows already). Pure CSS fix in `popup.html`: `#exposureList`/
+`#dismissedList` get `max-height: 190px; overflow-y: auto` (placeholder
+height, ~4-5 rows) — the section heading above each list is a sibling
+outside the scrolling container, so it never scrolls out of view. No JS
+changes; checked `popup.js` first to confirm neither list element gets an
+inline style/height set anywhere that would conflict. Low-risk,
+straightforward CSS — reasoned correct, not yet seen live.
+
+2026-09-16 (Round 51, P110/P111, root cause H revisit): user asked to
+propose solutions for Facebook social-casino data collection — their
+real DevTools-inspected markup showed the identifying content lives in
+DOM ATTRIBUTES (id="table_3003" class="table grade1", class="chipBalance",
+onclick="breadscrumb.openContest()") inside a canvas-rendered game with no
+usable text, AND confirmed (asked directly) it's inside a cross-origin
+<iframe> — both real, distinct gaps from anything extraction has ever
+handled.
+
+Proposed and confirmed via 2 rounds of AskUserQuestion: (1) build an
+attribute-pattern-match extraction path (not text classification) seeded
+from the real examples; (2) ship all_frames:true to LIVE production, not
+just the collector, since content.js has zero frame-awareness today; (3)
+accept possible duplicate/overlapping badges if both the top page and a
+full-viewport game iframe flag content, rather than building a cross-
+frame badge relay ahead of confirmed need.
+
+Implemented: `manifest.json` gained `"all_frames": true`. New
+`extractCanvasGameSignals()` in content.js (inside EXTRACTION_CORE) scans
+id/class/onclick against a keyword pattern built from the user's real
+vocabulary, corroborated by a qualifying <canvas> (150px+, placeholder)
+being present — bypasses NLI, same shape as P16's ad-image path. New
+`SOCIAL_CASINO_LABEL` (matches CANDIDATE_LABELS[1], not the ad label —
+reusing the ad label's badge wording would have been actively wrong for
+this content) and its own badge kind, since folding into the ad badge
+would show "this page itself may not be a gambling site" for content
+that genuinely IS the gambling content. `renderBadges()` gained a 4th
+param; checked and confirmed only one call site exists. Deliberately no
+`elements` array returned — can't be wired into ad removal even by
+accident, matching Initiative 3's standing badge-only constraint.
+
+Caught a real bug during implementation, before shipping: unlike ad
+signals (removed from the DOM, so can never re-match), canvas-game
+signals never touch the DOM — the same element would re-match on every
+~500ms debounced rescan for up to 2 minutes, and the existing
+accumulate-via-concat pattern (safe for ads specifically because of
+removal) would have produced unbounded duplicate entries. Added
+`mergeCanvasGameSignals()` (dedupes by `sequence`) and used it at the 3
+rescan points that mirror where `latestImageSignals` itself is
+threaded (debounced rescan, bfcache/pageshow restore, SPA route-change
+reset) — deliberately NOT the ultra-fast ad-specific per-mutation path.
+
+Second real problem, found by actually checking rather than assuming:
+`all_frames: true` only affects the shipped EXTENSION — the SEPARATE
+Playwright-based `training/collector/` tool has no relationship to
+manifest.json, so it still couldn't see anything inside the iframe even
+after the above, which would have left the user's actual immediate task
+(collecting real Facebook data) still broken. Reworked `extract.js`'s
+`capturePage()` to walk `page.frames()` and inject/evaluate into EACH one
+(Playwright/CDP reads cross-origin iframe documents directly — unrelated
+to same-origin JS restrictions, and unrelated to Initiative 3's separate,
+still-open canvas-pixel-tainting question). Reworked `interactive.js`'s
+hotkey-arming the same way Round 47 fixed it for tabs/popups, but for
+IFRAMES: a user playing a game commonly has keyboard focus INSIDE the
+iframe, and keydown doesn't cross frame boundaries, so the old top-frame
+-only arming would silently never fire there. New `page.on(
+'framenavigated', ...)` re-arms every frame on every navigation
+(including a brand-new iframe's first load) — but that event ALSO fires
+on same-document navigations, which would otherwise retrigger the "inject
+twice into the same JS realm, throw" bug seen before in EXTRACTION_CORE's
+own original comment; added a `window.__collectorFrameArmed` flag check
+(via `evaluate()`, before injecting) that survives same-document
+navigation but correctly resets on a real new document. `automated.js`
+simplified — `capturePage()` now handles frame injection internally, so
+its separate `injectExtractionCore(page)` call was redundant and removed.
+
+Verified: syntax-checked every modified file; built a synthetic outer-
+page + iframe Playwright fixture mirroring the user's EXACT real markup
+(table_3003/chipBalance/contest inside an <iframe>) and confirmed
+`capturePage()` correctly walks into it (`frameCount: 2`,
+`framesWithContent: 2`) and extracts all 5 expected signals using the
+real vocabulary; confirmed the user's real `collected_raw.jsonl` (19
+lines by this point, 4 new since Round 50) is untouched and still valid
+JSONL after all testing (used isolated /tmp fixtures throughout, never
+the real data file). NOT verified: the live extension's badge rendering
+in an actual browser (no display in this sandbox); the hotkey actually
+firing with real keyboard focus inside a real Facebook game iframe;
+`decideAdFlag()`/`renderBadges()`'s consumption of the new signal shape
+(traced by hand as correct — decideAdFlag() only reads `signals[0].label`/
+`.sequence`, both confirmed present — not re-verified via a live browser
+round trip, since it's outside EXTRACTION_CORE and testing it would need
+full chrome.* API stubbing).
+
+2026-09-17 (Round 52, P112): user's first real try of P110/P111 surfaced
+3 problems, all fixed.
+
+(1) "Extension took 727MB." Measured with `du`: `training/collector/
+.chrome-profile/` (Round 46) had grown to 677MB of real browsing cache
+from actual logged-in sessions — ~all of the reported total (the repo
+minus `training/` is only ~49-67MB). Not a leak, just misplaced — it sat
+inside the same directory tree loaded as the unpacked extension. Moved
+`USER_DATA_DIR` to `~/.risk-ext-collector/chrome-profile/` (outside the
+repo) with an automatic one-time migration on next `npm run
+collect:interactive` (preserves existing logins, no manual step).
+Verified the migration itself in this sandbox (moved its own 677MB test
+profile; repo dropped to 67MB).
+
+(2) + (3), same root cause: no canvas-game badge/log for the real
+Facebook page, but EXTRA badges showing up inside the iframe. Diagnosis:
+Round 51's `all_frames: true` was a blanket change — the FULL existing
+text/ad pipeline started running independently inside every iframe on
+every page, not just canvas-game detection. That's exactly (3) (the
+iframe's own unrelated DOM content spuriously triggering ordinary
+content/ad badges) — and (2) had a real contributing gap too:
+`extractCanvasGameSignals()` never had any console logging at all, so
+there was no way to tell "found nothing" from "never checked."
+
+Fixed: a non-top frame (`window !== window.top`) now runs ONLY a new
+`runIframeCanvasGameOnly()` — canvas-game detection + its own badge,
+nothing else. No `extractSegments()`/`classifySegments()`/
+`extractAdSignals()`/`removeAdElements()` from inside any iframe anymore.
+Side benefit: this also resolves the classify-request-multiplication risk
+flagged (unmitigated) in Round 51 — iframes no longer call
+`classifySegments()` at all, so there's nothing left to compound root
+cause YY, without needing the separate `background.js`/`offscreen.js`
+dedup work that was left open. Deliberately skips `recordExposure()` from
+this path (an iframe's own hostname isn't the page the user actually
+visited — logging from there would misattribute exposure). Added proper
+P27-style logging to `extractCanvasGameSignals()` (canvas count,
+qualifying count, match count, in every outcome). Replaced reliance on
+`watchForLateAds()`'s ad-tuned 2-minute/500ms-debounce machinery for this
+content type with a dedicated poll (3s interval, 5min window, both
+placeholders) — reasoned that a game may take meaningfully longer to
+reach an identifiable state than a lazy ad creative, and may redraw its
+own canvas far more often than it mutates the DOM this signal source
+actually reads.
+
+Verified via a purpose-built Playwright test: stubbed `chrome.storage`/
+`chrome.runtime`, loaded the real `i18n.js`+`content.js` into an outer
+page AND its iframe (mirroring `all_frames: true`), put ordinary neutral
+paragraph text in BOTH plus the real canvas-game markup in the iframe.
+Confirmed: top frame still calls `chrome.runtime.sendMessage` once
+(`ENSURE_OFFSCREEN`, normal pipeline) with no false-positive badge;
+iframe makes **zero** `sendMessage` calls and shows **only** the
+correctly-worded canvas-game badge (Vietnamese: "Đã phát hiện trò chơi
+casino xã hội trên trang này — 90%"), despite its own unrelated paragraph
+text being present. This is a genuine mechanism-level confirmation, not
+just code-reasoning. NOT verified: any of this against the real Facebook
+page that triggered the report — this sandbox has no display/real
+Facebook access, so whether the real page's content actually matches
+within the new 5-minute window remains unknown.
+
+2026-09-17 (Round 53, P113): user confirmed Round 52's frame-scoping fix
+worked (iframe no longer runs the ordinary pipeline) but reported the
+SAME "no badge, nothing logged" symptom for canvas-game detection itself,
+on the real Facebook page they'd used as the original example. Also
+confirmed docs were already up to date when asked directly (verified via
+grep before answering, not just recalled).
+
+Root-caused: Round 52's own logging fix still had a gap —
+`extractCanvasGameSignals()` logged the "canvas found but too small"
+case, but NOT the "zero canvas elements at all" case (`if (total > 0)`
+guarded even that). If the real page's canvas genuinely hadn't mounted
+yet (or the wrong frame was being checked), this stayed completely
+silent — indistinguishable, from console output alone, from "content.js
+never ran in this frame."
+
+Fixed: `extractCanvasGameSignals()`'s logging is now fully unconditional
+— every call logs something. Added a new, separate unconditional startup
+log at the very top of `main()` (`"content script running — frame:
+top|iframe, url: ..."`), firing BEFORE the P97 whitelist check or
+anything else that could return early — this is the piece that actually
+closes the diagnostic gap, since it answers "did content.js run in this
+frame at all," which no amount of logging inside
+`extractCanvasGameSignals()` could ever answer on its own. Also noted for
+the user: DevTools' Console panel has a context dropdown (top-left,
+defaults to "top") that may need switching to see a specific iframe's
+own logs if the combined view isn't already interleaving them — a
+plausible, non-bug explanation worth ruling out on the next attempt.
+
+Verified via a targeted Playwright test built specifically to reproduce
+the previously-silent case: a page with literally zero `<canvas>`
+elements anywhere. Confirmed both new/fixed log lines now fire in BOTH
+the top frame and the iframe under that exact condition.
+
+Explicitly not claimed: this does NOT confirm the real Facebook page's
+canvas-game content will actually be detected — it only guarantees the
+NEXT attempt's console output will be non-empty and diagnosable either
+way, rather than silent. Whether the underlying detection actually works
+on that specific real page (right vocabulary, canvas mounts within the
+5-minute poll window, correct frame reached at all) remains genuinely
+open and depends entirely on what that real console output shows.
+
+2026-09-17 (Round 54, P114): P113's diagnostics paid off immediately —
+user's real console output showed content.js correctly running in
+`www.fbsbx.com/maw_proxy_page/...` (Facebook's own Instant-Games-hosting
+domain, confirmed via the URL's own `CometInstantGamesHubPlayController`
+param) with `[risk-ext] canvas-game scan: 0 <canvas> element(s) in this
+frame`. User confirmed this is genuinely true, not a bug — the game's
+canvas doesn't exist until a specific game is started, but the lobby/
+pre-game screen (chip balance, tournament button, table listing) is real
+DOM content the whole time. Explicit ask: "I don't want the existence of
+<canvas> the gate for casino game scanning; the extension should scan
+regardless."
+
+Implemented, but not by simply deleting the gate: several of the
+existing keywords (`contest`, `tournament`, `table_\d+`,
+`password_protected` — a routine WordPress/CMS class name) are common
+enough words that dropping canvas corroboration entirely would reopen a
+real false-positive risk this project's history (root causes A/D/M) has
+hit before in different forms. Split the vocabulary into
+`SOCIAL_CASINO_ATTR_KEYWORDS_STRONG` (chip-balance, slot-player, and the
+Vietnamese gambling-specific terms — one match qualifies alone) and
+`..._WEAK` (the more generic terms — need 2+ DISTINCT matches to qualify
+on their own), matching the same "single confident signal OR multiple
+weaker ones corroborating" shape this project already uses elsewhere
+(`segmentQualifies()`, `AD_BRAND_PATTERN`+`AD_PATH_PATTERN`). Scan now
+also runs unconditionally on every page (previously skipped entirely
+unless a canvas already existed).
+
+Was explicit that this is a mitigation, not a guarantee, and verified
+that honestly rather than just asserting it: wrote a 3rd Playwright test
+specifically designed to try to trigger a false positive under the new
+rule (a synthetic page about a photo contest and an unrelated pricing
+table — 2 distinct weak matches, nothing gambling-related at all) — it
+DOES qualify, confirming the residual risk is real, not hypothetical.
+Reported this directly rather than only in the docs. Removed
+`countQualifyingCanvases()`/`CANVAS_MIN_SIZE_PX` entirely (unused code,
+not kept as a dead fallback).
+
+Verified via 3 targeted Playwright tests: the user's exact real markup
+with zero canvas present now correctly qualifies (4 signals); a single
+weak match alone on an unrelated page correctly does NOT qualify; the
+flagged false-positive case above confirms it DOES incorrectly qualify,
+as expected and accepted.
+
+2026-09-17 (Round 55, P115): user CONFIRMED P114 worked on several real
+Facebook card games (the first end-to-end confirmed win on Initiative 3's
+whole canvas-game detection effort). Two efficiency follow-ups requested
+now that detection itself is proven: stop re-scanning a game iframe once
+identified, and stop logging the iframe's scan result unless it actually
+qualifies (the verbose diagnostic logging was for debugging a
+not-yet-working feature — no longer needed now that it works).
+
+Implemented: `extractCanvasGameSignals()` takes an optional
+`{ quiet: true }` — suppresses the "does not qualify" log specifically; a
+genuine match still always logs regardless of `quiet` (that's the one
+outcome actually worth seeing going forward). Applied only to
+`runIframeCanvasGameOnly()`'s poll/pageshow calls, per the user's own
+scoping ("the iframe scan result") — `runMain()`'s top-frame calls stay
+verbose, since a one-shot top-frame check was never the noise source, the
+repeated 3s/5min poll was. Also added `isIdentified()`: skips starting
+the poll entirely if the very first scan already qualified, and stops it
+on the next tick after any later scan first qualifies — `decideAdFlag()`
+only ever reads `signals[0]`, so continuing to scan after that point
+teaches the extension nothing new, just costs cycles.
+
+Caught one bug in my OWN test harness while verifying this (not in the
+shipped code): an early test sliced only the `EXTRACTION_CORE` region to
+build a minimal reproduction, which silently excluded
+`mergeCanvasGameSignals()` (that function deliberately lives OUTSIDE the
+extraction-only region, since it's runMain-adjacent merge logic, not
+extraction) — causing a swallowed `ReferenceError` inside the test's own
+`setInterval` callback and a false "not working" result. Confirmed this
+was purely a test-harness artifact by re-running against the REAL,
+complete `content.js` (not a slice) — verified correctly working end-to-
+end: exactly 2 total "canvas-game scan" console logs across a 6-second
+window with delayed matching content (1 top-frame log — correctly still
+verbose, correctly reporting "does not qualify" on the neutral outer
+page; 1 iframe log — silent through its early polling ticks before the
+content appeared, then logging unconditionally the instant it qualified,
+with no further logs afterward, confirming the poll actually stopped).
+Badge rendering in the iframe also reconfirmed correct in this same test.
+
+2026-09-17 (Round 56, P116): user reported a real gap — some games render
+ENTIRELY via `<canvas>` (real example: `<canvas id="GameCanvas"
+class="gameCanvas" width="724" height="406" style="width: 483px; height:
+271px;">` with nothing else in the DOM distinguishing the page). P111's
+attribute-based path structurally can't help here — there's no peripheral
+markup to read at all. Proposed heuristic: canvas id/class contains
+"game" + the word "casino" (or related) anywhere in leaf elements.
+
+Asked for honest review before implementing, given directly rather than
+diplomatically: "canvas id/class contains 'game'" barely discriminates
+alone — that's close to the DEFAULT canvas naming convention for HTML5
+games in general (Phaser, PixiJS, Construct, etc.), true of nearly any
+web game regardless of genre. Given that, the proposal effectively
+reduces to "does 'casino' appear anywhere on the page" — a much broader
+false-positive surface than anything else in this function, and exactly
+the failure shape this project's own history (root causes A/D/M) has hit
+before (a gambling-awareness article, a casino-industry news piece, a
+Las Vegas travel page would all repeat "casino" as ordinary prose).
+Proposed via AskUserQuestion: scope the keyword check to leaf elements
+specifically with a 2-distinct-term minimum (mirroring P114's own
+STRONG/WEAK shape), and bring back a canvas size check for this specific
+path. User accepted both refinements and supplied real markup from a
+Facebook Games hub page (short leaf spans: "Casino games," "Slot Mate -
+Free Slot Casino," "Poker Casino: Texas Holdem") directly validating the
+leaf-text approach.
+
+Implemented as a second, independent qualifying path in
+`extractCanvasGameSignals()`: a `<canvas>` >=150x150px whose id/class
+matches `/game/i`, AND 2+ distinct `GAMBLING_KEYWORDS` terms (reused —
+not a new list) found in genuine leaf elements via new
+`findDistinctGamblingTermsInLeafText()` — reuses
+`isLeafTextElement()`/`EXCLUDED_ANCESTOR_SELECTOR`/`looksLikeCodeOrData()`
+but deliberately skips `extractLeafTextSegments()`'s `MIN_SEGMENT_WORDS`
+floor, since a bare 1-word "Casino" tab label is real signal here that
+floor would otherwise drop. Added `GAMBLING_KEYWORDS_GLOBAL` (same
+pattern, `g` flag) since a single leaf can contain multiple distinct
+terms ("Poker Casino: Texas Holdem" has both). Efficiency: the leaf-text
+walk only runs at all if a qualifying canvas already exists first.
+
+Caught and fixed a real bug during verification, not left as a surprise:
+the first test run showed a duplicate identical-text signal entry when a
+single leaf supplied 2 distinct terms — fixed by deduping the final
+signal list by `sequence`, not just by matched term.
+
+Verified via 4 targeted Playwright tests: the user's exact real canvas +
+2 real leaf-text examples correctly qualifies (2 deduped signals); the
+same canvas with unrelated text correctly does NOT qualify (confirms the
+"canvas name alone" concern was properly addressed); genuine casino text
+paired with a tiny/unrelated-named canvas correctly does NOT qualify
+(confirms the canvas gate actually matters); only 1 distinct term
+correctly does NOT qualify. Also re-verified end-to-end through the real
+`runIframeCanvasGameOnly()` path (not just the extraction function
+standalone) — confirmed correct badge rendering.
+
+2026-09-19 (Round 57, P117; P116 PARTIALLY REVERTED): user reported P116
+missed an obvious canvas game, asked to revert its leaf-text half (keep
+the canvas size logic), and proposed hostname/<title>/<meta> casino
+keywords + a canvas game instead. Discussed before implementing (as
+asked); user approved top-frame-only scope, the canvas test, and the
+strong/meta-term rule. Then supplied a screenshot of the real failing
+page: NO iframe, `<canvas id="canvas" width="813" height="459">` inside
+html#JPSCCasino > div#wrap > div#webglContent > div#gameContainer — and
+noted the canvas size changes when DevTools is docked/resized.
+
+Corrections owned: P116's motivating examples came from a Facebook Games
+hub listing, not a game page, so its tests proved mechanics not premise;
+my "the game is in an iframe" theory last turn was wrong for this page
+(the log was accurate but uninformative — no frame label, iframe results
+silenced by quiet mode); and the "canvas covers only 20% of the screen"
+figure I derived from the screenshot was a DevTools measurement artifact.
+
+Implemented: reverted the leaf-text walk/regex/logging; new top-frame-
+only identity (hostname/title/og:title/og:site_name 1 term; meta 2
+distinct terms) + canvas-game (>=150px AND own/ancestor id-class matches
+game|webgl|unity|cocos|phaser|pixi|c2canvas|emscripten within 4 levels,
+OR >=25% of viewport with 1:2..2:1 aspect). Shared
+`createCanvasGamePoller()` (3s/5min, stops when identified) now serves
+both frames — needed because <title> (head) and canvas `style` resizes
+aren't seen by the body-only MutationObserver; restarted on SPA route
+change. Scan logs carry frame+host and a per-canvas size/reason
+breakdown; a frame with any <canvas> logs its non-qualifying result once
+even under quiet mode (deduped); ordinary iframes stay silent.
+
+Bugs found by testing, fixed before shipping: (1) NFD-decomposed
+Vietnamese text matched nothing (composed-only regexes) — added NFC
+normalization; (2) a probe showed a casino-titled news page with a
+full-width 1200x400 chart qualified via the viewport leg — added the
+aspect bound; an 800x600 chart still passes (disclosed, not hidden).
+Test-harness bug also caught: route-served pages lacked a charset,
+mojibaking the Vietnamese title (test-only).
+
+Verified: 24 Playwright cases on the real content.js (details in
+improvements.txt "Root cause H, part 4"); collector capture confirmed
+returning the new identity/canvas signals. NOT verified on any real live
+page — JPSC's actual hostname/title/meta were never supplied.
+
+2026-09-20 (Round 58, P118 shipped; P119 designed, NOT built): user
+raised 3 problems (DoubleDown /play not detected; an fbsbx iframe canvas
+logging "[own id/class] — no"; a src-less `iframe#content_fr` bypassing
+the scan) and asked to discuss before implementing. Full analysis and the
+facts I verified are in improvements.txt "Root cause H, part 5" — in
+short: identity and canvas land in different frames, and a document.write
+iframe never gets the content script under the current manifest
+(verified with the real extension loaded; scratch copy, project
+untouched).
+
+Decisions: S2 approved with hostname + TITLE via a background message
+reading sender.tab (verified: no new permission needed); viewport-
+dominant test kept (measured against the top tab's size inside iframes,
+since an iframe's own viewport makes any canvas "dominant"); S3 skipped;
+S4 approved and implemented. S1 (about:blank injection) discussed with
+the user: corrected my own earlier overstatement that polling was the
+cost (measured 0.1-0.6 ms per scan, ~60 ms per frame per 5 minutes) —
+footprint and noise are the real cost — and proposed cheap self-gating
+instead of the user's "scan after ads are removed" idea (not workable as
+literal ordering; the gating set achieves the same aim). Awaiting the
+user's answers before building P119.
+
+Implemented (S4/P118): scan log now reads `canvas game: YES|no (<per-
+canvas size/reason>); identity: ...; path verdict: QUALIFIES | no —
+missing <half>` instead of a trailing bare "— no". Verified: whole 26-
+case Playwright matrix passes on the real content.js, including new
+assertions that an iframe with a matching canvas logs "canvas game: YES"
+and "path verdict: no — missing page identity (not available in iframes)".
+
+2026-09-20 (Round 59, P119 shipped): user approved S1 as proposed and S2.
+- background.js: GET_TAB_IDENTITY (sender.tab url/title/size).
+- manifest.json: match_about_blank + match_origin_as_fallback.
+- content.js: iframes evaluate the identity+canvas rule from the top tab's
+  hostname+title (canvas viewport test uses the tab's size); blank-class
+  frames (document.write/srcdoc/about:blank) self-gate: 3s delay, no
+  attribute path, size gate + resize wake, canvas-present gate, silent
+  startup log until activated; identity requested only when a >=150px
+  canvas exists. Poller made generic; renderBadges guards missing body.
+- training/collector/extract.js: iframe snapshots get the top page
+  identity.
+Verified: 25 synthetic cases pass (two iframe log assertions updated) and
+14 real-extension cases pass (details: improvements.txt "Root cause H,
+part 5"). training/data/collected_raw.jsonl untouched (19 lines).
+NOT verified: any real site, DoubleDown's game layout, per-frame memory
+of the extra instances (only CPU was measured). New FP surface: casino-
+titled top page + any game-shaped iframe canvas.
+
+2026-09-20 (Round 60, P120 + P121 shipped):
+- P120: the canvas-game badge of an iframe is now shown by the TOP frame
+  (background.js RELAY_CANVAS_GAME; content.js top listener + per-frame
+  map; iframe fallback badge + retry; 'clear' on iframe pagehide).
+  Dismissing the top origin now also silences its iframes' badges.
+  Verified on the real extension: badge in top and none in the iframe
+  (doc-write and cross-origin iframes), one stack, removed iframe clears
+  its badge, dismissed top origin -> no badge anywhere; the fallback path
+  is covered by the synthetic matrix (25/25 after adding onMessage to its
+  chrome stub). Not tested: parent-fullscreened iframe element (badge
+  would be hidden — reasoned).
+- P121: popup "x" that hides the whole on-device-translation panel
+  (popup.js/popup.html/i18n.js/background.js): persisted, also clears the
+  toolbar "!" while hidden, undoable via "Show again" in the Dismissed
+  section; 12 real-extension cases. (Built first as a per-language x —
+  a misreading — and replaced after the user clarified.) Trade-off: while
+  hidden, the user isn't prompted to enable translation.
+
+Everything else below is UNCONFIRMED live (reasoned from code/evidence
+only) unless noted otherwise, most recent first:
+- Round 60: P120/P121 verified only on synthetic pages / the popup in a
+  tab via headless Chromium; not on real sites or the real toolbar popup.
+- Round 59: P119 verified only on synthetic pages via the real extension
+  in headless Chromium; live sites untested.
+- Round 58: (iframe games were undetected until P119, Round 59) — only the
+  log wording (P118) changed.
+- Round 57's P117 — synthetic pages only; confirmed residual FP (casino-
+  titled page + game-shaped non-game canvas); untested on the real JPSC
+  page. Round 56's P116 text half is reverted, so its bullet below is
+  historical.
+- Round 56's P116 — verified via synthetic tests + the user's real
+  MARKUP EXAMPLES only, not a live fully-canvas-rendered gambling page.
+  The false-positive risk this path reopens (structurally similar to
+  P114's — a big "game"-named canvas of ANY genre paired with incidental
+  gambling-adjacent text elsewhere on the page) is reasoned, not
+  separately stress-tested the way P114's was.
+- Round 55's P115 — verified via a full end-to-end Playwright test using
+  the real content.js (not a hand-rolled slice, learning from the test-
+  harness bug caught mid-round); not yet re-confirmed by the user on a
+  real Facebook page specifically for the quiet-logging/stop-polling
+  behavior (P114 itself IS confirmed working — this round is about
+  efficiency on top of that, not detection correctness).
+- Round 54's P114 — UPDATED (Round 55): the user CONFIRMED this works on
+  several real Facebook card games — no longer an open question that
+  detection itself succeeds. The false-positive trade-off (2-distinct-
+  weak-match false-positive surface) remains CONFIRMED-as-a-real-risk via
+  the test in Round 54, but still unvalidated against real traffic at
+  volume (no real corpus to check false-positive RATE against yet, just
+  the one confirmed-possible case).
+- Round 53's P113 (unconditional logging) — verified only that the log
+  LINES fire correctly under the previously-silent condition; does NOT
+  confirm anything about whether real canvas-game content is actually
+  found on the user's real page. The next real attempt's console output
+  is the actual open question.
+- Round 52's P112 (frame-scoping fix) — verified via a synthetic stub
+  harness only; the REAL question (does the real Facebook page now show
+  a badge) needs the user's own next attempt to answer.
+- Round 52's disk-usage fix — the migration mechanism itself is verified
+  (moved a real 677MB directory successfully in this sandbox); not
+  re-verified as part of an actual `npm run collect:interactive` run,
+  since interactive.js can't launch headed in this sandbox.
+- Round 51's P110/P111 (all_frames + canvas-game detection) — the most
+  consequential unconfirmed item in this file right now: live production
+  behavior change, verified only via a synthetic fixture, never run
+  against a real Facebook page or any other real iframe-embedded game.
+  The badge-duplication risk (deferred on purpose) and whether the
+  keyboard hotkey actually fires with focus inside a real game iframe are
+  both specifically unconfirmed.
+- Round 50's AutomationControlled flag — does NOT actually confirm it
+  fixes the Facebook login loop, only that it's the standard, well-
+  documented fix for this exact symptom pattern; needs the user's retry.
+- Round 50's popup scroll fix — straightforward CSS, low risk, but not
+  yet seen live (this sandbox can't render popup.html).
+- Round 49's P109 chunking change — the most important unconfirmed item
+  in this file right now: SHIPPED to live production, verified only via
+  synthetic Playwright tests against local fixtures, never run against a
+  real page. Needs live-browser confirmation before being trusted, same
+  as every other content.js change in this project's history — and the
+  existing thresholds (FLAG_THRESHOLD/HIGH_CONFIDENCE_THRESHOLD/
+  NEUTRAL_MARGIN) may need retuning against the new chunk sizes.
+- Round 48's popup-wiring-delay lag mitigation — NOT confirmed to
+  actually be the cause of the reported lag, let alone that the fix
+  resolves it; needs the user's direct report.
+- Round 48's translate.js/label_cli.js translation flow — verified only
+  via synthetic Vietnamese test data in this sandbox; the REAL question
+  (does Translator.availability()/translate() actually work, and how
+  slowly, in the user's real headed Chrome) remains untested by the user.
+- All 4 of Round 47's fixes — code-reasoned + `node --check` only; this
+  sandbox still has no display to verify any of interactive.js visually.
+  The multi-tab fix in particular (the most important one) has not yet
+  been confirmed by the user actually opening a popup/new tab and
+  pressing the hotkey there.
+- interactive.js's persistent-profile/CAPTCHA-frequency fix (Round 46) —
+  code-reasoned only (`launchPersistentContext` API usage double-checked
+  against Playwright's docs), not run anywhere with a display; whether it
+  actually reduces CAPTCHA frequency in practice is fundamentally an
+  empirical question only the user's own use can answer.
+- label_cli.js (Round 45) — only verified via the FIFO-simulated-typing
+  test above; not yet run by the user at a real terminal.
+- interactive.js's `--start-maximized`/`viewport: null` fix (Round 45) —
+  not re-confirmed with a user screenshot; this sandbox has no display to
+  verify visually either.
+- training/collector/ (Round 44) — only smoke-tested against 2 benign,
+  non-gambling pages; real-world hit rate against actual social-casino/
+  gambling sites, anti-bot resilience, and interactive.js's hotkey are
+  all unverified.
+- P95/P100/P104/P107 (root cause VV/YY) — REVERTED IN FULL (Round 41),
+  no longer applicable; not re-listed as verification targets.
+- P92 (root cause UU) — REVERTED (Round 42); not re-listed.
+- P101 (welcome.html auto-close) — depends on sender.tab being populated
+  for a message from a real tab, and the 1.2s delay being long enough to
+  read the confirmation without feeling like a glitch — reasoned, not
+  observed.
+- P105/P106 (popup redesign/static header) — low-risk (mostly CSS + a
+  DOM-structure change) but not specifically exercised in either
+  language; worth a visual check that the stat pills wrap sensibly for a
+  long hostname.
+- P103 (badge close button) — does closing one badge leave the other and
+  the P97 dismiss button intact, in a real render?
+- P96/P97 (exposure log / dismiss) — functionally simple but genuinely
+  unexercised as targeted checks: does the dismiss button actually
+  appear/work, does a dismissed origin get skipped on reload, do the
+  popup's two sections render correctly in either language?
+- P91/P90 — not re-tested against their original reports (chikari.moe
+  slow boot; a real SPA route change). P91's retry cap/interval unvalidated.
+- P87 — not confirmed to actually explain the recurring ad-removal
+  report (no real SPA route change on a real ad-bearing page observed).
+- P81-P89 (root cause PP) — reverted in full (Round 33), no longer
+  applicable; not re-listed as a verification target.
+- P79 — not re-tested against the popup that resurfaced; would not cover
+  a site that ALSO sets `!important` itself when resetting display
+  (unevidenced so far).
+- P78 (i18n) — no live install flow/welcome.html click-through/badge
+  render checked in either language.
+- P75 — not confirmed against a real repeat; wouldn't help if a popup's
+  animation changes inset/width/height via JS rather than a CSS transform.
+- P73 — not checked end-to-end in a browser, only against reported console
+  evidence.
+- P72 — not verified against a real repeat of the bom88.fashion case;
+  PENDING_NEW_TAB_WATCH_MS=10000 unvalidated.
+- P66/P68/P69 — not re-checked against the real pages that reported them;
+  P66's loosened ancestor exclusion not checked for new false positives.
+- Root cause CC's TEMPORARY diagnostic logging should stay until the
+  revert/close branch itself is confirmed firing on a real hijack (not
+  just the trigger condition matching). GAMBLING_BRAND_PATTERN/
+  GAMBLING_KEYWORD_PATTERN in background.js have no automated sync check
+  against content.js's originals.
+- P52/P53's caps (15 candidates / depth 3) could miss a legitimately-
+  clustered ad block sitting deeper — accepted trade-off, not confirmed
+  either way. P54's every-rescan removeAdElements() call has no confirmed
+  performance profile on a page with very many ad candidates.
+- Rounds 1-13 have never been checked against a real page beyond the
+  reports that triggered each fix — nothing since has surfaced evidence
+  any regressed.
