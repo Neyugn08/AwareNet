@@ -1,33 +1,16 @@
-// i18n.js — shared UI-facing string table for the extension's chosen
-// display language (welcome.html's post-choice confirmation, popup.js,
-// content.js's badges, background.js's toolbar tooltip). Loaded into
-// several separate execution contexts that can't share ES modules
-// (content scripts, the background service worker via importScripts(),
-// and each extension page via a <script> tag before its own script) —
-// this file defines one global STRINGS/t()/displayLabel() set each of
-// them uses directly.
-//
-// Deliberately NOT used for developer-facing console.log/console.warn
-// diagnostics anywhere in the extension — those stay English regardless
-// of the user's chosen display language, since they're read by whoever
-// is debugging the extension (via this project's own improvements.txt/
-// changes.txt, which quote exact log text) rather than by an ordinary
-// end user, and translating hundreds of interpolated debug strings would
-// make that cross-referencing break for no real user-facing benefit.
-//
-// Also NOT used for offscreen.js's CANDIDATE_LABELS/NEUTRAL_LABEL — those
-// are sent to the zero-shot classifier itself as English hypothesis
-// text, and the model's behavior is tuned against these exact phrases;
-// translating them would change what's actually being asked of the
-// model, not just how a result is displayed. displayLabel() below is the
-// separate, display-only translation layer for those two label strings.
+// i18n.js — shared UI string table (en + vi) for the chosen display language: welcome.html,
+// popup.js, content.js badges, background.js tooltip. Loaded into contexts that cannot share ES
+// modules (content script, service worker via importScripts, extension pages via <script>), so it
+// defines the globals STRINGS / t() / displayLabel().
+// NOT used for: developer console logs (they stay English so the docs can quote exact text), or
+// offscreen.js CANDIDATE_LABELS/NEUTRAL_LABEL (English hypothesis text the model is tuned on;
+// displayLabel() is the display-only layer for those).
 
 const UI_LANGUAGE_STORAGE_KEY = 'uiLanguage';
-const DEFAULT_UI_LANGUAGE = 'vi'; // matches this extension's original all-Vietnamese default, so an existing install that never saw the welcome flow (installed before this feature shipped) sees no behavior change.
+const DEFAULT_UI_LANGUAGE = 'vi'; // the original behavior; installs that predate the welcome flow are unchanged
 
-// Maps each internal, English, MODEL-FACING label to a STRINGS key —
-// kept separate from STRINGS itself so the classifier-facing text and
-// the user-facing display text can never accidentally be conflated.
+// Maps each internal English (model-facing) label to a STRINGS key, kept separate from STRINGS so
+// classifier text and display text are never conflated.
 const LABEL_DISPLAY_KEYS = {
   'an advertisement or promotion for online gambling': 'label_gambling_ad',
   'a social casino or free-coin casino-style game': 'label_social_casino'
@@ -38,6 +21,7 @@ const STRINGS = {
     label_gambling_ad: 'an advertisement or promotion for online gambling',
     label_social_casino: 'a social casino or free-coin casino-style game',
     badge_ad_flagged: 'gambling-related ad detected — this page itself may not be a gambling site — {score}%',
+    badge_canvas_game_flagged: 'social casino game detected — {score}%',
     badge_content_flagged: '{label} — {score}%',
     badge_borderline: 'borderline — top: {score}% ({label}, low confidence)',
     badge_clean: 'no risk detected — top: {score}%',
@@ -68,9 +52,12 @@ const STRINGS = {
     popup_exposure_empty: 'No pages flagged yet.',
     popup_exposure_flagged_stat: '{count} flagged',
     popup_exposure_ads_stat: '{count} removed',
-    popup_dismissed_heading: '🚫 Dismissed sites',
-    popup_dismissed_empty: "You haven't dismissed any sites.",
+    popup_dismissed_heading: '🚫 Dismissed',
+    popup_dismissed_empty: "You haven't dismissed anything.",
     popup_dismissed_undo: 'Show warnings again',
+    popup_dismissed_translation_row: 'On-device translation prompt',
+    popup_dismissed_translation_undo: 'Show again',
+    popup_panel_dismiss: 'Hide this — the detected languages may be wrong',
 
     welcome_done_heading: "You're all set!",
     welcome_done_body: 'Digital Risk Awareness is ready to go. This tab will close automatically.'
@@ -79,6 +66,7 @@ const STRINGS = {
     label_gambling_ad: 'quảng cáo hoặc khuyến mãi cờ bạc trực tuyến',
     label_social_casino: 'trò chơi casino xã hội hoặc casino đổi điểm miễn phí',
     badge_ad_flagged: 'Đã phát hiện quảng cáo liên quan đến cờ bạc — trang này có thể không phải là trang cờ bạc — {score}%',
+    badge_canvas_game_flagged: 'Đã phát hiện trò chơi casino xã hội trên trang này — {score}%',
     badge_content_flagged: '{label} — {score}%',
     badge_borderline: 'chưa rõ ràng — cao nhất: {score}% ({label}, độ tin cậy thấp)',
     badge_clean: 'không phát hiện rủi ro — cao nhất: {score}%',
@@ -109,9 +97,12 @@ const STRINGS = {
     popup_exposure_empty: 'Chưa có trang nào bị gắn cờ.',
     popup_exposure_flagged_stat: '{count} lần gắn cờ',
     popup_exposure_ads_stat: '{count} quảng cáo đã gỡ',
-    popup_dismissed_heading: '🚫 Trang đã bỏ qua',
-    popup_dismissed_empty: 'Bạn chưa bỏ qua trang nào.',
+    popup_dismissed_heading: '🚫 Đã bỏ qua',
+    popup_dismissed_empty: 'Bạn chưa bỏ qua mục nào.',
     popup_dismissed_undo: 'Hiện cảnh báo lại',
+    popup_dismissed_translation_row: 'Lời nhắc dịch trên thiết bị',
+    popup_dismissed_translation_undo: 'Hiện lại',
+    popup_panel_dismiss: 'Ẩn mục này — ngôn ngữ phát hiện được có thể sai',
 
     welcome_done_heading: 'Đã xong!',
     welcome_done_body: 'Digital Risk Awareness đã sẵn sàng. Tab này sẽ tự đóng.'

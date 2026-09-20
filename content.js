@@ -1,88 +1,50 @@
-// content.js — MVP shell: extract page text, ask the background worker to
-// classify it, show a small debug badge with the result. No risk-scoring
-// or intervention tiers yet. A lightweight, NO-SCORING per-origin/per-day
-// exposure LOG (P96) and a per-origin dismiss action (P97) were added
-// 2026-09-11 — see EXPOSURE_LOG_STORAGE_KEY/WHITELIST_STORAGE_KEY below
-// and improvements.txt root cause WW; every page is still judged in
-// isolation, nothing here is a validated risk score.
+// content.js — main content script. Top frame: extract text, classify it via the
+// background/offscreen worker, detect ad and canvas-game signals, render badges.
+// iframes: canvas-game detection only (runIframeCanvasGameOnly). See docs/architecture.txt.
 
-// Zero-shot NLI scores are unreliable on short, low-information strings
-// (e.g. a UI label like "Pre-Communicator" scored 0.83 on "gambling ad" —
-// see improvements.txt), so segments below this word count never reach the
-// classifier at all.
+// training/collector/extract.js slices this file between the EXTRACTION_CORE markers and
+// injects it into Playwright pages, so training data uses the production extraction code.
+// Keep the region DOM-only (no chrome.* at parse time) and keep extractAdSignals() and
+// extractCanvasGameSignals() inside it.
+// === EXTRACTION_CORE_START ===
+
+// Segments shorter than this never reach the classifier (short text scores unreliably).
 const MIN_SEGMENT_WORDS = 4;
-// P91 (root cause SS): some sites (service-worker-backed PWAs especially)
-// render an initial loading-placeholder shell and only mount their real
-// content well after `document_idle`/`load` — a real reported example
-// went from 0 to 4 root children ~536ms after `load`. main()'s one-shot
-// classify() call can catch nothing but the placeholder text ("chikari
-// didn't finish loading.") if it runs before that. watchForLateAds()'s
-// existing debounced rescan (already running for ad signals) also
-// re-extracts TEXT segments and reclassifies whenever they've changed
-// since the last classify attempt — capped at this many retries per
-// page/route so a page with continuously-changing text (a live ticker, a
-// countdown) can't turn this into an unbounded reclassify-every-500ms
-// loop for the observer's whole ~2-minute lifetime; late-boot content
-// realistically stabilizes within the first few retries.
+// Late-booting SPAs render a loading placeholder first, so the debounced rescan reclassifies
+// changed text — at most this many times per page/route, to bound live-ticker pages. (P91)
 const TEXT_RECLASSIFY_MAX_ATTEMPTS = 5;
-// Container elements whose text is UI chrome, not page content — nav
-// labels, buttons, footers — and shouldn't be classified either. TEXT
-// EXTRACTION ONLY — see AD_EXCLUDED_ANCESTOR_SELECTOR below for the
-// separate, more permissive selector used by ad-image detection.
+// UI chrome excluded from TEXT extraction. Ad detection uses the narrower selector below.
 const EXCLUDED_ANCESTOR_SELECTOR = 'nav, header, footer, button, aside, [role="button"]';
-// P66 (root cause GG): ad-image detection used to reuse the selector
-// above verbatim, silently excluding real ad placements wholesale —
-// sidebar (<aside>), header, and footer ad slots, or an ad wrapped in a
-// clickable <button>-like container, are all extremely common and were
-// being skipped regardless of how well the pattern-matching itself
-// worked. User's explicit choice: keep excluding real <nav> site
-// navigation (an ad detector has no business flagging a site's own menu
-// icons), but stop excluding aside/header/footer/button-wrapped content,
-// since that's exactly where legitimate ad placements commonly live.
-// [role="button"] folded in with the literal <button> tag it's the ARIA
-// equivalent of — same "clickable wrapper" category the user was
-// addressing, so no longer excluded here either.
-// P76: also excludes anything under an overlay hideOverlayElement() has
-// already hidden (marked via [data-risk-ext-hidden]) — since P76 hides
-// rather than deletes, a hidden overlay's contents would otherwise keep
-// re-qualifying as "found" on every subsequent scan (they're still
-// `.isConnected`, just invisible), spamming the console with repeat
-// "removed" log lines and redoing the same hide() call forever for up to
-// the 2-minute observer lifetime, for something already handled.
+// Ad detection excludes only <nav> (real ad slots often sit in aside/header/footer/button
+// wrappers, P66) and anything under an overlay already hidden by hideOverlayElement()
+// (data-risk-ext-hidden), which would otherwise re-qualify on every scan (P76).
 const AD_EXCLUDED_ANCESTOR_SELECTOR = 'nav, [data-risk-ext-hidden]';
 
-function isSubstantial(text) {
-  return text.split(/\s+/).filter(Boolean).length >= MIN_SEGMENT_WORDS;
+function wordCount(text) {
+  return text.split(/\s+/).filter(Boolean).length;
 }
+
+function isSubstantial(text) {
+  return wordCount(text) >= MIN_SEGMENT_WORDS;
+}
+
+// Section-sized chunks keep cross-sentence context for the classifier, but a chunk that is too
+// large dilutes a small gambling mention. Placeholder value, unvalidated. (P109)
+const MAX_CHUNK_WORDS = 300;
 
 function extractSegments() {
   const parts = [];
   const title = document.title && document.title.trim();
 
-  // Headings are short by nature, and zero-shot NLI scores on short text
-  // are unreliable regardless of topic — even a blatant gambling h1 gets a
-  // compressed, unreliable margin classified alone (see improvements.txt:
-  // "NEUTRAL_MARGIN doesn't cleanly separate short/title-style text").
-  // Rather than classify a heading by itself, pair it with the paragraph
-  // that immediately follows it (in document order, skipping excluded UI
-  // chrome) into one combined segment — it then gets the same clean,
-  // well-separated signal the paragraph gets on its own, plus the
-  // heading's own words as extra context. A heading with no immediately-
-  // following paragraph (e.g. followed by another heading, or nothing)
-  // still falls back to being classified alone, still word-count-gated.
+  // A heading is grouped with all following paragraphs (until the next heading) up to
+  // MAX_CHUNK_WORDS — headings alone score unreliably. A heading with no paragraph is classified
+  // alone if long enough.
   const contentEls = Array.from(document.querySelectorAll('h1, h2, h3, p')).filter(
     (el) => !el.closest(EXCLUDED_ANCESTOR_SELECTOR)
   );
   const consumed = new Set();
-  // document.title suffers the exact same short-text unreliability as a
-  // standalone heading (see improvements.txt P12) — instead of classifying
-  // it alone, fold it into whichever unit comes first in document order
-  // (a heading+paragraph pair becomes title+heading+paragraph; a lone
-  // paragraph becomes title+paragraph), the same way a heading folds into
-  // its following paragraph above. Chosen over the cheaper "title+heading
-  // only" variant because chaining all three gives the title the most
-  // grounding, which is the actual point of folding it in at all. Only the
-  // very first unit gets the title prepended.
+  // document.title is folded into the first unit in document order (title + heading + section),
+  // never classified alone. (P12)
   let titleUsed = !title;
   contentEls.forEach((el, i) => {
     if (consumed.has(i)) return;
@@ -91,11 +53,12 @@ function extractSegments() {
 
     let combined = text;
     if (el.tagName !== 'P') {
-      const next = contentEls[i + 1];
-      if (next && next.tagName === 'P') {
-        const nextText = next.innerText.trim();
-        combined = nextText ? `${text} ${nextText}` : text;
-        consumed.add(i + 1);
+      let j = i + 1;
+      while (j < contentEls.length && contentEls[j].tagName === 'P' && wordCount(combined) < MAX_CHUNK_WORDS) {
+        const nextText = contentEls[j].innerText.trim();
+        if (nextText) combined = `${combined} ${nextText}`;
+        consumed.add(j);
+        j++;
       }
     }
     if (!titleUsed) {
@@ -108,16 +71,8 @@ function extractSegments() {
   // Title existed but there were no headings/paragraphs to fold it into.
   if (!titleUsed && isSubstantial(title)) parts.push(title);
 
-  // Gambling ad banners are frequently pure images with no surrounding
-  // prose at all (improvements.txt P15) — alt/title text is the only
-  // thing extractSegments() has ever had access to for these. Runs
-  // unconditionally (not gated on sparseness like the fallback tiers
-  // below): a page can have plenty of good article text AND an
-  // ad-network-injected banner at the same time, and we still want the
-  // banner's alt text seen. Goes through the same isSubstantial() gate
-  // and the normal NLI pipeline afterward — most real ad alt/title text
-  // is only 1-3 words (see the dedicated pattern-match path in
-  // extractAdSignals() below, which doesn't need this gate at all).
+  // Image alt/title text: gambling banners are often pure images. Runs unconditionally. Most alt
+  // text is too short for this gate — hence the pattern-match path in extractAdSignals().
   Array.from(document.querySelectorAll('img'))
     .filter((el) => !el.closest(EXCLUDED_ANCESTOR_SELECTOR))
     .forEach((img) => {
@@ -127,25 +82,16 @@ function extractSegments() {
       if (isSubstantial(combined)) parts.push(combined);
     });
 
-  // Fallback tiers for sparse pages (h1-h3/p/title/img-alt above found
-  // next to nothing) — tried in order from most to least structured:
+  // Fallback tiers for sparse pages, most to least structured:
   if (parts.length <= 1 && document.body) {
-    // Leaf-text-node tier (improvements.txt P19): modern SPA UI (e.g.
-    // Facebook Instant Games' lobby/wheel/login screens) renders almost
-    // everything into <div>/<span> with no semantic heading or paragraph
-    // tags at all, so a page like that can produce zero h1-h3/p segments
-    // even though real, substantial text is sitting right in the DOM.
-    // Scoped to sparse pages only (this same gate) rather than running on
-    // every page — noise filtering is much harder without tag semantics
-    // doing the work, so this stays a fallback of last resort, not a
-    // always-on tier alongside h1-h3/p.
+    // Leaf-text tier: SPA UIs (e.g. Facebook Instant Games lobbies) put text in bare div/span.
+    // Sparse pages only — without tag semantics it is noisy. (P19)
     extractLeafTextSegments().forEach((t) => parts.push(t));
   }
-  if (parts.length <= 1 && document.body) {
-    // Last resort: split body text into rough sentence-sized chunks
-    // instead of sending it as one long blob. looksLikeCodeOrData() guard
-    // (defined below) added alongside the leaf-text tier's own — same
-    // root cause Q, and this fallback is innerText-based too.
+  // Runs only if the leaf tier found nothing (it returns merged chunks, so `<= 1` here would
+  // add near-duplicates). (P109)
+  if (parts.length === 0 && document.body) {
+    // Last resort: split body text into sentence-sized chunks.
     const bodyText = document.body.innerText || '';
     bodyText.split(/(?<=[.!?])\s+/).forEach((s) => {
       const t = s.trim();
@@ -155,32 +101,14 @@ function extractSegments() {
   return parts.slice(0, 20); // cap for MVP — keep per-page latency reasonable
 }
 
-// Elements that are purely inline formatting (not real structural
-// children) still count as "leaf" for extractLeafTextSegments() below —
-// e.g. a <div>bold <b>word</b> here</div> is one leaf of text, not a
-// container to skip over.
+// Inline formatting tags still count as leaf text.
 const INLINE_FORMATTING_TAGS = new Set([
   'B', 'I', 'EM', 'STRONG', 'SPAN', 'A', 'SMALL', 'MARK', 'U', 'BR', 'CODE'
 ]);
-// Tags that never carry real page prose, even though querySelectorAll('*')
-// happily returns them and (for SCRIPT/STYLE especially, which have no
-// element children) they'd otherwise look exactly like a valid "leaf" to
-// isLeafTextElement() below (improvements.txt root cause Q — a real bug:
-// a Next.js streaming-hydration <script>self.__next_f.push([1,"..."])
-// </script> payload got pulled in as a "segment" and sent through
-// translation + classification, hundreds of characters of raw
-// JSON/JS-as-text, on a page whose sparse semantic markup triggered this
-// fallback tier). SCRIPT/STYLE are `display: none` by default, which
-// normally keeps them out of .innerText on its own — but that default can
-// be overridden by a page's own CSS (a global reset, an aggressive
-// utility-framework "preflight," etc.), so this doesn't rely on that
-// alone; it excludes the tags outright.
+// Tags that never carry prose. Excluded outright: a page's CSS can un-hide SCRIPT/STYLE (a
+// Next.js hydration payload once leaked in as a segment — root cause Q).
 const NON_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'IFRAME']);
-// Hard cap on how many elements a single leaf-text scan will examine.
-// This tier's trigger condition (parts.length <= 1) means it's most
-// likely to fire on exactly the heaviest, most element-dense SPA pages —
-// the ones with the LEAST semantic markup — so without a cap this could
-// walk thousands of nodes on the pages where it's most likely to run.
+// Cap on elements examined by the leaf scan (it fires on the heaviest SPA pages).
 const LEAF_SCAN_ELEMENT_CAP = 4000;
 
 function isLeafTextElement(el) {
@@ -192,12 +120,8 @@ function isLeafTextElement(el) {
   return true;
 }
 
-// Second layer of defense against the same root cause Q leak: real page
-// prose has a low density of code/data-structural punctuation. A leaked
-// JS/JSON payload is dense with it. Catches the leak even if it somehow
-// reaches a genuinely visible, real element (a debug <pre> dump, a
-// mid-hydration rendering glitch) rather than only guarding against the
-// NON_TEXT_TAGS case above.
+// Code/JSON payloads are dense in structural punctuation; second guard against the root
+// cause Q leak.
 function looksLikeCodeOrData(text) {
   const structuralChars = (text.match(/[{}[\]\\";]/g) || []).length;
   return structuralChars / text.length > 0.05;
@@ -207,108 +131,66 @@ function extractLeafTextSegments() {
   const seen = new Set();
   const parts = [];
   const all = document.body.querySelectorAll('*');
+  // Merge consecutive leaves into one chunk (up to MAX_CHUNK_WORDS): adjacent short UI labels
+  // only make sense together. Coarse on purpose ("next qualifying leaf in scan order"). (P109)
+  let buffer = '';
+  const flush = () => {
+    const t = buffer.trim();
+    if (t && isSubstantial(t) && !looksLikeCodeOrData(t)) parts.push(t);
+    buffer = '';
+  };
   for (let i = 0; i < all.length && i < LEAF_SCAN_ELEMENT_CAP; i++) {
     if (parts.length >= 20) break;
     const el = all[i];
     if (el.closest(EXCLUDED_ANCESTOR_SELECTOR)) continue;
     if (!isLeafTextElement(el)) continue;
     const text = el.innerText && el.innerText.trim();
-    if (!text || !isSubstantial(text) || seen.has(text)) continue;
-    if (looksLikeCodeOrData(text)) continue;
+    if (!text || seen.has(text) || looksLikeCodeOrData(text)) continue;
     seen.add(text);
-    parts.push(text);
+    if (buffer && wordCount(`${buffer} ${text}`) > MAX_CHUNK_WORDS) flush();
+    buffer = buffer ? `${buffer} ${text}` : text;
   }
+  flush();
   return parts;
 }
 
-// Must match the neutral label hardcoded in offscreen.js's CANDIDATE_LABELS.
-// Excluded from "top gambling label" bookkeeping below; also used, via its
-// own independently-scored value (multi_label: true), as the explicit
-// "did this actually beat neutral" gate — see NEUTRAL_MARGIN.
+// Must match the neutral label in offscreen.js CANDIDATE_LABELS.
 const NEUTRAL_LABEL = 'general content unrelated to gambling or casino games';
-// Must match CANDIDATE_LABELS[0] in offscreen.js — used by
-// extractAdSignals() below (improvements.txt P16) to label its own
-// non-NLI, pattern-matched detections shown via decideAdFlag() (P73).
+// Must match CANDIDATE_LABELS[0] in offscreen.js. Also the label of pattern-matched ad signals.
 const GAMBLING_AD_LABEL = 'an advertisement or promotion for online gambling';
-// Placeholder, not tuned against a real labeled test set — see
-// improvements.txt. Calibrated for multi_label: true's independent
-// sigmoid(entailment vs. contradiction) scores (the scale that produced
-// the original 0.83/0.72 bug report), not for softmax-across-labels scores.
+// Must match CANDIDATE_LABELS[1]. Label of canvas-game signals — deliberately not the ad
+// label: a canvas game is the gambling content itself, and the ad badge wording ("this page
+// itself may not be a gambling site") would be wrong.
+const SOCIAL_CASINO_LABEL = 'a social casino or free-coin casino-style game';
+// Placeholder thresholds, untuned; calibrated for multi_label:true independent sigmoid scores.
 const FLAG_THRESHOLD = 0.75;
-// A single segment scoring at least this high can flag the page on its
-// own; anything below it needs corroboration (see decideFlag below).
+// A single segment at or above this can flag the page alone; below it needs corroboration.
 const HIGH_CONFIDENCE_THRESHOLD = 0.85;
-// A gambling label's score must beat this segment's own NEUTRAL_LABEL
-// score by at least this much to qualify on model confidence ALONE
-// (segmentQualifies() path (a) below). Restores, explicitly, the "must
-// beat neutral" check that multi_label: false was supposed to give us for
-// free via softmax — that backfired (see improvements.txt), so this does
-// it directly against neutral's own independently-scored value instead.
-// It's unconditional on THAT path, but see path (b): a keyword match is
-// independent evidence NEUTRAL_MARGIN can't see, so it bypasses this
-// entirely rather than being blocked by it (improvements.txt P8) — e.g.
-// "Lucky Coins - Free Social Casino Game ... win free coins!" scored
-// social: 0.881, ad: 0.868, neutral: 0.787 (margin only 0.094, below this
-// threshold) despite clearing HIGH_CONFIDENCE_THRESHOLD outright and
-// containing "casino" — path (a) alone rendered that "no risk detected —
-// top: 88%", which is the false negative path (b) exists to close.
+// A gambling label must beat the segment's own neutral score by this margin to qualify on
+// confidence alone (path a of segmentQualifies). A keyword match bypasses it (path b, P8):
+// "Lucky Coins - Free Social Casino Game" scored social .881 vs neutral .787.
 const NEUTRAL_MARGIN = 0.15;
-// Lexical co-signal, used two ways in segmentQualifies() below: as a
-// required corroborator for scores between FLAG_THRESHOLD and
-// HIGH_CONFIDENCE_THRESHOLD (a high-but-not-extreme score on
-// surface-level-unrelated text isn't enough by itself), and as a
-// NEUTRAL_MARGIN bypass for scores that already clear FLAG_THRESHOLD (see
-// NEUTRAL_MARGIN's comment and P8). "odds" and "vip rewards" were dropped
-// (see improvements.txt P14a): both have common non-gambling uses (odds
-// in the sense of "likelihood," VIP-rewards loyalty programs unrelated to
-// gambling), and the model is prone to scoring ordinary
-// promotional/feature-list copy surprisingly high on "gambling ad" by
-// tone alone (root cause D) — this keyword list is the only thing
-// standing between that and a false positive, so it shouldn't contain
-// words that benign promotional copy can trip incidentally.
-// "gambling"/"gamble" added (improvements.txt root cause R / P41): a real
-// gambling-lobby page ("Spinning jars, gambling, playing cards every
-// day...") wasn't flagged, and the missing word was the literal word
-// "gambling" itself — unlike "odds"/"vip rewards" (P14a), neither word
-// has a common non-gambling everyday use, so this doesn't reopen root
-// cause D's dual-use concern.
+// Lexical co-signal: corroborates scores between FLAG_THRESHOLD and HIGH_CONFIDENCE_THRESHOLD
+// and bypasses NEUTRAL_MARGIN. Excludes words with everyday non-gambling uses ("odds", "vip
+// rewards", P14a) because promotional copy already scores high on tone alone (root cause D).
+// "gambling"/"gamble" were added after a real lobby page was missed (P41).
 const GAMBLING_KEYWORDS =
   /\b(bet|betting|casino|slots?|jackpot|wager|free spins?|deposit bonus|poker|roulette|blackjack|sportsbook|no deposit|gambling|gamble)\b/i;
 
 // ---------- exposure log (P96) & per-origin dismiss (P97) ----------
-// Both new, both 2026-09-11 — see improvements.txt root cause WW. Content
-// scripts have direct chrome.storage.local access (the "storage"
-// permission is already declared in manifest.json for uiLanguage/
-// translation-pending bookkeeping), so these don't need to relay through
-// background.js the way offscreen.js's storage writes do (offscreen
-// documents specifically lack that API — see offscreen.js's own comment).
 
-// P96: a lightweight, NO-SCORING exposure log — per-origin, per-day counts
-// of pages flagged and ads removed. Deliberately not a "risk score": root
-// causes F/TT already establish there's no validated model to score
-// against yet, so this only ever counts what already happened, same as a
-// browser history entry. popup.js reads this to show the user something
-// close to actual "awareness" over time, which this extension otherwise
-// never persists (every page judged in isolation — see this file's
-// top-of-file comment).
+// Per-origin, per-day counts of flagged pages and removed ads. Counts only, no risk score.
+// Read by popup.js.
 const EXPOSURE_LOG_STORAGE_KEY = 'exposureLog'; // must match popup.js's constant of the same name
-// Accepted, unvalidated placeholder (same convention as this file's other
-// thresholds) — just keeps chrome.storage.local from growing unbounded
-// over a long-lived install; not derived from the extension's actual
-// storage quota.
+// Bounds storage growth; placeholder.
 const EXPOSURE_LOG_RETENTION_DAYS = 30;
 
 function todayDateKey() {
   return new Date().toISOString().slice(0, 10); // YYYY-MM-DD, UTC
 }
 
-// Best-effort, not a ledger: concurrent tabs open on the same origin can
-// race this read-then-write (chrome.storage.local has no atomic
-// increment), so a rare undercount is an accepted trade-off for staying a
-// simple counter rather than building real cross-tab synchronization for
-// a feature that's explicitly not meant to be precise (see P96's comment
-// above). Prunes entries older than EXPOSURE_LOG_RETENTION_DAYS for
-// whichever origin is written, each time it's written.
+// Best-effort: concurrent tabs can race this read-modify-write (rare undercount accepted).
+// Prunes the written origin's entries older than the retention window.
 function recordExposure(kind, count) {
   if (!count) return;
   const hostname = location.hostname;
@@ -328,21 +210,10 @@ function recordExposure(kind, count) {
   });
 }
 
-// P97: a per-origin dismiss/whitelist action reachable from the badge
-// itself (renderBadges() below) — the first user-facing recourse for a
-// false positive (e.g. root cause Y's movie-poster-grid case, an AD-
-// detection false positive, or a future root-cause-TT text one). A
-// dismissed origin is checked at the very top of main(), BEFORE runMain()
-// (below) is even called — and skips EVERYTHING (ad scanning/removal AND text
-// classification), not just the text badge: the motivating case (root
-// cause Y) was specifically an AD-removal false positive, so suppressing
-// only the text path would not have actually fixed it. Deliberately no
-// "are you sure" confirmation and no auto-expiry — the smallest possible
-// settings surface (per improvements.txt P97), with undo handled entirely
-// in popup.html's "Dismissed sites" list instead of anything more here.
-// Already-removed elements from BEFORE a dismiss click stay removed
-// (P49's deletion is irreversible, unchanged) — dismissing only prevents
-// FUTURE action, starting with this tab's next load.
+// Per-origin dismiss, reachable from the badge. main() checks it before runMain() and skips
+// ALL scanning, not just text — the motivating false positive was ad removal (root cause Y).
+// No confirmation, no expiry; undo is in the popup's Dismissed list. Ads already removed
+// stay removed.
 const WHITELIST_STORAGE_KEY = 'whitelistedOrigins'; // must match popup.js's constant of the same name
 
 function dismissCurrentOrigin() {
@@ -359,75 +230,22 @@ function dismissCurrentOrigin() {
   });
 }
 
-// P13a's original "lower-confidence translation path" tracking
-// (LOW_CONFIDENCE_TRANSLATION_PATHS, keyed on 'local'/'original' result
-// paths) was removed along with the local fallback model itself
-// (improvements.txt root cause O): offscreen.js no longer ever classifies
-// a segment via a worse translator or untranslated original text — it
-// either translates via the built-in API cleanly or skips the segment
-// entirely and reports it in response.untranslatableCount (see main()'s
-// use of it below, and offscreen.js's translateIfNeeded()). There is no
-// more "classified, but with a worse translation" state to flag; there is
-// only "classified normally" or "not classified at all."
 
-// Root cause G/K/U (improvements.txt): gambling ad banners are frequently
-// pure images (or iframe/div-based ad-network creatives) whose alt/title
-// text is only 1-3 words ("net88 popup ads," "rikvip") — too short/brandy
-// for the NLI classifier or MIN_SEGMENT_WORDS to ever have a fair shot at
-// (see extractSegments()'s P15 comment). extractAdSignals() below is a
-// completely separate, non-NLI detection path for exactly this case: a
-// brand-name-with-digit-suffix pattern (68/88/89/99-style numbers are a
-// common naming convention for Vietnamese online-betting brands
-// specifically), or a "vip"/"win"/"bet" brand-name component, matched
-// against alt+title+src+id+class. "win"/"bet" and the generalized 2-3
-// digit suffix (P45) are a deliberately looser addition than the
-// original vip/8/9-only version — "win"/"bet" are more common in
-// legitimate short names than "vip" was, and a generic digit suffix
-// reopens the "iphone15"/"office365" false-positive risk this pattern
-// originally avoided — accepted specifically because P46 below tightens
-// the required corroboration back up for exactly this hosting pattern.
+// Ad banners are often pure images/iframes with 1-3-word alt text ("net88 popup ads"), too
+// short for the classifier. extractAdSignals() is a separate non-NLI path: brand + suffix
+// (68/88/99-style digits, vip/win/bet) matched over alt+title+src+id+class. Loose on purpose
+// (P45); the corroboration requirements below tighten it back.
 const AD_BRAND_PATTERN = /\b[a-z]{2,10}(vip|win|bet|8{1,2}|9{1,2}|\d{2,3})\b/i;
-// P68 (root cause GG follow-up): a real reported ad's brand name lived
-// entirely in its wrapping <a>'s href, glued directly onto more text
-// with no separator ("uk88chinhhang.com" — "uk88" immediately followed
-// by more letters, not a space or punctuation). \b treats letters AND
-// digits as the same "word" character class, so AD_BRAND_PATTERN's
-// TRAILING \b silently fails whenever a real brand+suffix token is
-// followed directly by more word characters instead of a real boundary
-// — this is very plausibly a deliberate evasion pattern (appending
-// descriptive filler text right after the brand token specifically
-// defeats naive \b-based matching), not a coincidence, and domain names
-// are exactly where that kind of glued-on padding is easy to add. Only
-// relaxed for a wrapping anchor's HOSTNAME specifically (see
-// evaluateAdCandidate() below) — a hostname label is one continuous
-// token by nature, unlike flowing text elsewhere in the haystack (alt
-// text, class names), where dropping the trailing boundary would cause
-// real false positives (e.g. "the reviews are better" matching
-// "review"+"bet").
+// Hostname variant without the trailing \b: a real ad's brand was glued to more letters in its
+// <a> href ("uk88chinhhang.com"), which \b silently fails (likely deliberate evasion). Used
+// for a wrapping anchor's hostname only; in flowing text it would false-positive ("reviews"
+// -> review+bet). (P68)
 const AD_BRAND_PATTERN_HOSTNAME_PREFIX = /\b[a-z]{2,10}(vip|win|bet|8{1,2}|9{1,2}|\d{2,3})/i;
-// Ad-creative file/path naming conventions — independent corroboration
-// for the brand pattern above, since that pattern alone is broad enough
-// to false-positive on legitimate product names ("web3," "iphone15,"
-// "office365"). Both are required together (see extractAdSignals())
-// before a match is trusted on its own, the same two-independent-signals
-// principle GAMBLING_KEYWORDS + NEUTRAL_MARGIN already use elsewhere
-// (see segmentQualifies()'s P8 comment).
+// Ad-creative path naming. Must accompany the brand pattern, which alone matches "web3",
+// "iphone15", "office365".
 const AD_PATH_PATTERN = /(\/ads\/|banner|popup|-cta-\d*\.|promo)/i;
-// P46 (root cause U): image-hosting/proxy CDN domains seen used to serve
-// gambling-brand ad creatives specifically to dodge domain/path-based ad
-// detection — real examples all used lh3.googleusercontent.com (a
-// generic Google Photos/Blogger image-proxy domain, NOT an ad network;
-// legitimately used constantly for benign embeds) with no file extension
-// at all, just a `=sNNN` size parameter, which defeated both
-// AD_PATH_PATTERN and the old mandatory-extension dimension check (P17)
-// at once. Deliberately a short, evidence-based list, not a general "any
-// image CDN is suspicious" rule — only ever used as corroboration
-// alongside AD_BRAND_PATTERN (see extractAdSignals()), never alone.
-// P51 (root cause X): was a Set containing only the literal string
-// 'lh3.googleusercontent.com' — missed a real reported ad served from
-// lh6.googleusercontent.com. Google shards this image-proxy CDN across
-// several numbered subdomains (lh1-lh6+), so match the whole family via
-// regex instead of hardcoding one instance of it.
+// Image-proxy CDNs seen hosting gambling creatives (lh1-lh6.googleusercontent.com, no file
+// extension). Short, evidence-based list; corroboration only, never alone. (P46, P51)
 const SUSPICIOUS_IMAGE_CDN_HOST_PATTERN = /^lh\d+\.googleusercontent\.com$/i;
 function hasSuspiciousImageCdnHost(src) {
   try {
@@ -436,52 +254,23 @@ function hasSuspiciousImageCdnHost(src) {
     return false;
   }
 }
-// Generic, non-gambling-specific ad-network vocabulary (improvements.txt
-// P29/root cause K) — much broader/more standardized than the two
-// gambling-specific patterns above, but for exactly that reason must
-// NEVER be enough to flag gambling on its own (most ads aren't gambling
-// ads; flagging on ad-density alone would flag every ad-supported site
-// regardless of content). Used only as corroboration in extractAdSignals()
-// below, filling the same "never alone" role AD_MATCH_CONFIDENCE's
-// dimension check already had (P17) — and for visibility into how many
-// ad slots a page actually has, independent of whether any qualify.
+// Generic ad-network vocabulary. Corroboration/visibility only — never flags alone, since most
+// ads are not gambling. (P29)
 const GENERIC_AD_MARKERS =
   /(adsbygoogle|doubleclick\.net|googlesyndication\.com|taboola\.com|outbrain\.com|adnxs\.com|criteo\.com|\bad-?container\b|\bad-?slot\b|\bsponsored\b)/i;
-// Hard cap on how many <div>/<ins> elements extractAdSignals() will
-// class/id-test against GENERIC_AD_MARKERS — unlike <img>/<iframe> (which
-// are the actual detection targets and naturally bounded in count),
-// div/ins are scanned only to find ad-slot CONTAINERS among what could be
-// thousands of ordinary divs on a complex page.
+// Cap on <div>/<ins> elements tested for ad-slot markers.
 const AD_SLOT_SCAN_ELEMENT_CAP = 3000;
-// Same rationale as AD_SLOT_SCAN_ELEMENT_CAP, applied to
-// findBareOverlayAdAnchors()' full-document <a href> scan (P74) — bounds
-// worst-case cost on a link-heavy page.
+// Same cap for the bare-anchor scan (P74).
 const BARE_ANCHOR_SCAN_ELEMENT_CAP = 3000;
-// Confidence assigned to a qualifying ad match — not a model score
-// (there's no NLI involved in this path at all), just a fixed value
-// comfortably above HIGH_CONFIDENCE_THRESHOLD so a single ad signal
-// already qualifies decideAdFlag() (P73) on its own, same as a real
-// high-confidence classifier result would for decideTextFlag().
+// Fixed confidence of a pattern-matched ad (no NLI); above HIGH_CONFIDENCE_THRESHOLD so one
+// signal qualifies.
 const AD_MATCH_CONFIDENCE = 0.9;
 
-// Weak, corroborating-only signal (improvements.txt P17): standard IAB
-// ad-banner pixel shapes (wide-and-short banners, or roughly-square
-// promo/popup creatives). Too weak alone — ordinary site images
-// legitimately use these shapes too — so this can only ever substitute
-// for ONE of AD_BRAND_PATTERN / AD_PATH_PATTERN in extractAdSignals()
-// below, never stand in for both. Works for <iframe> too (ad iframes
-// commonly carry literal width/height attributes, e.g. width="300"
-// height="250"), not just <img>. The .gif/.webp extension check (P47,
-// root cause U) is now a bonus signal, not a hard requirement — real
-// examples served via a CDN proxy (see SUSPICIOUS_IMAGE_CDN_HOST_PATTERN above)
-// carry banner-shaped width/height attributes but no file extension at
-// all (a `=sNNN` size parameter instead), which made this check
-// impossible to ever pass for that whole hosting pattern.
+// Weak corroborator (P17): IAB banner shapes (wide, or ~square 150-500px). Alone too weak; it
+// substitutes for one of brand/path, never both. Works for iframes. The .gif/.webp check is a
+// bonus, not required (CDN-proxied ads have no extension, P47).
 function looksLikeAdBannerCreative(el) {
-  // P50 (root cause X): Number() requires the WHOLE string to be numeric,
-  // so a real reported ad with width="300px" height="250px" returned NaN
-  // and silently failed this check. parseInt() stops at the first
-  // non-digit character, so both plain "300" and "300px" parse correctly.
+  // parseInt, not Number: width="300px" must parse. (P50)
   const w = parseInt(el.getAttribute('width'), 10);
   const h = parseInt(el.getAttribute('height'), 10);
   if (!w || !h) return false;
@@ -491,14 +280,9 @@ function looksLikeAdBannerCreative(el) {
   return isWideBanner || isSquarePromo;
 }
 
-// improvements.txt P28: many ad networks (Google AdSense/DoubleClick,
-// Taboola, Outbrain, most programmatic exchanges) render the actual
-// creative inside a cross-origin <iframe> this script can never see the
-// CONTENTS of — but the iframe's own src (domain/path) and its wrapping
-// container (often <div>/<ins class="adsbygoogle">) are still visible in
-// the parent DOM. extractAdSignals() below scans <img>/<iframe> directly
-// (naturally bounded in count) plus any <div>/<ins> that already looks
-// like an ad slot by class/id (bounded by AD_SLOT_SCAN_ELEMENT_CAP).
+// Many ad networks render the creative inside a cross-origin iframe whose contents we cannot
+// see, but the iframe src and its wrapper (div/ins.adsbygoogle) are visible. extractAdSignals()
+// scans img/iframe directly plus div/ins that look like ad slots by class/id. (P28)
 function findAdSlotContainers() {
   const all = document.querySelectorAll('div, ins');
   const containers = [];
@@ -512,30 +296,12 @@ function findAdSlotContainers() {
   return containers;
 }
 
-// P48 (root cause V): the user's own idea — "spot one gambling ad, treat
-// the rest of the ads in the page as gambling ads too... normal websites
-// won't have a single gambling ad in the first place." Scoped to "the
-// whole container," per the user's explicit choice over a stricter
-// same-immediate-parent scope: for each candidate element, walk up its
-// ancestors looking for the nearest one whose subtree also contains
-// ANOTHER candidate element — that shared ancestor is treated as the ad
-// block's container. Capped at CONTAINER_SEARCH_MAX_DEPTH so this can't
-// degrade into "the whole page is one container" on deeply-nested
-// markup, which would make a single false match cascade far too broadly.
-// P53 (root cause Y): a real false positive — two unrelated anime movie
-// poster images got swept in and deleted — traced to this walking far
-// enough up the DOM to land on a shared ancestor (e.g. a whole content
-// grid or page section) that happened to also contain a real ad
-// elsewhere in the same section. Reduced from 6 to 3: still enough to
-// find an immediate ad-block wrapper, but no longer able to reach all
-// the way up to a container broad enough to hold unrelated content too.
+// Cluster inference (P48): one qualifying ad implies the other candidates in its container are
+// ads too ("normal sites won't have a single gambling ad"). The container is the nearest ancestor
+// holding another candidate, searched at most this deep — deeper landed on whole content grids and
+// deleted unrelated movie posters (P53, root cause Y).
 const CONTAINER_SEARCH_MAX_DEPTH = 3;
-// P52 (root cause Y): complementary to the depth cut above — even a
-// close-in container can still hold a large number of unrelated
-// candidates (a dense content grid, say). If a candidate container has
-// more total candidate elements than a real ad block plausibly would,
-// treat it as "too big to be one ad block" and skip cluster inference
-// for it entirely, rather than sweeping every candidate under it in.
+// Also skip containers holding more candidates than a real ad block plausibly would. (P52)
 const CONTAINER_MAX_CANDIDATES = 15;
 
 function findContainer(el, allCandidates) {
@@ -553,28 +319,10 @@ function findContainer(el, allCandidates) {
   return null; // no sibling candidate found within range — not part of a shared block
 }
 
-// P69 (root cause HH): a real reported example wraps its ad creative in
-// a dedicated full-viewport popup overlay (inline
-// position:fixed;width:100vw;height:100vh, a dimmed backdrop, its own ×
-// close button) — deleting just the <img>/<a> creative inside leaves
-// this overlay sitting empty but still fully blocking the page (dimmed
-// backdrop, trapping clicks), since the overlay itself never carried any
-// ad SIGNAL of its own to qualify on its own merits. Deliberately narrow:
-// only this SPECIFIC combination (fixed positioning AND both dimensions
-// pinned to the full viewport) counts, checked via the element's OWN
-// inline style only (not getComputedStyle, which could also pick up
-// page-wide CSS for unrelated reasons) — legitimate page content
-// essentially never needs a fixed element covering the ENTIRE viewport
-// at once, unlike weaker signals (a high z-index alone, or "modal"/
-// "popup" in a class name) that could too easily match real site UI.
-// Residual risk, explicitly accepted rather than solved: a
-// false-positive-qualifying ad signal that happens to sit inside a
-// LEGITIMATE full-viewport overlay (a cookie-consent banner, an age
-// gate, a real lightbox) would now take that whole overlay with it,
-// not just the miscategorized element — a larger blast radius than
-// before, though bounded by how rare this exact style combination is on
-// genuine site UI, and by the ad qualification logic upstream already
-// requiring independent corroborating signals in the first place.
+// Full-viewport popup overlays (P69, root cause HH): removing only the creative leaves an empty
+// dimmed overlay still blocking the page. Narrow test — fixed position + both dimensions full
+// viewport, INLINE style only. Accepted residual risk: a false-positive ad inside a legitimate
+// full-viewport overlay (cookie banner, age gate, lightbox) takes the whole overlay with it.
 const OVERLAY_SEARCH_MAX_DEPTH = 6;
 function looksLikeFullViewportOverlay(el) {
   const style = el.style;
@@ -594,33 +342,10 @@ function findEnclosingOverlay(el) {
   return null;
 }
 
-// P74 (root cause LL): a real reported popup used Tailwind utility
-// CLASSES (`fixed inset-0`) for its full-viewport backdrop, not inline
-// style — invisible to looksLikeFullViewportOverlay() above, which reads
-// inline style ONLY (deliberately, per its own comment: that check walks
-// up from an ALREADY-qualifying ad element with no other corroboration,
-// so it avoids getComputedStyle to limit false positives from unrelated
-// page-wide CSS). findBareOverlayAdAnchors() below is different: it only
-// ever reaches this point via an anchor that ALREADY independently
-// qualifies on its own href/rel signals, so accepting a computed-style
-// match here carries much less false-positive risk.
-//
-// P75 (root cause LL follow-up): the FIRST version of this check used
-// ONLY getBoundingClientRect() — a real follow-up report showed the same
-// popup's overlay STILL wasn't removed, with the log confirming its
-// bare <a> WAS found and deleted, but with no "full-viewport overlay"
-// wording — findEnclosingOverlayLoose() had returned null. Root cause:
-// getBoundingClientRect() reports the element's CURRENT PAINTED/
-// TRANSFORMED bounds, not its layout box — a popup shown via a CSS
-// enter transition (opacity/scale, extremely common for these) can be
-// scanned mid-animation, when its rendered size is genuinely smaller
-// than the viewport even though `inset:0` already pins its LAYOUT box
-// to the full viewport. Fixed by checking computed top/right/bottom/left
-// (all resolving to 0, i.e. `inset: 0`) FIRST — a transform/scale
-// transition does not change these box-model values at all, only how
-// the box is painted — falling back to explicit 100vw/100% width/height,
-// and only then to getBoundingClientRect() as a last resort for
-// positioning techniques neither of the above would catch.
+// Loose overlay check, used only for anchors that already qualify on their own signals (P74,
+// P75): accepts computed style (Tailwind `fixed inset-0` has no inline style). Checks computed
+// insets first — getBoundingClientRect() is the painted size and under-reports mid enter-transition
+// (P75) — then explicit 100vw/100%, then the rect.
 function looksLikeFullViewportOverlayComputed(el) {
   const style = getComputedStyle(el);
   if (style.position !== 'fixed') return false;
@@ -647,23 +372,10 @@ function findEnclosingOverlayLoose(el) {
   return null;
 }
 
-// P74 (root cause LL): a real reported ad had NO <img>/<iframe> at all —
-// just a bare, empty <a target="_blank" rel="sponsored" href="https://
-// yo88chinhhang.com/reposecx-popup"></a> filling a full-viewport overlay,
-// with a "close ad" button as its only sibling content. extractAdSignals()
-// only ever scans img/iframe/ad-slot-div candidates, so a click-trap
-// anchor with no image creative was invisible to it entirely — and since
-// nothing was ever REMOVED for this popup, P69's overlay walk-up (which
-// only ever runs FROM an already-removed element) never got a starting
-// point either. Requires the anchor to be structurally bare (no children,
-// no text — a normal in-content sponsored link has visible content, this
-// pattern doesn't) AND to carry at least two independent ad signals on
-// its own href/rel, the same "never alone" philosophy evaluateAdCandidate()
-// already applies to images: a gambling-style brand token in the linked
-// hostname (AD_BRAND_PATTERN_HOSTNAME_PREFIX — no trailing \b, same
-// reasoning as P68) plus either an ad-path marker (AD_PATH_PATTERN) or an
-// explicit rel="sponsored" (the standard, unambiguous "this is a paid
-// link" marker Google's own guidelines call for).
+// Bare click-trap anchors (P74, root cause LL): an empty <a target=_blank rel=sponsored> filling a
+// full-viewport overlay has no img/iframe, so the candidate scan never saw it. Requires a
+// structurally bare anchor plus two independent signals: a brand token in the linked hostname (no
+// trailing \b) and either an ad path or rel=sponsored.
 function findBareOverlayAdAnchors() {
   const anchors = document.querySelectorAll('a[href]');
   const found = [];
@@ -698,12 +410,7 @@ function findBareOverlayAdAnchors() {
   return found;
 }
 
-// P75: removeAdElements()'s log used to assume every removed element was
-// image-like (alt/src) — true for the original <img>/<iframe>/ad-slot
-// candidates, but not for P74's bare <a> click-traps, which have neither
-// attribute and always logged as a blank, uninformative `<a> alt=""
-// src=""`. Describes each tag type by whichever attributes actually
-// identify it.
+// Describes a removed element by the attributes that identify its tag (anchors have no alt/src). (P75)
 function describeRemovedElement(el) {
   const tag = el.tagName.toLowerCase();
   if (tag === 'a') {
@@ -712,49 +419,12 @@ function describeRemovedElement(el) {
   return `<${tag}> alt="${(el.getAttribute('alt') || '').trim()}" src="${(el.getAttribute('src') || '').slice(0, 80)}"`;
 }
 
-// P76 (root cause MM): removing a whole ANCESTOR SUBTREE (an overlay —
-// backdrop + nested divs + a close button, sometimes more) via .remove()
-// is a categorically bigger risk than removing one small leaf ad element.
-// A real report on a Next.js-built film site showed the SITE'S OWN bundle
-// throwing uncaught "insertBefore"/"removeChild" NotFoundError, and the
-// whole page going black, right after an overlay was removed. React (and
-// most SPA frameworks) keep their OWN virtual-DOM tree in sync with the
-// real DOM; deleting a node they still hold a reference to doesn't error
-// at the point of removal (our .remove() call succeeds fine) — it
-// corrupts the FRAMEWORK's bookkeeping, so the NEXT time it tries to
-// reconcile that part of the tree (a state update, a timer, anything),
-// its own native insertBefore/removeChild calls fail because the node
-// they expect is simply gone. A single leaf element (an <img>, an
-// <iframe>, a bare anchor) has been removed this way across many rounds
-// with no such failure ever reported — but an entire popup subtree,
-// plausibly wired into the framework's own event handlers/state/refs, is
-// a different risk category. So: HIDE the overlay (display:none — same
-// visual/functional result, page no longer blocked, nothing to click)
-// instead of physically detaching it. The framework still finds every
-// node exactly where it left it, just invisible, so its reconciler never
-// discovers anything missing. Leaf elements (no overlay found) are
-// unaffected — still deleted outright, matching P49's original design
-// intent (the user's explicit choice for THAT case), since only the
-// large-subtree-removal path has ever been implicated in this failure.
-// P79 (root cause MM follow-up 2): a real report showed a hidden overlay
-// resurfacing — the ONLY property that reverted was `display` (it came
-// back as `display: flex`); `pointer-events: none !important`, set in
-// the SAME call, was still intact. That split is the tell: the site's
-// own popup-timer script (the div carried `time-click-close`/
-// `time-click-image-to-hide` attributes, i.e. it manages its own show/
-// hide timing) did a plain `el.style.display = 'flex'` later. `!important`
-// on an INLINE style only wins a cascade fight against a DIFFERENT,
-// lower-priority rule — it does nothing to stop the exact same property
-// being reassigned outright in the exact same inline declaration; there's
-// no "cascade" within one declaration block, just an overwrite. The fix
-// is a real cascade-level defense: an injected STYLESHEET rule with
-// !important. Per the CSS cascade, ANY !important author declaration
-// (inline or stylesheet) outranks ANY non-important one — so a
-// stylesheet rule targeting [data-risk-ext-hidden] with !important beats
-// the site's later non-important inline `display: flex` regardless of
-// write order, something the inline-only approach structurally could not
-// do. Injected once (ensureHideStyleInjected(), idempotent) rather than
-// per element.
+// Overlays are HIDDEN, not deleted (P76/P79, root cause MM). Deleting a subtree a framework
+// (React/Next.js) still references corrupts its virtual-DOM bookkeeping and crashed a real site;
+// hiding looks the same to the user. The hide uses an injected stylesheet rule with !important
+// plus inline styles: a site's popup-timer script later reset inline `display`, and a stylesheet
+// !important beats a non-important inline write regardless of order. Leaf ad elements are still
+// deleted outright.
 const HIDE_STYLE_ELEMENT_ID = '__risk_ext_hide_style';
 function ensureHideStyleInjected() {
   if (document.getElementById(HIDE_STYLE_ELEMENT_ID)) return;
@@ -769,56 +439,23 @@ function hideOverlayElement(el) {
   ensureHideStyleInjected();
   el.style.setProperty('display', 'none', 'important');
   el.style.setProperty('pointer-events', 'none', 'important');
-  // Marks this subtree as already-handled — see AD_EXCLUDED_ANCESTOR_
-  // SELECTOR's own comment: without this, a hidden-but-still-connected
-  // overlay's contents would keep re-qualifying as "found" on every
-  // later scan for as long as the page's MutationObserver keeps running.
-  // Also the selector the injected stylesheet rule above targets, so
-  // setting it is what actually activates the robust, cascade-level hide
-  // — the inline setProperty() calls above are now a fast first line of
-  // defense, not the only one.
+  // Marks the subtree as handled: keeps it out of later scans (AD_EXCLUDED_ANCESTOR_SELECTOR) and
+  // activates the stylesheet rule above.
   el.setAttribute('data-risk-ext-hidden', '1');
 }
 
-// improvements.txt P49 (root cause W): qualifying ad elements are deleted
-// outright (the user's explicit choice over a placeholder) — this is the
-// ONLY DOM-mutating behavior in the whole extension; every other
-// detection path only reports (badge/console), never touches page
-// content. Scoped strictly to elements extractAdSignals() itself
-// identified (direct pattern matches and P48 cluster-inferred siblings)
-// — text-flagged segments from the NLI classifier are never touched.
-// P76: the overlay branch below hides rather than deletes — see
-// hideOverlayElement()'s own comment for why.
+// Ad removal (P49) is the ONLY DOM-mutating behavior in the extension; everything else only
+// reports. Scoped to elements extractAdSignals() itself identified (direct matches and
+// cluster-inferred siblings) — text-classifier flags never touch the page.
 function removeAdElements(elements) {
   const removed = [];
   for (const el of elements) {
     if (!el.isConnected) continue;
-    // P69: act on the enclosing full-viewport overlay INSTEAD of just
-    // the inner element when one is found — hiding (P76) or removing the
-    // overlay already takes the original element with it visually/
-    // structurally (it's a descendant), so there's no separate step
-    // needed for el itself. If two qualifying elements share the same
-    // overlay, the second one's `el.isConnected` check above still
-    // returns true (P76 no longer detaches the subtree — it's still
-    // "connected", just hidden), so it would be found and hidden again
-    // here — harmless, hideOverlayElement() is idempotent.
-    //
-    // P77 (root cause MM follow-up): the crash P76 was meant to fix
-    // STILL happened afterward — traced to a gap in P76 itself, not a
-    // failure of the hide approach. findBareOverlayAdAnchors() (P74/P75)
-    // can already resolve ITS OWN target to the overlay div itself (not
-    // just the triggering anchor) when its computed-style check
-    // succeeds — so by the time such an overlay reaches THIS loop, `el`
-    // IS the overlay, not merely a descendant of one. The
-    // ancestor-only findEnclosingOverlay(el) call below only ever looks
-    // ABOVE el, so it never recognized el-itself-as-overlay, silently
-    // fell through to the leaf branch, and called el.remove() directly
-    // on the overlay — reintroducing the exact crash P76 was meant to
-    // prevent. Checking el itself first closes that gap; safe to check
-    // BOTH inline and computed style here (unlike the ancestor walk
-    // below, kept deliberately narrower/inline-only per P69's original
-    // reasoning) since this is the exact element about to be acted on,
-    // not a broad upward walk from it.
+    // Act on the enclosing overlay INSTEAD of the element (hiding it hides its descendants; hiding
+    // twice is harmless). Check el itself first (P77): findBareOverlayAdAnchors() can already resolve
+    // its target to the overlay, and the ancestor-only walk then fell through to el.remove() on the
+    // overlay — the crash the hide was meant to prevent. Inline + computed checks are both safe here
+    // (this is the exact element being acted on).
     const selfIsOverlay = looksLikeFullViewportOverlay(el) || looksLikeFullViewportOverlayComputed(el);
     const overlay = selfIsOverlay ? el : findEnclosingOverlay(el);
     if (overlay) {
@@ -828,43 +465,25 @@ function removeAdElements(elements) {
       hideOverlayElement(overlay);
       continue;
     }
-    // P75 (root cause LL follow-up): this log used to always read
-    // alt/src, which are attributes <img> carries — for a P74 bare
-    // <a> click-trap (no alt/src at all), that always printed a
-    // useless `<a> alt="" src=""`, reported as a "weird log" giving no
-    // hint of WHAT was actually removed. Tag-aware now.
     removed.push(describeRemovedElement(el));
     el.remove();
   }
-  // Destructive action — always log what was actually removed, not just
-  // that ad scanning happened, so a user who has the console open can
-  // see exactly what disappeared and why (extractAdSignals()'s own log
-  // shows counts/candidates; this shows the specific elements deleted).
+  // Destructive action: always log exactly what was removed.
   if (removed.length > 0) {
     console.log(`[risk-ext] removed/hidden ${removed.length} gambling ad element(s):`, removed);
     recordExposure('adsRemoved', removed.length); // P96
   }
 }
 
-// P57 (root cause BB): factored out of extractAdSignals() so
-// watchForLateAds()'s synchronous fast path (see main(), below) can
-// apply the SAME direct-match qualification logic to a single
-// freshly-inserted element without duplicating it — keeps both call
-// sites in sync instead of risking drift between two copies.
+// Shared with watchForLateAds()'s synchronous fast path so both apply the same qualification
+// logic. (P57)
 function evaluateAdCandidate(el) {
   const alt = (el.getAttribute('alt') || '').trim();
   const title = (el.getAttribute('title') || '').trim();
   const src = el.getAttribute('src') || '';
   const idAndClass = `${el.id || ''} ${el.getAttribute('class') || ''}`;
-  // P68 (root cause GG follow-up): a real reported ad wraps a
-  // brand-less <img> (generic CDN src, generic "ads-banner" class, no
-  // alt text) in an <a href="https://uk88chinhhang.com/...-popup">  —
-  // the brand name ("uk88") and an ad-path marker ("popup") both live on
-  // the WRAPPING LINK's href, not anywhere on the image itself. Folding
-  // the nearest ancestor <a>'s href/id/class into the same haystack
-  // means a signal sitting on the link is seen just as well as one
-  // sitting on the image — el.closest('a') includes el itself, so this
-  // is a no-op (empty string) when there's no wrapping anchor at all.
+  // Fold the nearest ancestor <a>'s href/id/class into the haystack: a real ad's brand and ad path
+  // lived on the wrapping link, not the image. (P68)
   const wrappingAnchor = el.closest('a');
   const anchorHref = wrappingAnchor ? wrappingAnchor.getAttribute('href') || '' : '';
   const anchorIdAndClass = wrappingAnchor
@@ -872,11 +491,8 @@ function evaluateAdCandidate(el) {
     : '';
   const haystack = `${alt} ${title} ${src} ${idAndClass} ${anchorHref} ${anchorIdAndClass}`;
 
-  // P68: the plain haystack test above still requires a trailing \b, so
-  // a brand name glued directly onto more hostname text ("uk88chinhhang.com")
-  // wouldn't match through the haystack alone — check the anchor's
-  // HOSTNAME specifically with that trailing boundary relaxed (see
-  // AD_BRAND_PATTERN_HOSTNAME_PREFIX's own comment for why only here).
+  // The haystack test needs a trailing \b; a brand glued to more hostname text
+  // ("uk88chinhhang.com") needs the relaxed hostname check. (P68)
   let anchorHostnameBrandMatch = false;
   if (wrappingAnchor && anchorHref) {
     try {
@@ -892,9 +508,7 @@ function evaluateAdCandidate(el) {
   const dimensionMatch = brandMatch || pathMatch ? looksLikeAdBannerCreative(el) : false;
   const cdnMatch = brandMatch && src ? hasSuspiciousImageCdnHost(src) : false;
 
-  // P29/P46: the generic ad-network signal and the suspicious-CDN
-  // signal can both corroborate — same "never alone" role P17's
-  // dimension heuristic already has — but neither can flag on its own.
+  // Generic-ad and suspicious-CDN signals corroborate only, never flag alone. (P29, P46)
   const qualifies =
     (brandMatch && pathMatch) ||
     (dimensionMatch && (brandMatch || pathMatch)) ||
@@ -927,26 +541,14 @@ function extractAdSignals() {
     const { qualifies, genericMatch, signal } = evaluateAdCandidate(el);
     if (genericMatch) genericAdSlotCount++;
     if (!qualifies) continue;
-    // P56 (root cause AA): this used to `break` after 10 direct matches
-    // — a real bug, not a deliberate cap. A `break` here doesn't just
-    // limit how many signals get logged/displayed, it stops scanning
-    // `candidates` entirely, so any real ad appearing later in DOM
-    // order on an ad-heavy page was silently never added to
-    // directMatches, never removed, and never even considered as a P48
-    // cluster-inference seed. Uncapped now, matching the same
-    // "every member should be accounted for" philosophy P48's own
-    // expansion below already uses — the per-candidate check itself is
-    // cheap, and `candidates` is already implicitly bounded elsewhere
-    // (img/iframe count is naturally bounded; the div/ins portion is
-    // capped at AD_SLOT_SCAN_ELEMENT_CAP).
+    // No cap on direct matches: an earlier `break` after 10 silently skipped later real ads on
+    // ad-heavy pages (P56, root cause AA).
     directMatches.push(el);
     signals.push(signal);
   }
 
-  // P48: expand from direct matches to their whole ad-block container —
-  // not capped at 10 like direct matches above, since once a block is
-  // confirmed gambling-related, every member should be accounted for
-  // (and removed — see removeAdElements()), not just the first few found.
+  // Cluster inference (P48): expand to the whole container; uncapped so every member is
+  // accounted for and removed.
   const qualifyingElements = new Set(directMatches);
   const inferredCount = { value: 0 };
   for (const el of directMatches) {
@@ -965,21 +567,15 @@ function extractAdSignals() {
     }
   }
 
-  // P74 (root cause LL): a separate candidate class with no image/iframe
-  // signal at all — see findBareOverlayAdAnchors()'s own comment. Merged
-  // in here so every caller of extractAdSignals() (the initial scan and
-  // the debounced rescan) picks these up automatically, same as any other
-  // ad signal, instead of needing a separate parallel code path.
+  // Bare click-trap anchors (P74): merged here so every caller picks them up.
   for (const target of findBareOverlayAdAnchors()) {
     if (qualifyingElements.has(target.element)) continue;
     qualifyingElements.add(target.element);
     signals.push(target.signal);
   }
 
-  // P27: this path was previously completely silent, in either outcome —
-  // log to the SAME console content.js already writes response.results
-  // to, so "found nothing at all" and "found ad slots, none gambling-
-  // branded" are distinguishable from here instead of looking identical.
+  // Always log a non-empty scan so "nothing found" and "ad slots found, none gambling" are
+  // distinguishable. (P27)
   if (signals.length > 0 || genericAdSlotCount > 0) {
     console.log(
       `[risk-ext] ad scan: ${candidates.length} candidate element(s), ${genericAdSlotCount} looked like a generic ad slot, ` +
@@ -991,15 +587,273 @@ function extractAdSignals() {
   return { signals, elements: Array.from(qualifyingElements) };
 }
 
+// Canvas-game detection. A canvas's contents are opaque, but the peripheral UI (top-up buttons,
+// table ids, onclick handlers) sits in ordinary DOM attributes.
+// Path 1, attribute path: scans id/class/onclick VALUES — never text. It does not require a
+// canvas (a game lobby has none until a game starts, P114). Instead the vocabulary is split: one
+// STRONG term qualifies; WEAK terms (contest, tournament, table_N, password_protected — common
+// CMS/site names) need 2+ distinct ones. A reasoned mitigation, not validated; the vocabulary was
+// seeded from one real page's markup.
+const SOCIAL_CASINO_ATTR_KEYWORDS_STRONG = /(chip[_-]?balance|slot[_-]?player|quay\s?hũ|nổ\s?hũ|sòng\s?bài)/i;
+const SOCIAL_CASINO_ATTR_KEYWORDS_WEAK =
+  /(recharge|nạp\s?ngay|buy[_-]?in|contest|tournament|jackpot|table_\d+|password_protected)/i;
+const SOCIAL_CASINO_WEAK_MATCH_MIN = 2;
+// Bounds the per-element attribute scan.
+const CANVAS_GAME_SCAN_ELEMENT_CAP = 3000;
+
+// Path 2, identity + canvas (P117; replaces P116's text-based path, which was reverted: real
+// canvas-game pages carry no such text). Requires BOTH:
+//   (a) page identity: hostname, <title>, og:title, og:site_name — one strong term; meta
+//       description/og:description/keywords — SOCIAL_CASINO_IDENTITY_META_MIN distinct terms.
+//   (b) a game canvas: at least BIG_GAME_CANVAS_MIN_SIZE_PX in both dimensions AND either a
+//       game-named own id/class or ancestor (within CANVAS_ANCESTOR_NAME_DEPTH — a bare Emscripten
+//       `<canvas id="canvas">` sits in #gameContainer), or >= CANVAS_VIEWPORT_AREA_RATIO of the
+//       viewport.
+// Iframes borrow the top tab's hostname/title (P119). Canvases are responsive, so size is
+// re-measured on every scan (see the poll) and the absolute floor stays tiny.
+const CANVAS_GAME_NAME_PATTERN = /game|webgl|unity|cocos|phaser|pixi|c2canvas|emscripten/i;
+const BIG_GAME_CANVAS_MIN_SIZE_PX = 150;
+const CANVAS_ANCESTOR_NAME_DEPTH = 4;
+const CANVAS_VIEWPORT_AREA_RATIO = 0.25;
+// The viewport-dominant leg also needs a game-like aspect ratio: a casino-titled news page with a
+// full-width 1200x400 chart qualified without it. Games are 16:9, 4:3, 1:1 or portrait; charts
+// are ~3:1. An 800x600 chart still passes (accepted risk).
+const CANVAS_GAME_ASPECT_MIN = 0.5;
+const CANVAS_GAME_ASPECT_MAX = 2;
+const SOCIAL_CASINO_IDENTITY_META_MIN = 2;
+// Unicode lookarounds instead of \b (ASCII-only in JS, wrong around Vietnamese diacritics).
+// Vietnamese terms are listed explicitly (no translation on this path). Global flag: also
+// counts distinct terms in meta text.
+const SOCIAL_CASINO_IDENTITY_TEXT =
+  /(?<![\p{L}\p{N}])(casinos?|slots?|poker|jackpot|roulette|blackjack|nổ\s?hũ|sòng\s?bài|bắn\s?cá|game\s?bài|tài\s?xỉu)(?![\p{L}\p{N}])/giu;
+// Hostnames glue words together, so this is a substring match — hence no "bet"/"win"
+// (better/window) and slot(?!h) for "sloth".
+const SOCIAL_CASINO_IDENTITY_HOST = /(casino|slots|slot(?!h)|poker|jackpot|roulette|blackjack|nohu|taixiu|gamebai)/i;
+
+// NFC-normalize: Vietnamese is stored composed or decomposed, and the regexes are NFC.
+function nfc(text) {
+  return (text || '').normalize('NFC');
+}
+
+function metaContent(selector) {
+  const el = document.querySelector(selector);
+  return nfc(el ? el.getAttribute('content') || '' : '');
+}
+
+function normalizeIdentityTerm(term) {
+  return term.toLowerCase().replace(/s$/, ''); // casino/casinos, slot/slots count as ONE term
+}
+
+function findCasinoPageIdentity() {
+  const strong = []; // { source, term, text }
+  const addStrong = (source, text) => {
+    if (!text) return;
+    const m = text.match(SOCIAL_CASINO_IDENTITY_TEXT);
+    if (m) strong.push({ source, term: normalizeIdentityTerm(m[0]), text: text.trim().slice(0, 60) });
+  };
+  const host = location.hostname || '';
+  const hostMatch = host.match(SOCIAL_CASINO_IDENTITY_HOST);
+  if (hostMatch) strong.push({ source: 'hostname', term: normalizeIdentityTerm(hostMatch[0]), text: host });
+  addStrong('title', nfc(document.title));
+  addStrong('og:title', metaContent('meta[property="og:title"]'));
+  addStrong('og:site_name', metaContent('meta[property="og:site_name"]'));
+
+  const metaText = [
+    metaContent('meta[name="description"]'),
+    metaContent('meta[property="og:description"]'),
+    metaContent('meta[name="keywords"]')
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const metaTerms = new Set((metaText.match(SOCIAL_CASINO_IDENTITY_TEXT) || []).map(normalizeIdentityTerm));
+  return { strong, metaTerms, qualifies: strong.length > 0 || metaTerms.size >= SOCIAL_CASINO_IDENTITY_META_MIN };
+}
+
+// Iframe identity from the top tab (hostname + title via GET_TAB_IDENTITY; no meta tags). Same
+// regexes as the top frame. (P119)
+function findCasinoPageIdentityFromTab(tab) {
+  const strong = [];
+  let host = '';
+  try {
+    host = new URL(tab.url).hostname;
+  } catch (e) {
+    /* malformed/empty URL — no hostname leg */
+  }
+  const hostMatch = host.match(SOCIAL_CASINO_IDENTITY_HOST);
+  if (hostMatch) strong.push({ source: 'top-page hostname', term: normalizeIdentityTerm(hostMatch[0]), text: host });
+  const title = nfc(tab.title);
+  const titleMatch = title.match(SOCIAL_CASINO_IDENTITY_TEXT);
+  if (titleMatch) strong.push({ source: 'top-page title', term: normalizeIdentityTerm(titleMatch[0]), text: title.trim().slice(0, 60) });
+  return { strong, metaTerms: new Set(), qualifies: strong.length > 0 };
+}
+
+// Any canvas big enough to be a game surface: triggers an iframe's identity lookup and wakes
+// blank frames. (P119)
+function hasBigCanvas() {
+  for (const c of document.querySelectorAll('canvas')) {
+    const rect = c.getBoundingClientRect();
+    if (rect.width >= BIG_GAME_CANVAS_MIN_SIZE_PX && rect.height >= BIG_GAME_CANVAS_MIN_SIZE_PX) return true;
+  }
+  return false;
+}
+
+// `viewport` = {width, height} to measure dominance against, or null to skip that leg. Top frame:
+// its own window. Iframe: the TOP TAB's size — an iframe's own viewport would make any canvas
+// filling its iframe (a 300x250 ad) look dominant. (P119)
+function findGameCanvas(viewport) {
+  const vw = (viewport && viewport.width) || 0;
+  const vh = (viewport && viewport.height) || 0;
+  const infos = Array.from(document.querySelectorAll('canvas')).map((c) => {
+    const rect = c.getBoundingClientRect();
+    const info = { id: c.id || '', width: Math.round(rect.width), height: Math.round(rect.height), reason: null };
+    if (rect.width < BIG_GAME_CANVAS_MIN_SIZE_PX || rect.height < BIG_GAME_CANVAS_MIN_SIZE_PX) return info;
+    if (CANVAS_GAME_NAME_PATTERN.test(`${c.id} ${c.className}`)) {
+      info.reason = 'own id/class';
+      return info;
+    }
+    let ancestor = c.parentElement;
+    for (let depth = 0; ancestor && depth < CANVAS_ANCESTOR_NAME_DEPTH; depth++, ancestor = ancestor.parentElement) {
+      const cls = typeof ancestor.className === 'string' ? ancestor.className : '';
+      if (CANVAS_GAME_NAME_PATTERN.test(`${ancestor.id} ${cls}`)) {
+        info.reason = `ancestor ${ancestor.tagName.toLowerCase()}${ancestor.id ? '#' + ancestor.id : ''}`;
+        return info;
+      }
+    }
+    const aspect = rect.width / rect.height;
+    if (
+      vw > 0 &&
+      vh > 0 &&
+      (rect.width * rect.height) / (vw * vh) >= CANVAS_VIEWPORT_AREA_RATIO &&
+      aspect >= CANVAS_GAME_ASPECT_MIN &&
+      aspect <= CANVAS_GAME_ASPECT_MAX
+    ) {
+      info.reason = 'viewport-dominant';
+    }
+    return info;
+  });
+  return { infos, match: infos.find((i) => i.reason) || null };
+}
+
+// Dedupes identical scan logs within a frame (polls re-run the scan every few seconds).
+let lastCanvasGameScanLog = null;
+
+// Returns ONLY `signals`, no `elements`: a false positive (a drawing tool, a WebGL demo, a
+// dashboard) must never delete or hide anything — badge-only by construction.
+// Options: `quiet` suppresses non-qualifying logs, except in a frame containing a <canvas>
+// (otherwise nothing says why a real canvas game failed; deduped). `tabIdentity` = the top tab's
+// {url, title, width, height}, lets an iframe evaluate path 2. `attributePath: false` skips path 1
+// (blank-class frames).
+function extractCanvasGameSignals(options) {
+  const quiet = !!(options && options.quiet);
+  const tabIdentity = (options && options.tabIdentity) || null;
+  const runAttributePath = !(options && options.attributePath === false);
+  const strongMatches = [];
+  const weakMatches = [];
+  const seen = new Set();
+  const all = runAttributePath ? document.querySelectorAll('*') : [];
+  for (let i = 0; i < all.length && i < CANVAS_GAME_SCAN_ELEMENT_CAP; i++) {
+    const el = all[i];
+    // id/class/onclick VALUES only, never text: attribute naming survives canvas rendering.
+    const haystack = [el.id, el.className && String(el.className), el.getAttribute('onclick')]
+      .filter(Boolean)
+      .join(' ');
+    if (!haystack) continue;
+
+    const strong = haystack.match(SOCIAL_CASINO_ATTR_KEYWORDS_STRONG);
+    if (strong) {
+      const sequence = `<${el.tagName.toLowerCase()}> attribute match (strong): "${strong[0]}"`;
+      if (!seen.has(sequence)) {
+        seen.add(sequence);
+        strongMatches.push({ label: SOCIAL_CASINO_LABEL, sequence, term: strong[0].toLowerCase() });
+      }
+    }
+    const weak = haystack.match(SOCIAL_CASINO_ATTR_KEYWORDS_WEAK);
+    if (weak) {
+      const sequence = `<${el.tagName.toLowerCase()}> attribute match (weak): "${weak[0]}"`;
+      if (!seen.has(sequence)) {
+        seen.add(sequence);
+        weakMatches.push({ label: SOCIAL_CASINO_LABEL, sequence, term: weak[0].toLowerCase() });
+      }
+    }
+    if (strongMatches.length + weakMatches.length >= 20) break; // same per-page cap as extractSegments()
+  }
+
+  const distinctWeakTerms = new Set(weakMatches.map((m) => m.term));
+  const attrQualifies = strongMatches.length > 0 || distinctWeakTerms.size >= SOCIAL_CASINO_WEAK_MATCH_MIN;
+
+  // Path 2 (identity + canvas). Iframes use the top tab's identity and size.
+  const isTopFrame = window === window.top;
+  const canvasCheck = findGameCanvas(
+    isTopFrame
+      ? { width: window.innerWidth, height: window.innerHeight }
+      : tabIdentity
+      ? { width: tabIdentity.width, height: tabIdentity.height }
+      : null
+  );
+  const identity = isTopFrame ? findCasinoPageIdentity() : tabIdentity ? findCasinoPageIdentityFromTab(tabIdentity) : null;
+  const identityCanvasQualifies = !!(identity && identity.qualifies && canvasCheck.match);
+
+  const identitySignals = [];
+  if (identityCanvasQualifies) {
+    for (const s of identity.strong) {
+      identitySignals.push({ label: SOCIAL_CASINO_LABEL, sequence: `page identity match (${s.source}): "${s.text}"` });
+    }
+    if (identity.strong.length === 0) {
+      identitySignals.push({
+        label: SOCIAL_CASINO_LABEL,
+        sequence: `page identity match (meta): ${Array.from(identity.metaTerms).join(', ')}`
+      });
+    }
+    // Deliberately no pixel size in the sequence — it changes on every
+    // resize, and mergeCanvasGameSignals() dedupes by sequence.
+    const m = canvasCheck.match;
+    identitySignals.push({
+      label: SOCIAL_CASINO_LABEL,
+      sequence: `<canvas${m.id ? ' id="' + m.id + '"' : ''}> game canvas (${m.reason})`
+    });
+  }
+
+  const qualifies = attrQualifies || identityCanvasQualifies;
+  const signals = [];
+  if (attrQualifies) signals.push(...strongMatches.concat(weakMatches).map(({ label, sequence }) => ({ label, sequence })));
+  signals.push(...identitySignals);
+
+  // Logs: qualifying always; non-qualifying unless `quiet`, except a frame containing any <canvas>
+  // (deduped).
+  if (qualifies || !quiet || canvasCheck.infos.length > 0) {
+    const canvasSummary = canvasCheck.infos
+      .map((i) => `${i.id ? '#' + i.id : 'canvas'} ${i.width}x${i.height}${i.reason ? ' [' + i.reason + ']' : ' [no match]'}`)
+      .join(', ');
+    // Canvas verdict, identity verdict and path verdict are logged separately; a "no" names the
+    // missing half.
+    const identitySummary = !identity
+      ? 'not fetched yet (an iframe asks the background only once a big canvas exists)'
+      : identity.qualifies
+      ? `yes${isTopFrame ? '' : ' (from the top tab: ' + identity.strong.map((s) => s.source).join(', ') + ')'}`
+      : `no (${isTopFrame ? 'strong: ' + identity.strong.length + ', meta terms: ' + identity.metaTerms.size + '/' + SOCIAL_CASINO_IDENTITY_META_MIN : 'top tab hostname/title have no casino term'})`;
+    const pathMissing = [];
+    if (!canvasCheck.match) pathMissing.push('a game canvas');
+    if (!identity || !identity.qualifies) pathMissing.push('page identity');
+    const pathVerdict = identityCanvasQualifies ? 'QUALIFIES' : `no — missing ${pathMissing.join(' and ')}`;
+    const line =
+      `[risk-ext] canvas-game scan (frame: ${isTopFrame ? 'top' : 'iframe'}, host: ${location.hostname}): ` +
+      `attribute path — ${runAttributePath ? `${strongMatches.length} strong, ${weakMatches.length} weak ` + `(${distinctWeakTerms.size} distinct, need ${SOCIAL_CASINO_WEAK_MATCH_MIN}) — ${attrQualifies ? 'qualifies' : 'no'}` : 'skipped (blank-class frame)'}; ` +
+      `identity+canvas path — canvas game: ${canvasCheck.match ? 'YES' : 'no'} ` +
+      `(${canvasSummary || 'no <canvas> in this frame'}); identity: ${identitySummary}; ` +
+      `path verdict: ${pathVerdict}; overall: ${qualifies ? 'QUALIFIES' : 'does not qualify'}`;
+    if (line !== lastCanvasGameScanLog) {
+      lastCanvasGameScanLog = line;
+      console.log(line, { strongMatches, weakMatches, identity, canvases: canvasCheck.infos });
+    }
+  }
+  return { signals };
+}
+// === EXTRACTION_CORE_END ===
+
 function aggregate(results) {
-  // results: one {sequence, labels, scores} per segment. Take the MAX
-  // score per label across all segments — one strongly-worded gambling
-  // sentence should count on its own, even buried in an otherwise
-  // unrelated page, rather than being averaged down by everything else.
-  // Also records that same segment's own neutralScore (improvements.txt
-  // P35) — not for flag/no-flag decisions (that's decideTextFlag()'s job
-  // entirely), just so renderBadges() can tell a clean "no risk detected"
-  // apart from a borderline one when nothing flagged.
+  // Max score per label across segments: one strong sentence counts even inside an unrelated page.
+  // Also records that segment's neutral score so renderBadges() can tell a clean "no risk" from a
+  // borderline one. (P35)
   const best = {};
   for (const r of results) {
     if (!r) continue;
@@ -1008,9 +862,7 @@ function aggregate(results) {
       if (label === NEUTRAL_LABEL) return;
       const score = r.scores[i];
       if (!best[label] || score > best[label].score) {
-        // pooled recorded per-entry (P70) so renderBadges() can tell whether
-        // THIS specific displayed score came from a pooled segment, instead
-        // of a page-wide pooledCount that could reference an unrelated one.
+        // `pooled` is recorded per entry so the badge caveat refers to the displayed segment. (P70)
         best[label] = { score, sequence: r.sequence, neutralScore, pooled: !!r.pooled };
       }
     });
@@ -1023,61 +875,41 @@ function neutralScoreOf(result) {
   return i === -1 ? 0 : result.scores[i];
 }
 
-// Two independent paths to qualify (improvements.txt P8), not one gate
-// with an OR tacked on the end — NEUTRAL_MARGIN applies to path (a) only:
-//   (a) score >= HIGH_CONFIDENCE_THRESHOLD AND clears NEUTRAL_MARGIN over
-//       this segment's own neutral score — pure model confidence, for
-//       text with no keyword hit to corroborate it.
-//   (b) GAMBLING_KEYWORDS matches — lexical corroboration the compressed
-//       NLI margin can't supply for short/high-neutral text, so this path
-//       does NOT require clearing NEUTRAL_MARGIN. (Only reachable once
-//       score > FLAG_THRESHOLD, enforced by the guard clause below.)
+// Two independent paths (P8): (a) score >= HIGH_CONFIDENCE_THRESHOLD and beats neutral by
+// NEUTRAL_MARGIN; (b) a GAMBLING_KEYWORDS match, which needs no margin. Both need score >
+// FLAG_THRESHOLD.
 function segmentQualifies(score, sequence, neutralScore) {
   if (score <= FLAG_THRESHOLD) return false;
   if (score >= HIGH_CONFIDENCE_THRESHOLD && score - neutralScore >= NEUTRAL_MARGIN) return true;
   return GAMBLING_KEYWORDS.test(sequence);
 }
 
-// P73 (root cause KK): a page's CONTENT (what the text says) and its ADS
-// (what's being advertised ON it) are independent signals about
-// different things — decideFlag() used to pool BOTH into one array and
-// show only the single highest-scoring hit as "the" badge. A real report
-// showed exactly why that's misleading: an ad-heavy page's 5 gambling ad
-// banners were found and removed (logged), but the badge showed
-// "borderline — 85% (social casino...)" with no mention of the ads at
-// all — the page's weaker TEXT signal was all that got shown, silently
-// hiding a much stronger, already-acted-on AD detection. Split into two
-// independent decisions (this function for ads, decideTextFlag() below
-// for text); renderBadges() shows a badge for each that has something to
-// report, per the user's explicit request, instead of one badge picking
-// a single "winner" between two unrelated kinds of evidence.
+// Text and ads are independent signals with separate decisions and separate badges (P73):
+// pooling them hid five removed gambling ads behind a weaker "borderline" text badge.
+// Unlike ad matches (removed, so they never reappear), canvas-game matches recur on every rescan,
+// so merges dedupe by `sequence`. (P109)
+function mergeCanvasGameSignals(existing, fresh) {
+  if (fresh.length === 0) return existing;
+  const seen = new Set(existing.map((s) => s.sequence));
+  const merged = existing.slice();
+  for (const s of fresh) {
+    if (seen.has(s.sequence)) continue;
+    seen.add(s.sequence);
+    merged.push(s);
+  }
+  return merged;
+}
+
 function decideAdFlag(imageSignals) {
   if (!imageSignals || imageSignals.length === 0) return null;
-  // AD_MATCH_CONFIDENCE is always >= HIGH_CONFIDENCE_THRESHOLD by design
-  // (see its own comment) — a single ad signal already qualifies alone,
-  // no 2-signal corroboration requirement the way text needs below.
+  // AD_MATCH_CONFIDENCE >= HIGH_CONFIDENCE_THRESHOLD: one ad signal qualifies alone.
   return { label: imageSignals[0].label, score: AD_MATCH_CONFIDENCE, sequence: imageSignals[0].sequence, source: 'ad' };
 }
 
-// Don't let one noisy segment decide the whole page: the page is only
-// flagged if at least two qualifying segments agree, unless a single
-// segment is confident enough on its own (>= HIGH_CONFIDENCE_THRESHOLD).
-// "Agree" is now checked ACROSS both gambling labels combined, not
-// per-label (improvements.txt root cause R / P41) — root cause C already
-// established the ad-vs-social-casino distinction itself isn't reliable
-// (the two labels swap which one's on top on the same real gambling
-// content), so requiring 2 qualifying hits for the SAME specific label
-// was too strict: a real gambling-lobby page reported by the user had one
-// segment qualify as "ad" (score 0.816, keyword "gambling") and another
-// qualify as "social casino" (score 0.819, keyword "jackpot") — clearly
-// the same gambling promotion, but under the old per-label counting,
-// neither label individually reached 2 corroborating segments or solo
-// confidence, so the page went unflagged. The specific label displayed is
-// still whichever one had the single highest qualifying score, per P11's
-// "don't trust the specific label beyond 'is this gambling-related'"
-// guidance — corroboration counting is generic-gambling now, the display
-// choice isn't. Scoped to TEXT results only (P73) — see decideAdFlag()
-// above for the independent ad-signal decision.
+// The page flags if >= 2 qualifying segments agree, or one reaches HIGH_CONFIDENCE_THRESHOLD.
+// Agreement is counted across both gambling labels combined (P41): the ad-vs-social-casino split
+// is unreliable (the same content swaps which label is on top). The displayed label is the
+// highest-scoring qualifying one (P11). Text results only — see decideAdFlag() for ads.
 function decideTextFlag(results) {
   const qualifying = [];
   for (const r of results) {
@@ -1087,10 +919,7 @@ function decideTextFlag(results) {
       if (label === NEUTRAL_LABEL) return;
       const score = r.scores[i];
       if (!segmentQualifies(score, r.sequence, neutralScore)) return;
-      // pooled carried through (P70) so renderBadges() can gate the
-      // "combined from multiple short page fragments" caveat on whether
-      // the segment actually DISPLAYED was pooled, not just whether any
-      // pooled segment exists anywhere in the page's results.
+      // `pooled` carried through so the badge caveat refers to the displayed segment. (P70)
       qualifying.push({ label, score, sequence: r.sequence, pooled: !!r.pooled });
     });
   }
@@ -1108,16 +937,9 @@ function badgePalette(kind) {
   return { background: '#dcfce7', color: '#166534', border: '#86efac' };
 }
 
-// 2026-09-11 UX fix: every badge now carries its own small "×" close
-// button (onClose) — purely a visual, in-memory dismissal for THIS badge,
-// THIS page load (see renderBadges()'s dismissedKinds param below); it
-// does not persist and is unrelated to P97's per-origin whitelist. The
-// text lives in a child <span> (exposed as badge._textEl, a plain JS
-// property, not a DOM attribute) rather than directly in badge.textContent
-// specifically so renderBadges() can still safely do
-// `contentBadge._textEl.textContent += ...` afterward (its own
-// textContent would otherwise include the "×" button's own text and
-// collapse the whole structure back into a single text node).
+// Every badge has its own x (visual, per-page-load; unrelated to the persistent per-origin
+// dismiss). The text lives in a child span (badge._textEl) so appending caveat text does not
+// clobber the x button.
 function makeBadgeElement(text, kind, onClose) {
   const badge = document.createElement('div');
   const { background, color, border } = badgePalette(kind);
@@ -1161,34 +983,12 @@ function makeBadgeElement(text, kind, onClose) {
   return badge;
 }
 
-// P73 (root cause KK): two independent badges instead of one merged
-// badge that picked a single "winner" between an ad detection and a
-// text-content classification. A real report showed exactly why that
-// was misleading: an ad-heavy page's 5 gambling ad banners were found
-// and removed (logged to the console), but the badge showed "borderline
-// — 85% (social casino...)" with no mention of the ads at all — the
-// page's much weaker TEXT signal was all that got shown, silently
-// hiding a far stronger, already-acted-on AD detection. Now: an AD
-// badge (only rendered when decideAdFlag() found at least one qualifying
-// ad signal) and a CONTENT badge (always rendered once there's
-// classifier data to show — flagged / borderline / clean, the same
-// three states the old single badge had). Stacked in a flex container
-// instead of hardcoded pixel offsets, so message-length differences
-// can't make the two badges overlap.
-// P78 (i18n): `lang` selects which of i18n.js's STRINGS table to render
-// with — see main()'s uiLanguage plumbing below for where it comes from.
-// Internal label strings (textFlag.label, topLabel) stay the exact
-// English text the classifier itself was scored against; displayLabel()
-// (i18n.js) is the only place that translates them for showing on the
-// page, keeping the classifier-facing and user-facing text cleanly
-// separate.
-// dismissedKinds (Set of 'ad'/'content') and onDismissBadge(kind) are new
-// 2026-09-11 (UX fix): renderBadges() is called fresh on every rescan, so
-// closing a badge needs to be remembered SOMEWHERE outside this function
-// or the very next rescan would silently resurrect it — the caller (see
-// main()'s render()) owns that Set and passes it in, then re-renders when
-// onDismissBadge() reports a close.
-function renderBadges(best, adFlag, textFlag, untranslatableCount, lang, dismissedKinds, onDismissBadge) {
+// One flex container stacks the badges (no fixed offsets, so they cannot overlap): ad,
+// canvas-game, then content (flagged / borderline / clean). `lang` picks the i18n table; internal
+// labels stay the English classifier strings and displayLabel() (i18n.js) translates them for
+// display. dismissedKinds ('ad' | 'canvas_game' | 'content') and onDismissBadge(kind): this runs
+// on every rescan, so the caller owns the Set — otherwise a closed badge would be resurrected.
+function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCount, lang, dismissedKinds, onDismissBadge) {
   const existingContainer = document.getElementById('__risk_ext_badge_container');
   if (existingContainer) existingContainer.remove();
 
@@ -1200,6 +1000,18 @@ function renderBadges(best, adFlag, textFlag, untranslatableCount, lang, dismiss
         `⚠️ ${t('badge_ad_flagged', lang, { score: (adFlag.score * 100).toFixed(0) })}`,
         'flagged',
         () => onDismissBadge('ad')
+      )
+    );
+  }
+
+  // Own badge and dismiss kind: the ad wording ("this page itself may not be a gambling site") is
+  // wrong for a canvas game, which IS the gambling content.
+  if (canvasGameFlag && !dismissedKinds.has('canvas_game')) {
+    children.push(
+      makeBadgeElement(
+        `⚠️ ${t('badge_canvas_game_flagged', lang, { score: (canvasGameFlag.score * 100).toFixed(0) })}`,
+        'flagged',
+        () => onDismissBadge('canvas_game')
       )
     );
   }
@@ -1219,21 +1031,13 @@ function renderBadges(best, adFlag, textFlag, untranslatableCount, lang, dismiss
     }
   }
   const isFlagged = !!textFlag;
-  // aggregate()'s output (best) is derived only from NLI results — skip
-  // the CONTENT badge only when there's truly nothing to show yet (no
-  // text flag AND no classifier data at all), not just because one of
-  // the two signals is empty.
+  // Skip the content badge only when there is no text flag AND no classifier data.
   if ((isFlagged || topLabel !== null) && !dismissedKinds.has('content')) {
     const displayLabelInternal = isFlagged ? textFlag.label : topLabel;
     const displayScore = isFlagged ? textFlag.score : topScore;
     const translatedLabel = displayLabel(displayLabelInternal, lang);
-    // improvements.txt P35: a "no risk detected" reading has, until now,
-    // looked identical whether the top score cleanly lost to neutral or
-    // barely lost by the same margin that would have blocked a flag via
-    // NEUTRAL_MARGIN (e.g. root cause M's anime-synopsis examples, where
-    // "ad" edged out neutral by under a point). Reuses NEUTRAL_MARGIN
-    // itself — the same bar segmentQualifies() already holds real flags
-    // to — purely for this display distinction, not flag/no-flag logic.
+    // Borderline (P35): a "no risk" reading where the top score lost to neutral by less than
+    // NEUTRAL_MARGIN. Display only.
     const isBorderline = !isFlagged && topLabel !== null && topScore - topNeutralScore < NEUTRAL_MARGIN;
 
     const contentBadge = makeBadgeElement(
@@ -1245,30 +1049,14 @@ function renderBadges(best, adFlag, textFlag, untranslatableCount, lang, dismiss
       isFlagged ? 'flagged' : isBorderline ? 'borderline' : 'clean',
       () => onDismissBadge('content')
     );
-    // improvements.txt root cause O: segments that needed translation but
-    // couldn't get it (built-in API not present, or its model isn't
-    // downloaded yet — offscreen.js's local-model fallback was removed)
-    // are skipped rather than classified badly, so this reading may be
-    // incomplete rather than merely lower-confidence. The toolbar icon
-    // itself also lights up for this (background.js), so the
-    // notification isn't only visible on pages that render a badge.
-    // Appends to _textEl specifically, not the badge itself (see
-    // makeBadgeElement's own comment — the badge now also holds a close
-    // button as a sibling element).
+    // Segments that needed translation but could not get it are skipped (root cause O), so the
+    // reading may be incomplete. Appended to _textEl.
     if (untranslatableCount > 0) {
       const countPhrase =
         lang === 'vi' ? `${untranslatableCount} đoạn văn bản` : `${untranslatableCount} segment${untranslatableCount > 1 ? 's' : ''}`;
       contentBadge._textEl.textContent += t('badge_untranslatable', lang, { countPhrase });
     }
-    // improvements.txt P31/P70: a result built on a pooled franken-segment
-    // (several short, otherwise-unrelated page fragments concatenated
-    // only to clear the length floor — see offscreen.js's
-    // poolShortSegments()) shouldn't read identically to one built on a
-    // single coherent block of real text. Gated on whether the segment
-    // actually DISPLAYED was itself pooled, not on whether any pooled
-    // segment exists anywhere in the page's results (P73: this is now
-    // moot for the ad badge specifically — ad signals are never pooled,
-    // and the two badges are fully separate now anyway).
+    // Pooled caveat (P31, P70): shown only if the DISPLAYED segment was pooled.
     const displayIsPooled = isFlagged ? !!textFlag.pooled : topPooled;
     if (displayIsPooled) {
       contentBadge._textEl.textContent += t('badge_pooled', lang);
@@ -1278,9 +1066,7 @@ function renderBadges(best, adFlag, textFlag, untranslatableCount, lang, dismiss
 
   if (children.length === 0) return;
 
-  // P97: only offer to dismiss when something was actually flagged/acted
-  // on — not for a clean or borderline reading, where there's nothing a
-  // user would need recourse from.
+  // Offer the per-origin dismiss only when something was flagged or acted on. (P97)
   if (adFlag || isFlagged) {
     const dismissButton = document.createElement('button');
     dismissButton.type = 'button';
@@ -1312,91 +1098,301 @@ function renderBadges(best, adFlag, textFlag, untranslatableCount, lang, dismiss
     alignItems: 'flex-end'
   });
   children.forEach((child) => container.appendChild(child));
+  // P119: a blank-class frame mid document.write() can briefly have no <body>.
+  if (!document.body) return;
   document.body.appendChild(container);
 }
 
 (function main() {
-  // P97 (root cause WW): checked BEFORE any scanning at all — not just
-  // before rendering — so a dismissed origin gets neither ad detection/
-  // removal nor text classification on its next load, matching the
-  // motivating case (root cause Y's ad-detection false positive, not a
-  // text one). chrome.storage.local.get is async, so this adds one small
-  // round trip ahead of everything else in main() on EVERY page load
-  // (typically sub-millisecond) — accepted as the cost of not having a
-  // synchronous "am I whitelisted" check available.
+  // Non-top frames run ONLY canvas-game detection (P112): the full pipeline in every iframe
+  // produced duplicate badges and multiplied classify requests. An iframe's ads are still covered —
+  // the top frame's extractAdSignals() scans <img>/<iframe> elements from its own perspective.
+  const isTopFrame = window === window.top;
+  // Logged unconditionally, before anything can return early: distinguishes "content.js never ran
+  // in this frame" from "ran, found nothing". Check the right frame in the DevTools console context
+  // dropdown.
+  // Blank-class frames (document.write/srcdoc/about:blank — ad iframes constantly) stay silent
+  // until a <canvas> shows up; every other frame logs here. (P119)
+  const blankFrame = !isTopFrame && isBlankClassFrame();
+  const logContentScriptStartup = (note) =>
+    console.log(`[risk-ext] content script running — frame: ${isTopFrame ? 'top' : 'iframe'}${note ? ' (' + note + ')' : ''}, url: ${location.href}`);
+  if (!blankFrame) logContentScriptStartup();
+
+  // Checked before any scanning (P97): a dismissed origin gets neither ad removal nor text
+  // classification (the motivating false positive was ad removal). Costs one async storage read per
+  // page load. In a non-top frame `location.hostname` is the frame's own; a dismissed TOP origin
+  // silences iframe badges through the relay answer below (P120), though iframes still scan.
+  // Top-frame relay listener (P120), registered before the whitelist read and runMain() so an
+  // iframe that reports early gets a definite answer: {handled:true} once taken (or when this origin
+  // is dismissed), {handled:false} while runMain() has not started, so the iframe retries instead
+  // of showing a duplicate badge.
+  let topOriginDismissed = false;
+  let topRelayHandler = null; // set by runMain()
+  if (isTopFrame) {
+    chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+      if (!message || message.target !== 'top-frame' || message.type !== 'CANVAS_GAME_FROM_IFRAME') return false;
+      if (topOriginDismissed) sendResponse({ handled: true });
+      else if (topRelayHandler) {
+        topRelayHandler(message);
+        sendResponse({ handled: true });
+      } else sendResponse({ handled: false });
+      return false;
+    });
+  }
+
   chrome.storage.local.get(WHITELIST_STORAGE_KEY, (result) => {
     const whitelist = (result && result[WHITELIST_STORAGE_KEY]) || {};
     if (whitelist[location.hostname]) {
       console.log(`[risk-ext] P97: "${location.hostname}" is dismissed — skipping all scanning`);
+      topOriginDismissed = true;
       return;
     }
-    runMain();
+    if (isTopFrame) {
+      runMain();
+    } else {
+      runIframeCanvasGameOnly(blankFrame, logContentScriptStartup);
+    }
   });
+
+  // Classifies a frame by its <iframe> element, NOT location.href (a document.write frame reads
+  // about:blank at injection and later the parent's URL). window.frameElement is accessible for
+  // same-origin frames (all blank-class ones) and null for cross-origin http frames; a sandboxed
+  // frame without allow-same-origin also reads null and is treated as an ordinary frame (the safe
+  // side).
+  function isBlankClassFrame() {
+    try {
+      const frameEl = window.frameElement;
+      if (!frameEl) return false;
+      if (frameEl.hasAttribute('srcdoc')) return true;
+      const src = frameEl.getAttribute('src');
+      return !src || /^\s*(about:|javascript:|data:|blob:)/i.test(src);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // Shared canvas-game poll (top frame and iframes). The signals are not reliably announced by DOM
+  // mutations — a responsive canvas resizes via style, <title> lives in <head> (the observer watches
+  // <body>), a WebGL game rarely touches the DOM — so a timed poll is used. Stops when anything
+  // qualifies, after the duration, or when scan() returns 'sleep' (a frame too small to hold a game;
+  // woken by its own `resize`). The first tick comes one interval after start(), which doubles as the
+  // delay before a blank-class frame does any work (an ad the top frame removes fast is destroyed
+  // before it runs). Placeholder values.
+  function createCanvasGamePoller({ isIdentified, scan }) {
+    const CANVAS_GAME_POLL_INTERVAL_MS = 3000;
+    const CANVAS_GAME_POLL_DURATION_MS = 5 * 60 * 1000;
+    let timer = null;
+    const stop = () => {
+      if (timer) clearInterval(timer);
+      timer = null;
+    };
+    const start = () => {
+      stop();
+      if (isIdentified()) return; // already identified — nothing to poll for
+      const startedAt = Date.now();
+      timer = setInterval(() => {
+        if (isIdentified() || Date.now() - startedAt > CANVAS_GAME_POLL_DURATION_MS) {
+          stop();
+          return;
+        }
+        if (scan() === 'sleep') stop();
+      }, CANVAS_GAME_POLL_INTERVAL_MS);
+    };
+    return { start, stop, isRunning: () => timer !== null };
+  }
+
+  // Minimal by design: no text extraction, no ad scan, no recordExposure() (the log is keyed by the
+  // visited site, not an embedded frame's hostname).
+  // Identity (P119): an iframe cannot read the top page's title/hostname, so once a big canvas
+  // exists it asks the background (GET_TAB_IDENTITY, from sender.tab) and evaluates path 2 from
+  // that — only when a big canvas exists, retried each tick until identified.
+  // Blank-class frames (`blank`, P119) self-gate, because match_about_blank puts this script in
+  // every document.write/srcdoc/about:blank frame: no work for the first poll interval, no attribute
+  // path, sleep while the frame's viewport is smaller than a game, nothing until a <canvas> exists,
+  // no startup log until then. A scan costs only ~0.1-0.6 ms; per-frame footprint and console noise
+  // were the concern.
+  function runIframeCanvasGameOnly(blank, logStartup) {
+    let latestCanvasGameSignals = [];
+    let dismissedBadgeKinds = new Set();
+    let uiLanguage = DEFAULT_UI_LANGUAGE;
+    let activated = !blank; // non-blank frames already logged their startup line
+    let identityRequestInFlight = false;
+
+    // The badge is shown by the TOP frame (P120: one stack per page — an iframe badge used to
+    // overlap the top frame's). This frame's own badge is only a fallback for when the top cannot
+    // take it, retried a few times.
+    let relayedToTop = false;
+    let relayRetriesLeft = 10;
+    let relayRetryTimer = null;
+
+    function render() {
+      const canvasGameFlag = decideAdFlag(latestCanvasGameSignals);
+      renderBadges(null, null, null, canvasGameFlag, 0, uiLanguage, dismissedBadgeKinds, (kind) => {
+        dismissedBadgeKinds.add(kind);
+        render();
+      });
+    }
+
+    function relayToTop(op, signals, callback) {
+      try {
+        chrome.runtime.sendMessage(
+          { target: 'background', type: 'RELAY_CANVAS_GAME', op, signals: signals.map(({ label, sequence }) => ({ label, sequence })) },
+          (response) => callback(!chrome.runtime.lastError && !!response && response.handled === true)
+        );
+      } catch (e) {
+        callback(false); // e.g. extension context invalidated
+      }
+    }
+
+    function reportToTop() {
+      clearTimeout(relayRetryTimer);
+      relayToTop('set', latestCanvasGameSignals, (handled) => {
+        relayedToTop = handled;
+        if (handled) {
+          renderBadges(null, null, null, null, 0, uiLanguage, dismissedBadgeKinds, () => {}); // drop any fallback badge
+          return;
+        }
+        render(); // fallback: show it here rather than nowhere
+        if (relayRetriesLeft-- > 0) relayRetryTimer = setTimeout(reportToTop, 3000);
+      });
+    }
+
+    chrome.storage.local.get(UI_LANGUAGE_STORAGE_KEY, (result) => {
+      if (result && result[UI_LANGUAGE_STORAGE_KEY] && result[UI_LANGUAGE_STORAGE_KEY] !== uiLanguage) {
+        uiLanguage = result[UI_LANGUAGE_STORAGE_KEY];
+        if (latestCanvasGameSignals.length > 0 && !relayedToTop) render(); // nothing on screen to re-label otherwise
+      }
+    });
+
+    // Once identified there is nothing left to learn (decideAdFlag reads signals[0]). (P115)
+    const isIdentified = () => latestCanvasGameSignals.length > 0;
+
+    const requestTabIdentity = (callback) => {
+      try {
+        chrome.runtime.sendMessage({ target: 'background', type: 'GET_TAB_IDENTITY' }, (response) => {
+          if (chrome.runtime.lastError || !response || !response.ok) callback(null);
+          else callback(response);
+        });
+      } catch (e) {
+        callback(null); // e.g. extension context invalidated by a reload — retried next tick
+      }
+    };
+
+    const applyFresh = (tabIdentity) => {
+      const fresh = extractCanvasGameSignals({ quiet: true, tabIdentity, attributePath: !blank }).signals;
+      const merged = mergeCanvasGameSignals(latestCanvasGameSignals, fresh);
+      if (merged.length > latestCanvasGameSignals.length) {
+        latestCanvasGameSignals = merged;
+        reportToTop();
+      }
+    };
+
+    const scan = () => {
+      if (blank) {
+        if (window.innerWidth < BIG_GAME_CANVAS_MIN_SIZE_PX || window.innerHeight < BIG_GAME_CANVAS_MIN_SIZE_PX) return 'sleep';
+        if (!document.querySelector('canvas')) return undefined;
+        if (!activated) {
+          activated = true;
+          logStartup('blank-class frame, activated: a <canvas> exists');
+        }
+      }
+      if (!hasBigCanvas()) {
+        applyFresh(null); // ordinary frames: attribute path; blank frames: cheap no-op
+        return undefined;
+      }
+      if (identityRequestInFlight) return undefined;
+      identityRequestInFlight = true;
+      requestTabIdentity((tabIdentity) => {
+        identityRequestInFlight = false;
+        applyFresh(tabIdentity);
+      });
+      return undefined;
+    };
+
+    const poller = createCanvasGamePoller({ isIdentified, scan });
+    if (!blank) scan(); // ordinary frames scan immediately, as before; blank-class ones wait one interval
+    poller.start();
+
+    // A blank frame that was too small sleeps; its own resize (an ad slot expanding into a game)
+    // wakes it.
+    window.addEventListener('resize', () => {
+      if (!isIdentified() && !poller.isRunning()) poller.start();
+    });
+
+    // Remove this frame's badge from the top frame when this document goes away. A bfcache entry
+    // (persisted) is skipped: the top page restores with its state intact.
+    window.addEventListener('pagehide', (event) => {
+      if (event.persisted || !relayedToTop) return;
+      relayToTop('clear', [], () => {});
+    });
+
+    // bfcache restore does not re-run this script (same as the top frame's pageshow handler). (P83)
+    window.addEventListener('pageshow', (event) => {
+      if (!event.persisted || isIdentified()) return;
+      scan();
+      if (!poller.isRunning()) poller.start();
+    });
+  }
 
   function runMain() {
     const segments = extractSegments();
 
-    // Mutable state re-render() below closes over — updated both by the
-    // one-time classify round trip and by the ad-signal rescans further
-    // down (improvements.txt root cause N).
+    // Mutable state render() closes over, updated by the classify round trip and ad rescans.
     const initialAds = extractAdSignals();
     let latestImageSignals = initialAds.signals;
+    // Separate accumulator (P109): no `elements`, so nothing to pass to removeAdElements().
+    // Rescanned with ads at the debounced/route-change points, not the per-mutation fast path (that
+    // one exists for lazy-loaded ad creatives).
+    let latestCanvasGameSignals = extractCanvasGameSignals().signals;
+    // Signals reported by iframes (frameId -> signals), shown here so the page has ONE badge stack.
+    // Not cleared on SPA route change: an iframe's lifecycle governs (it sends 'clear' on unload).
+    // (P120)
+    const relayedCanvasGameSignals = new Map();
     let latestResults = [];
     let latestUntranslatableCount = 0;
-    // P96: guards recordExposure('flagged', ...) below so a page/route logs
-    // AT MOST once, no matter how many times render() re-runs (every
-    // rescan) — reset on each genuine SPA route change (handleSoftNavigation
-    // below), since a new route is logically a new "page" for this count.
+    // Guards recordExposure('flagged') so a page/route logs at most once; reset on SPA route
+    // change. (P96)
     let exposureLoggedForThisPage = false;
-    // P91: tracks what classifySegments() was last actually called with, so
-    // the debounced rescan below can tell "content genuinely changed since
-    // we last classified" from "nothing new, don't bother reclassifying".
+    // What classifySegments() was last called with — lets the debounced rescan skip unchanged
+    // text. (P91)
     let lastClassifiedSegmentsKey = null;
-    // P91: bounds how many late-boot reclassify retries this page/route
-    // gets — see TEXT_RECLASSIFY_MAX_ATTEMPTS's own comment. Reset on each
-    // genuine SPA route change (handleSoftNavigation() below), since a new
-    // route can independently need its own late-boot grace period.
+    // Late-boot reclassify retries left; reset per route. (P91)
     let textReclassifyAttemptsRemaining = TEXT_RECLASSIFY_MAX_ATTEMPTS;
-    // P90: bumped on every classifySegments() call; a response is only
-    // applied if it's still the MOST RECENTLY issued request by the time it
-    // arrives — otherwise it's a stale response from a superseded call
-    // (now a real possibility with multiple classifySegments() call sites:
-    // initial load, P90's SPA-route reclassify, P91's late-boot retry) and
-    // applying it would overwrite newer, more correct state with older data.
+    // Bumped per classifySegments() call; a response applies only if it is still the latest (a
+    // stale one would overwrite newer state). (P90)
     let classifyRequestId = 0;
-    // P78 (i18n): sensible default while the real preference loads
-    // (matches i18n.js's DEFAULT_UI_LANGUAGE) — updated in place, then
-    // re-rendered, once chrome.storage.local resolves below. Async, so an
-    // extremely early render() (the very next line) may briefly use the
-    // default before the real value arrives; renderBadges() re-runs on
-    // every state change anyway, so this self-corrects immediately.
+    // Default until the stored language loads, then re-render. (P78)
     let uiLanguage = DEFAULT_UI_LANGUAGE;
-    // 2026-09-11 UX fix: which badge "kind" ('ad'/'content') the user has
-    // closed via its own "×" — renderBadges() is rebuilt from scratch on
-    // every rescan, so without this a closed badge would just reappear on
-    // the next one. Session/route-scoped only (reset on SPA route change
-    // below), and purely visual — unrelated to P97's per-origin whitelist,
-    // and doesn't affect recordExposure() (computed from the raw flags,
-    // before this filter, in render() below).
+    // Badge kinds the user closed with the x. renderBadges() rebuilds on every rescan, so closes are
+    // remembered here; reset on SPA route change. Visual only: unrelated to the per-origin dismiss,
+    // and recordExposure() uses the raw flags.
     let dismissedBadgeKinds = new Set();
     removeAdElements(initialAds.elements); // P49 — see removeAdElements()'s own comment
 
     function render() {
       const adFlag = decideAdFlag(latestImageSignals);
       const textFlag = decideTextFlag(latestResults);
-      // P96: log at most once per page/route, the first time either signal
-      // actually flags something — not on every re-render (render() runs on
-      // every rescan, which would otherwise massively over-count). Uses the
-      // RAW flags, not filtered by dismissedBadgeKinds — closing a badge
-      // visually shouldn't erase that it was actually found.
-      if ((adFlag || textFlag) && !exposureLoggedForThisPage) {
+      // decideAdFlag() is source-agnostic, so it is reused for canvas-game signals.
+      const canvasGameFlag = decideAdFlag(latestCanvasGameSignals.concat(...relayedCanvasGameSignals.values()));
+      // Log at most once per page/route, from the RAW flags (closing a badge does not erase a
+      // finding). (P96)
+      if ((adFlag || textFlag || canvasGameFlag) && !exposureLoggedForThisPage) {
         exposureLoggedForThisPage = true;
         recordExposure('flagged', 1);
       }
-      renderBadges(aggregate(latestResults), adFlag, textFlag, latestUntranslatableCount, uiLanguage, dismissedBadgeKinds, (kind) => {
-        dismissedBadgeKinds.add(kind);
-        render();
-      });
+      renderBadges(
+        aggregate(latestResults),
+        adFlag,
+        textFlag,
+        canvasGameFlag,
+        latestUntranslatableCount,
+        uiLanguage,
+        dismissedBadgeKinds,
+        (kind) => {
+          dismissedBadgeKinds.add(kind);
+          render();
+        }
+      );
     }
 
     chrome.storage.local.get(UI_LANGUAGE_STORAGE_KEY, (result) => {
@@ -1406,106 +1402,79 @@ function renderBadges(best, adFlag, textFlag, untranslatableCount, lang, dismiss
       }
     });
 
-    // P73: render immediately if the initial synchronous scan already found
-    // ads — the AD badge is independent of text classification (which can
-    // take several seconds, especially on the first run downloading the
-    // model) and shouldn't wait on it. Harmless no-op if nothing was found
-    // (render() itself is a no-op with nothing to show yet).
+    // Accumulate ad signals (never replace: removed elements do not reappear in later scans).
+    function addAdSignals(signals) {
+      if (signals.length === 0) return;
+      latestImageSignals = latestImageSignals.concat(signals);
+      render();
+    }
+
+    function rescanAds() {
+      const fresh = extractAdSignals();
+      removeAdElements(fresh.elements);
+      addAdSignals(fresh.signals);
+    }
+
+    // Merge with dedupe: nothing is removed for canvas games, so the same match recurs on every scan.
+    function scanCanvasGame(options) {
+      const merged = mergeCanvasGameSignals(latestCanvasGameSignals, extractCanvasGameSignals(options).signals);
+      if (merged.length > latestCanvasGameSignals.length) {
+        latestCanvasGameSignals = merged;
+        render();
+      }
+    }
+
+    topRelayHandler = (message) => {
+      if (message.op === 'clear') relayedCanvasGameSignals.delete(message.frameId);
+      else {
+        const clean = (Array.isArray(message.signals) ? message.signals : [])
+          .filter((s) => s && typeof s.label === 'string')
+          .map((s) => ({ label: s.label, sequence: String(s.sequence || '') }));
+        if (clean.length > 0) relayedCanvasGameSignals.set(message.frameId, clean);
+      }
+      render();
+    };
+
+    // Render immediately so the ad badge does not wait for text classification (seconds on the
+    // first model download). (P73)
     render();
 
-    // Root cause N / P37 (improvements.txt), from a user bug report: the ad
-    // detector "only worked once" — flagged a genuinely ad-filled page the
-    // first time, then found nothing on a refresh of the SAME page, then
-    // nothing on a different ad-filled site either. extractAdSignals() is
-    // pure/deterministic (no randomness), so the same page producing
-    // different results on a refresh pointed at a TIMING race instead: many
-    // ad networks inject their <img>/<iframe> creative well after the page
-    // finishes loading (real examples collected for this project used
-    // loading="lazy"), so a single one-shot scan at document_idle can miss
-    // ads that haven't been injected into the DOM yet — non-deterministic
-    // run to run depending on network/cache timing. A MutationObserver
-    // re-checks ad signals ONLY (cheap/synchronous, no NLI/translation)
-    // whenever the DOM changes, debounced, instead of scanning exactly
-    // once. Self-limiting: disconnects after 15s, since lazy ad networks
-    // typically finish well before then and this isn't meant to be a
-    // live-monitoring feature running for a page's entire lifetime.
-    // Late-discovered ads are removed too (P49), not just reported — the
-    // user explicitly confirmed this should apply retroactively.
-    //
-    // P54 (root cause Z): a real bug report — some ads (e.g. adcenter.cx
-    // banners) reappeared immediately after being deleted. Root cause:
-    // removeAdElements() used to be called ONLY inside the
-    // "signal count increased" branch below, but that count is checked
-    // against a running total (latestImageSignals.length) — if a site
-    // removes N ads and reinserts N replacement ads, the count never goes
-    // up, so the branch (and the removal call inside it) never re-fires,
-    // even though the freshly-reinserted elements themselves were never
-    // removed. Fix: call removeAdElements() unconditionally on every
-    // debounced rescan — it's idempotent (skips already-disconnected
-    // elements, see its own comment), so calling it every pass is safe.
-    // The count comparison is kept, but now only gates the badge
-    // re-render, which is a cheaper/cosmetic decision than removal.
-    // P83 (root cause QQ): refactored from an anonymous one-shot IIFE into
-    // a named, re-callable function — see the pageshow/bfcache handler
-    // below, which needs to start a FRESH observer window, not just run
-    // once at initial page load.
+    // Path 2 needs live re-measurement (responsive canvas, late <title>). Restarted on SPA route
+    // change. (P117)
+    const canvasGamePoller = createCanvasGamePoller({
+      isIdentified: () => latestCanvasGameSignals.length > 0,
+      scan: () => scanCanvasGame({ quiet: true })
+    });
+    canvasGamePoller.start();
+
+    // Lazy ad networks inject creatives after document_idle, so a one-shot scan misses them (root
+    // cause N, P37). A MutationObserver re-checks ad signals (cheap, synchronous, no NLI), debounced
+    // 500 ms, for ~2 minutes (P55; a site that re-inserts removed ads forever can still outlast it).
+    // removeAdElements() runs on EVERY debounced pass, not only when the signal count rises: a site
+    // that removes N ads and re-inserts N replacements never raises the count (P54, root cause Z).
+    // Named and re-callable so a bfcache restore can start a fresh window (P83).
     function watchForLateAds() {
       let debounceTimer = null;
       const observer = new MutationObserver((mutations) => {
-        // P57 (root cause BB): a fast path, checked synchronously on
-        // EVERY mutation batch (not just once per 500ms debounce window
-        // below) — a real user report found a freshly-inserted ad (a
-        // Next.js Image component, mounted by client-side hydration after
-        // the initial scan) visibly "persisting" for up to the 500ms
-        // debounce window before being removed. Only handles DIRECT
-        // signal matches on newly-added <img>/<iframe> elements (cheap:
-        // just the added nodes, not a full-document rescan) — P48 cluster
-        // inference still needs the complete candidate list and stays on
-        // the slower debounced rescan below.
-        //
-        // P60 (root cause FF): a follow-up report on the SAME cm88 catfish
-        // banner — it now injects almost as fast as every other ad (<1s
-        // slower) but still took 17-20s to actually be removed, a huge gap
-        // inconsistent with either the fast path above or the 500ms
-        // debounced rescan below. The observer below only ever watched
-        // `childList` (nodes being added/removed) — if this element is
-        // inserted early as a bare placeholder and only gets its
-        // identifying attributes (alt/src) populated moments later by a
-        // lazy-load script, without any OTHER node being added/removed
-        // anywhere on the page in between, NEITHER the fast path NOR the
-        // debounced rescan would ever re-fire — the element would sit
-        // there, already unqualifying at insertion time, until some
-        // unrelated childList mutation elsewhere on the page happened to
-        // restart the cycle. Now also watching `attributes` (scoped to the
-        // handful that actually matter for qualification) so an existing
-        // element becoming identifiable AFTER insertion is caught directly,
-        // not by coincidence.
-        // P73 (root cause KK): the fast path below used to ONLY remove
-        // qualifying elements — it never fed their signals into
-        // latestImageSignals or called render(), so the badge never
-        // reflected anything this path caught. A real report showed the
-        // consequence: 5 ad banners, all independently brand-matching
-        // (Net88/Gem88/UK88/cm88/Yo88), got found and removed together —
-        // almost certainly by THIS fast path, given they arrived in one
-        // mutation batch — but the badge still showed a stale "borderline"
-        // text-only reading, with no ad badge at all. Worse, because the
-        // debounced rescan below only finds elements STILL PRESENT in the
-        // DOM, and the fast path had already deleted them by the time it
-        // ran, the debounced rescan's own re-scan found nothing left to
-        // report either — the detection was real and the removal worked,
-        // but the badge silently never learned about it. Fixed by
-        // recording each qualifying element's signal here too.
+        // Fast path, run synchronously on every mutation batch: newly added or newly identifiable
+        // <img>/<iframe> elements are evaluated and removed at once instead of waiting for the debounce
+        // (P57). Attribute changes are observed too, since lazy-load scripts set alt/src after insertion
+        // (P60). Matches are recorded and rendered (P73: they used to be removed without the badge ever
+        // learning of them, and the debounced scan then found nothing left). Cluster inference (P48) needs
+        // the full candidate list, so it stays on the debounced path.
         const fastPathMatches = [];
         const fastPathSignals = [];
+        const consider = (el) => {
+          const evaluation = evaluateAdCandidate(el);
+          if (!evaluation.qualifies) return;
+          fastPathMatches.push(el);
+          fastPathSignals.push(evaluation.signal);
+        };
         for (const mutation of mutations) {
           if (mutation.type === 'attributes') {
             const el = mutation.target;
             if (el.nodeType === Node.ELEMENT_NODE && el.matches('img, iframe') && !el.closest(AD_EXCLUDED_ANCESTOR_SELECTOR)) {
-              const evaluation = evaluateAdCandidate(el);
-              if (evaluation.qualifies) {
-                fastPathMatches.push(el);
-                fastPathSignals.push(evaluation.signal);
-              }
+              consider(el);
             }
             continue;
           }
@@ -1517,54 +1486,22 @@ function renderBadges(best, adFlag, textFlag, untranslatableCount, lang, dismiss
                 : Array.from(node.querySelectorAll ? node.querySelectorAll('img, iframe') : []).filter(
                     (el) => !el.closest(AD_EXCLUDED_ANCESTOR_SELECTOR)
                   );
-            for (const el of targets) {
-              const evaluation = evaluateAdCandidate(el);
-              if (evaluation.qualifies) {
-                fastPathMatches.push(el);
-                fastPathSignals.push(evaluation.signal);
-              }
-            }
+            targets.forEach(consider);
           });
         }
         if (fastPathMatches.length > 0) {
           removeAdElements(fastPathMatches);
-          latestImageSignals = latestImageSignals.concat(fastPathSignals);
-          render();
+          addAdSignals(fastPathSignals);
         }
 
         if (debounceTimer) return;
         debounceTimer = setTimeout(() => {
           debounceTimer = null;
-          const fresh = extractAdSignals();
-          removeAdElements(fresh.elements);
-          // P73: ACCUMULATE, don't replace — elements already found (and
-          // removed, by either this pass or the fast path above) are gone
-          // from the DOM and will never reappear in a later `fresh` scan,
-          // so replacing latestImageSignals wholesale would silently drop
-          // them from the badge the moment a LATER pass found even one
-          // new signal. Re-rendering on every non-empty fresh scan (not
-          // just when the running total increases) keeps the badge
-          // current without this footgun.
-          if (fresh.signals.length > 0) {
-            latestImageSignals = latestImageSignals.concat(fresh.signals);
-            render();
-          }
-          // P91 (root cause SS): a real report — a service-worker-backed
-          // site rendered only a loading-placeholder shell at document_idle
-          // (root went from 0 to 4 children ~536ms after `load`), so the
-          // one-shot classifySegments() call at the bottom of main() had
-          // nothing real to classify yet — it sent the placeholder text
-          // itself ("chikari didn't finish loading.") and never learned
-          // about the site's actual content once it finally mounted. This
-          // observer is already re-scanning the DOM for ad signals on every
-          // mutation batch; extending the same debounced pass to also
-          // re-extract TEXT segments and reclassify whenever they've
-          // genuinely changed since the last attempt closes the same gap
-          // for text that P54/P57/P60 already closed for ad images —
-          // capped via textReclassifyAttemptsRemaining so this can't turn
-          // into an unbounded reclassify loop on a page whose text keeps
-          // changing for other reasons (see TEXT_RECLASSIFY_MAX_ATTEMPTS's
-          // own comment).
+          rescanAds();
+          scanCanvasGame(); // canvas-game signals on the same debounced cadence (P109)
+          // Late-boot text (P91, root cause SS): a service-worker PWA rendered only a loading placeholder
+          // at document_idle, so the one-shot classify saw placeholder text. The same debounced pass
+          // re-extracts text and reclassifies if it changed, capped by textReclassifyAttemptsRemaining.
           if (textReclassifyAttemptsRemaining > 0) {
             const freshSegments = extractSegments();
             const freshKey = JSON.stringify(freshSegments);
@@ -1583,100 +1520,45 @@ function renderBadges(best, adFlag, textFlag, untranslatableCount, lang, dismiss
           attributeFilter: ['src', 'alt', 'title', 'width', 'height', 'class', 'id']
         });
       }
-      // P55 (root cause Z): 15s was long enough for one-time lazy-load
-      // injection (the original problem this observer solved) but too
-      // short to keep up with a site that actively re-inserts removed ads
-      // — a different, longer-running problem. Extended to ~2 minutes as
-      // reasonable hardening; this does NOT fully solve indefinite
-      // re-injection (a site retrying forever would still eventually
-      // outlast this), just outlasts realistic real-world cases.
+      // Observer lifetime ~2 minutes. (P55)
       setTimeout(() => observer.disconnect(), 120000);
     }
     watchForLateAds();
 
-    // P83 (root cause QQ): a real report — ad removal "didn't work at all"
-    // on some page loads (not a single ad removed), but a full refresh of
-    // the SAME page fixed it every time. Classic symptom of Chrome's back/
-    // forward cache (bfcache): restoring a page from it does NOT re-run
-    // content scripts — document_idle, and everything in main() above,
-    // never fires again — while a full refresh always bypasses bfcache
-    // entirely, which is exactly why it "just worked." The pageshow
-    // event's `persisted` flag is Chrome's own signal for "this page was
-    // just restored from bfcache, not freshly loaded." On that signal: an
-    // immediate rescan (catches ads already sitting in the DOM at the
-    // moment of restoration) AND a FRESH watchForLateAds() call (catches
-    // ads the site's own script inserts asynchronously shortly after
-    // resuming — the ORIGINAL 120-second observer window may have already
-    // elapsed and disconnected long before the user navigated away and
-    // back, especially for a page they'd already been browsing a while).
+    // bfcache restores do not re-run content scripts (P83, root cause QQ — "ad removal didn't work,
+    // a refresh fixed it"). pageshow.persisted triggers an immediate rescan and a fresh observer
+    // window.
     window.addEventListener('pageshow', (event) => {
       if (!event.persisted) return;
-      const fresh = extractAdSignals();
-      removeAdElements(fresh.elements);
-      if (fresh.signals.length > 0) {
-        latestImageSignals = latestImageSignals.concat(fresh.signals);
-        render();
-      }
+      rescanAds();
+      scanCanvasGame(); // bfcache keeps the page, so earlier canvas-game signals stay valid: merge, don't replace
       watchForLateAds();
     });
 
-    // P87 (root cause QQ follow-up): P83's bfcache fix didn't fully resolve
-    // the "ad removal didn't work, refresh fixed it" report — SPA (single-
-    // page-app) client-side route changes are a separate, likely MORE
-    // common cause of the exact same symptom. Sites like the ones this
-    // project has been tested against (Next.js-based) commonly navigate
-    // between "pages" via the History API (history.pushState/replaceState)
-    // rather than a real browser navigation — the URL and on-screen content
-    // change, but document_idle never fires again, so main() never
-    // restarts, and if the ORIGINAL watchForLateAds() window (120s) had
-    // already elapsed by the time the user browsed to a DIFFERENT in-app
-    // route, nothing would ever notice that route's ads. A real refresh
-    // always forces a genuine navigation, restarting everything fresh —
-    // exactly why it "just worked" every time. Wrapping pushState/
-    // replaceState (a standard, low-risk technique — the original method
-    // is always called via .apply(), so page behavior is unaffected) plus
-    // listening for popstate (back/forward within an SPA) covers the two
-    // ways a client-side router changes the URL.
-    // P90 (root cause RR): a real report — the CONTENT badge showed a
-    // flagged score, but manually checking every segment actually on the
-    // page found nothing close to it. Root cause: a client-side (SPA) route
-    // change is logically a DIFFERENT page, but this handler never reset
-    // latestResults/latestUntranslatableCount, and never reset
-    // latestImageSignals either (only ever concatenated new ad signals onto
-    // it) — so both the TEXT classification (score, label, the "borderline"
-    // vs "flagged" state, and the console's "per-segment results" log) and
-    // the running ad-signal list kept describing whichever route was loaded
-    // at the ORIGINAL document_idle, no matter how many further in-app
-    // routes the user visited afterward. P83/P87 already re-scan ADS
-    // freshly on every route change (the elements themselves genuinely do
-    // get found/removed correctly) — the bug was specifically that the
-    // OLD route's accumulated results/signals were never cleared, so a
-    // stale reading kept being re-rendered (render() below) on top of
-    // whatever the new route's own scan found. Reset first, then treat this
-    // exactly like a fresh page: rescan ads AND re-run the full text
-    // extract+classify round trip (classifySegments(), factored out of
-    // main()'s own tail for exactly this reuse).
+    // SPA route changes (History API / popstate) do not re-run content scripts either (P87).
+    // Wrapping pushState/replaceState (the original is always called) plus popstate covers client-side
+    // routing. A route change is logically a NEW page (P90, root cause RR): stale text results and
+    // signals used to keep describing the first route, so a flagged badge could describe content no
+    // longer on the page. Reset everything, then rescan ads and re-run the full classify.
     let lastKnownHref = location.href;
     function handleSoftNavigation() {
       if (location.href === lastKnownHref) return;
       lastKnownHref = location.href;
       latestImageSignals = [];
+      latestCanvasGameSignals = []; // P109: a new SPA route is a new page for this too
       latestResults = [];
       latestUntranslatableCount = 0;
-      // P96: a new SPA route is logically a new "page" for exposure-logging
-      // purposes too, same reasoning as the resets above.
+      // New route = new page: exposure logging. (P96)
       exposureLoggedForThisPage = false;
-      // 2026-09-11 UX fix: a badge closed on the OLD route shouldn't stay
-      // hidden on a new one that hasn't shown anything yet — same "new
-      // route is a new page" reasoning as the other resets here.
+      // Badges closed on the old route come back on the new one.
       dismissedBadgeKinds = new Set();
-      // P91: a new route gets its own late-boot grace period — it can
-      // independently render an initial loading placeholder before its real
-      // content mounts, same as a fresh page load can.
+      // Fresh late-boot reclassify budget. (P91)
       textReclassifyAttemptsRemaining = TEXT_RECLASSIFY_MAX_ATTEMPTS;
       const fresh = extractAdSignals();
       removeAdElements(fresh.elements);
       latestImageSignals = fresh.signals;
+      latestCanvasGameSignals = extractCanvasGameSignals().signals; // P109
+      canvasGamePoller.start(); // P117: new route, new identity/canvas — poll again
       render(); // clears any stale badge immediately, before classifySegments()'s async round trip resolves
       classifySegments(extractSegments());
       watchForLateAds();
@@ -1691,20 +1573,13 @@ function renderBadges(best, adFlag, textFlag, untranslatableCount, lang, dismiss
     }
     window.addEventListener('popstate', handleSoftNavigation);
 
-    // P90 (root cause RR): factored out of the bottom of main() so
-    // handleSoftNavigation() (below) can re-run the SAME classify round
-    // trip for a new SPA route, not just the ad-signal rescan it already
-    // did — see handleSoftNavigation()'s own comment for the bug this
-    // closes. P91: also called from watchForLateAds()'s debounced rescan
-    // now (late-boot retry) — see classifyRequestId's own comment above for
-    // why a stale-response guard became necessary once there were multiple
-    // call sites that can each fire while an earlier call is still pending.
+    // Shared by the initial load, a new SPA route (P90) and the debounced late-boot retry (P91).
+    // Several calls can be in flight, hence the stale-response guard.
     function classifySegments(newSegments) {
       const requestId = ++classifyRequestId;
       lastClassifiedSegmentsKey = JSON.stringify(newSegments);
       if (newSegments.length === 0) {
-        // Nothing worth sending to the classifier (yet — the observer above
-        // is still watching for late ad injections even in this branch).
+        // Nothing to classify (yet); the observer keeps watching.
         render();
         return;
       }

@@ -1,0 +1,135 @@
+FEATURE PLAN — classifier, risk scoring, canvas games
+=====================================================
+
+Three initiatives. Product-only phase: surveys, academic evaluation and school integration are a
+later phase; scam/phishing/dark patterns are not a focus. Condensed 2026-09-20 (was ~1,100 lines);
+designs for unbuilt work are kept, finished work is summarized. See architecture.txt for what
+exists, improvements.txt for reverted ideas (do not re-litigate: multi_label:true, the P92/P95/
+P107 reverts, translate-then-classify stays).
+
+STATUS
+  1 Fine-tuned English classifier  — data pipeline built; labeling/training/swap NOT built.
+  2 Temporal risk scoring          — designed only, NOT built.
+  3 Canvas-rendered social casino  — Layer 1 DONE (P109-P120); Layer 2 dropped; Layer 3 deferred.
+Suggested order for one person: keep collecting data (slow, start early) -> Initiative 2 PR-1+PR-2
+(fast, independent) -> the classifier code that needs no data (train.py, export, worker diff) ->
+train and cut over last.
+
+
+INITIATIVE 1 — Fine-tuned English classifier (replaces zero-shot)
+------------------------------------------------------------------
+Why: the zero-shot model cannot separate gambling from unrelated text on confidence alone (root
+cause TT: "MySydney Entry and Scholarship Scheme" scores ad 0.878 vs neutral 0.541 and solo-flags a
+page) and costs one forward pass per label (VV). A fine-tuned 1-pass softmax classifier fixes both.
+Weights go to a PUBLIC Hugging Face Hub repo and are fetched like the current model
+(env.allowLocalModels=false unchanged; manifest unchanged). English-only: text is translated first.
+
+Taxonomy (v1, 3 classes; the ad label is dropped — every real ad in the project's history was
+caught by the pattern path, and the ad label mislabeled operator sites, UU):
+  social_casino  "a social casino or free-coin casino-style game"
+  non_gambling   "general content unrelated to gambling or casino games" (= NEUTRAL_LABEL)
+  gambling_operator "gambling operator websites"
+  v2 sub_tags (metadata only in v1): gambling_news, anti_gambling (anti_gambling is the only real fix
+  for warning-vs-promoting articles both being full of gambling keywords).
+Known accepted gap: third-party promotional copy (affiliate/review sites) has no clean class.
+Code impact of the label change: i18n.js LABEL_DISPLAY_KEYS gets label_gambling_operator replacing
+label_gambling_ad (en + vi); NEUTRAL_LABEL, aggregate(), decideTextFlag(), neutralScoreOf() need no
+change.
+
+Data (JSONL, one example per line):
+  {"text","label","sub_tags":[],"lang":"en","source":"seed_mined|user_capture|public_corpus|
+   hard_negative","labeled_by":"human|llm","reviewed":true,"date_added","notes"}
+- BUILT: training/collector (interactive Alt+C, automated urls.txt), translate.js (English text in
+  translated.jsonl, originals kept), label_cli.js (manual labeling into contributed.jsonl; shows
+  only translated candidates; skips already-labeled text).
+- NOT BUILT: (a) seed set of ~15-20 hand-written examples (mechanics smoke test only): LUCKY88 ->
+  operator; "1,047,690,633,338 VND Recent big win ..." and "At Ty Phu Quy ..." -> social_casino;
+  hard negatives: MySydney (TT), "Deals around the world" (TT), "Pre-Communicator" (A), "Adjust how
+  often you receive digest emails ..." (D); "net88 popup ads"/"rikvip" -> operator. (b) negative
+  bootstrap: a public news corpus (e.g. AG News) as non_gambling volume PLUS a smaller
+  promotional/product-copy hard-negative bucket (root cause D is the class that broke the model).
+  Include "mostly neutral chunk with one small gambling snippet" examples (chunk-dilution, ZZ).
+  (c) training/label.py: LLM pre-label with a flagging rule that forces human review of short
+  segments (< ~40 chars), keyword/label disagreements, and low self-reported confidence (to avoid
+  learning the LLM's own blind spots). Needs an LLM provider/API-key decision. (d) optional bulk
+  "label all remaining segments on this page as X" action in label_cli.js.
+- Public datasets assessed 2026-09-13, none usable wholesale: Indonesian multimodal set (wrong
+  language, binary labels); Online-Casino-Text-Data (37,856 English rows, article-length
+  affiliate/review copy — at most a curated, chunked operator supplement); ICAST-ES paper (no
+  public data). None supplies social_casino, which is why the collector exists.
+- Volume target (placeholder): ~150-300 labeled examples per class before expecting to beat
+  zero-shot.
+
+Training / export (NOT BUILT): distilbert-base-uncased, AutoModelForSequenceClassification with 3
+labels, stratified split, class weighting (highly imbalanced); train on a Kaggle notebook
+(training/kaggle_train.ipynb; HF token in Kaggle Secrets; upload training/data as a Dataset);
+export with optimum to ONNX, int8-quantize, producing config.json, tokenizer files and
+onnx/model_quantized.onnx (same layout as Xenova/bart-large-mnli). checkpoints/ are gitignored.
+Integration (only classifier-worker.js changes; content.js/offscreen.js untouched except removing
+the now-dead candidateLabels from the worker message): pipeline('text-classification', NEW_ID)
+called with top_k:null and reshaped to {sequence, labels, scores} so content.js sees the same shape.
+Thresholds (0.75 / 0.85 / 0.15) were tuned for independent sigmoid scores and MUST be re-validated
+for a softmax head; keep both qualification paths as a safety net until a validation round shows
+confidence alone is trustworthy. Acceptance test before cutover: MySydney must NOT qualify on
+confidence; LUCKY88 should qualify on raw confidence, not only via keywords. Keep zero-shot easy to
+revert until a live round confirms.
+Environment note: `npm install` in training/collector downloads Chromium; on minimal Linux/WSL run
+`npx playwright install-deps` (needs sudo) or supply libnspr4/libnss3/libasound2 via
+LD_LIBRARY_PATH.
+
+
+INITIATIVE 2 — Temporal risk scoring + graduated intervention (NOT BUILT)
+-------------------------------------------------------------------------
+Gap: detection is stateless per page; the vision calls for frequency/duration/trend and gradual
+response. Only the counts-only exposure log exists.
+Scope: PER-ORIGIN gates behavior (extends the exposure log). A cross-site aggregate would be a
+sensitive-site history dump, so at most one coarse global daily scalar
+(GLOBAL_EXPOSURE_SUMMARY {date:{flaggedLoads,flaggedVisibleMs}}, no per-origin breakdown), shown
+in the popup only, gating nothing.
+Storage: exposureLog[host][date] gains flaggedVisibleMs (old entries read as 0). No total-visit
+counting (broader collection than anything today).
+Duration: Page Visibility — accumulate visible ms only while the page is flagged (adFlag||textFlag||
+canvasGameFlag); flush on visibilitychange->hidden, pagehide and a ~15 s periodic flush (a hard tab
+close may not fire pagehide; best effort).
+Score (explainable, placeholder weights; return the component breakdown, not just the number):
+  freqScore     = min(1, flaggedLoadsLast7 / 5)
+  durationScore = min(1, flaggedMsLast7 / 30 min)
+  trendScore    = clamp((last7/7 / max(baseline days 8-30 per day, 0.01) - 1) / 2, 0, 1)
+  risk = 100 * (0.4 freq + 0.3 duration + 0.3 trend)
+Tiers (reuse the badge system; NO new destructive DOM power): 0 (<25) badge only; 1 (25-59) extra
+line on the content badge ("Flagged on N loads this week"); 2 (60-84) a dismissible "pause and
+reconsider" panel once per page load (no forced delay); 3 (>=85) additive dimmed overlay with an
+always-available "I understand, continue" — added, not removed, and triggered by the temporal score
+not by text classification (so the text classifier gains no DOM power; deleting content is this
+project's biggest false-positive risk, V/Y/HH). One popup toggle (default ON) gates tiers 1+.
+Slices: PR-1 schema + Page Visibility (additive), PR-2 shadow mode (pure scoring function,
+console-log {score,tier,breakdown}, no UI) — recommended first, PR-3 tier 1 + toggle, PR-4 tier 2,
+PR-5 tier 3 + global scalar + popup. Check PR-2 against the user's own real exposure data before any
+visible tier.
+
+
+INITIATIVE 3 — Canvas-rendered social casino detection
+-------------------------------------------------------
+Layer 1 DONE (details: architecture.txt section 5; history: improvements.txt 1.5, changes.txt R51-
+R60): attribute path (P111), identity+canvas path (P117), iframe identity and blank frames (P119),
+badge on the top frame (P120). Cross-frame classify dedup (an old open item) is moot: iframes no
+longer classify.
+Layer 2 (network fingerprinting via webRequest) — dropped. Revisit only if live tests show the
+signature approach under-covers, and evaluate the permission ask separately.
+Layer 3 (same-origin canvas PIXEL classification, getImageData) — deferred; it is a separate
+vision-model project (screenshots as data, a second model, own false-positive profile: WebGL
+dataviz/drawing apps look like slot machines). If ever done: gate on a runtime try/catch around
+getImageData (taint, not assumed origin structure); badge-only, never touch or close the canvas.
+Remaining verification for Layer 1: live pages (a real JPSC-type casino page, DoubleDown behind
+login, Facebook Instant Games), memory cost of blank-frame instances on ad-heavy pages, a
+parent-fullscreened iframe, and false-positive sweeps on canvas-heavy non-game sites (drawing app,
+WebGL demo, dashboard).
+
+
+HOUSEKEEPING
+------------
+.gitignore excludes training/.venv/, training/checkpoints/, training/collector/node_modules/ and
+the old in-repo collector profile (data/*.jsonl and collector source ARE committed). Every
+initiative logs to changes.txt and improvements.txt as it lands; docs/testing.md should gain the
+two TT adversarial phrases (classifier), a "does the score match my browsing" check (scoring) and
+canvas false-positive sites (canvas games) as standing regression checks.

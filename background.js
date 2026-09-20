@@ -1,34 +1,20 @@
-// background.js — MV3 service worker
-//
-// Role: only ensures the offscreen document exists. It does NOT relay the
-// classification call itself anymore — MV3 service workers can be
-// recycled by Chrome while idle, even mid-await, and model loading /
-// inference can easily take longer than that idle window (especially the
-// first run, downloading the weights). That was causing "message channel
-// closed before a response was received". The offscreen document has no
-// such idle-recycling problem, so content.js now talks to it directly for
-// the actual classification (see content.js) — this worker's only job is
-// the fast, cheap step of making sure that document exists first.
+// background.js — MV3 service worker. Ensures the offscreen document exists, brokers storage writes
+// the offscreen document cannot make, owns the toolbar badge and first-run welcome page, reverts
+// gambling tab hijacks, and answers iframe -> top-frame messages. It does NOT relay classification:
+// a service worker can be recycled mid-await and model inference outlives its idle window, so
+// content.js talks to the offscreen document directly.
 
-// P78 (i18n): classic (non-module) MV3 service workers support
-// importScripts() — the same mechanism this project uses everywhere else
-// to share code across execution contexts with no bundler (see
-// content_scripts' js array in manifest.json for content.js/i18n.js).
-// Defines UI_LANGUAGE_STORAGE_KEY, DEFAULT_UI_LANGUAGE, t(), STRINGS.
+// Shares i18n.js (no bundler): UI_LANGUAGE_STORAGE_KEY, DEFAULT_UI_LANGUAGE, t(), STRINGS.
 importScripts('i18n.js');
 
 const OFFSCREEN_DOCUMENT_PATH = 'offscreen.html';
 let creatingOffscreenDocument = null;
 
-// Bookkeeping for the toolbar popup's benefit (see popup.js): which
-// built-in-translation model download(s) still need a user gesture to
-// start. offscreen.js can't write this to chrome.storage.local itself —
-// offscreen documents turn out to have a much narrower extension-API
-// surface than other extension pages (confirmed by two rounds of user bug
-// reports: chrome.runtime messaging works there, chrome.storage.local does
-// not) — so it relays through this service worker instead, which is a
-// normal, fully-privileged extension context.
+// Built-in-translation model downloads still awaiting a user gesture (read by popup.js).
+// offscreen.js cannot write chrome.storage.local (offscreen documents lack it), so it relays
+// through this worker.
 const PENDING_DOWNLOADS_KEY = 'pendingTranslationDownloads';
+const TRANSLATION_PANEL_DISMISSED_KEY = 'translationPanelDismissed'; // must match popup.js (P121)
 
 async function markTranslationPending({ languageDetector, sourceLanguage } = {}) {
   const { [PENDING_DOWNLOADS_KEY]: pending = { languageDetector: false, sourceLanguages: [] } } =
@@ -55,56 +41,38 @@ async function clearTranslationPending({ languageDetector, sourceLanguage } = {}
   if (changed) await chrome.storage.local.set({ [PENDING_DOWNLOADS_KEY]: pending });
 }
 
-// P78 (i18n): the user's chosen display language for badges/popup/
-// toolbar text — set once, on first install, via welcome.html's language
-// picker (see the onInstalled listener and the SET_UI_LANGUAGE message
-// handler below). Defaults to DEFAULT_UI_LANGUAGE (i18n.js) for any
-// install that predates this feature and so never saw the welcome page —
-// that default is 'vi', matching this extension's original all-
-// Vietnamese behavior, so an existing user sees no change.
+// UI display language, chosen once on first install via welcome.html. Older installs default to
+// DEFAULT_UI_LANGUAGE ('vi', the original behavior). (P78)
 async function setUiLanguage(language) {
   const lang = language === 'en' ? 'en' : 'vi';
   await chrome.storage.local.set({ [UI_LANGUAGE_STORAGE_KEY]: lang });
-  // Previously this was unconditional on EVERY install regardless of who
-  // was using it — now gated on the user's own choice: only pre-seed the
-  // vi->en translator (+ language detector) if they picked Vietnamese.
-  // An 'en' choice still allows on-demand translation later (content.js
-  // marks a page's language as pending normally, same as always) — it
-  // just isn't pre-seeded at install time for a user unlikely to need it.
+  // Pre-seed the vi->en translator (+ detector) only for Vietnamese users; English users are
+  // prompted on demand.
   if (lang === 'vi') {
     await markTranslationPending({ languageDetector: true, sourceLanguage: 'vi' });
   }
   await updateToolbarBadge(); // refresh the tooltip text for the new language immediately
 }
 
-// On first install (not on every dev-reload — chrome.runtime.onInstalled's
-// reason is 'update' for those, not 'install'), open a simple bilingual
-// language-choice page instead of going straight to the translation-setup
-// popup — see welcome.html/welcome.js. That page redirects to popup.html
-// itself once a language is chosen (for 'vi': popup.html is where the
-// actual, gesture-gated translator download happens; for 'en': there's
-// nothing to pre-download, so welcome.html just confirms and stops).
+// First install only (not dev reloads): open the bilingual welcome page, which redirects to the
+// popup where the gesture-gated translator download happens. (P78)
 chrome.runtime.onInstalled.addListener((details) => {
   if (details.reason !== 'install') return;
   chrome.tabs.create({ url: chrome.runtime.getURL('welcome.html') });
 });
 
-// improvements.txt root cause O / P39: "most convenient way for the user"
-// to learn translation needs to be enabled — a badge on the toolbar icon
-// itself (Chrome's standard "there's something to look at" pattern, no
-// popup forced open, no extra permission needed beyond the existing
-// "action" key). Reacts to chrome.storage.onChanged below rather than
-// being called explicitly everywhere pending state changes, so it stays
-// correct regardless of who wrote to storage — markTranslationPending()/
-// clearTranslationPending() in this file, or popup.js writing directly
-// after a successful download.
+// Toolbar "!" while a translation download is pending (P39, root cause O). Reacts to storage
+// changes, so it is correct whoever wrote them.
 async function updateToolbarBadge() {
-  const { [PENDING_DOWNLOADS_KEY]: pending, [UI_LANGUAGE_STORAGE_KEY]: uiLanguage } = await chrome.storage.local.get([
-    PENDING_DOWNLOADS_KEY,
-    UI_LANGUAGE_STORAGE_KEY
-  ]);
+  const {
+    [PENDING_DOWNLOADS_KEY]: pending,
+    [UI_LANGUAGE_STORAGE_KEY]: uiLanguage,
+    [TRANSLATION_PANEL_DISMISSED_KEY]: panelDismissed
+  } = await chrome.storage.local.get([PENDING_DOWNLOADS_KEY, UI_LANGUAGE_STORAGE_KEY, TRANSLATION_PANEL_DISMISSED_KEY]);
   const lang = uiLanguage || DEFAULT_UI_LANGUAGE;
-  const hasPending = !!(pending && (pending.languageDetector || (pending.sourceLanguages || []).length > 0));
+  // No "!" while the user has hidden the translation panel. (P121)
+  const hasPending =
+    !panelDismissed && !!(pending && (pending.languageDetector || (pending.sourceLanguages || []).length > 0));
   if (hasPending) {
     await chrome.action.setBadgeText({ text: '!' });
     await chrome.action.setBadgeBackgroundColor({ color: '#dc2626' });
@@ -116,18 +84,12 @@ async function updateToolbarBadge() {
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  // P78: also reacts to a uiLanguage change (e.g. mid-session, if ever
-  // exposed later) so the toolbar tooltip stays in the right language —
-  // setUiLanguage() already calls updateToolbarBadge() directly too, this
-  // is a robustness net in case storage is ever written another way.
-  if (area === 'local' && (changes[PENDING_DOWNLOADS_KEY] || changes[UI_LANGUAGE_STORAGE_KEY])) {
+  // Also reacts to uiLanguage changes so the tooltip stays in the right language.
+  if (area === 'local' && (changes[PENDING_DOWNLOADS_KEY] || changes[UI_LANGUAGE_STORAGE_KEY] || changes[TRANSLATION_PANEL_DISMISSED_KEY])) {
     updateToolbarBadge().catch((err) => console.warn('[background] could not update toolbar badge:', err));
   }
 });
-// Service workers can be recycled and restarted at any time — re-check
-// current storage state whenever this file (re-)runs, rather than only
-// reacting to changes from that point on, so a badge state from before a
-// restart isn't lost.
+// The service worker can restart at any time: re-check on every start.
 updateToolbarBadge().catch((err) => console.warn('[background] could not initialize toolbar badge:', err));
 
 async function hasOffscreenDocument() {
@@ -159,26 +121,15 @@ async function ensureOffscreenDocument() {
   }
 }
 
-// improvements.txt root cause CC (P58c, revised by P62): some sites
-// navigate the WHOLE page to a gambling site on any click anywhere, not
-// just a click on a visible link. Originally assumed this had to be a
-// JS click handler forcing window.location (since a native <a href>
-// only ever navigates when the anchor ITSELF is clicked) — a REAL
-// captured example proved that assumption wrong: it was transitionType
-// 'link' with a 'server_redirect' qualifier, landing on a URL carrying
-// `utm_medium=popunder`. That's a full-page overlay <a href> pointing at
-// an ad-network tracking URL, which then issues an HTTP redirect to the
-// actual gambling site — a real anchor click producing the exact same
-// "click anywhere" user experience, just via a wide/invisible overlay
-// rather than a script. See the onCommitted listener below for the
-// current (broadened) detection logic and its accepted trade-off.
+// Click-anywhere hijacks (P58c/P62, root cause CC): a real capture was transitionType 'link' with
+// a 'server_redirect' qualifier and utm_medium=popunder — a full-page overlay <a href> to an
+// ad-network URL that HTTP-redirects to the gambling site, not a JS click handler. Detection
+// therefore keys on redirect qualifiers (see onCommitted below).
 const GAMBLING_BRAND_PATTERN = /\b[a-z]{2,10}(vip|win|bet|8{1,2}|9{1,2}|\d{2,3})\b/i;
 const GAMBLING_KEYWORD_PATTERN =
   /\b(bet|betting|casino|slots?|jackpot|wager|free spins?|deposit bonus|poker|roulette|blackjack|sportsbook|no deposit|gambling|gamble)\b/i;
-// Kept in sync BY HAND with content.js's AD_BRAND_PATTERN/GAMBLING_KEYWORDS
-// — background.js is a separate execution context (a service worker)
-// with no access to content.js's scope, and this project has no shared-
-// module/bundler setup, so there's no way to import the same constant.
+// Kept in sync BY HAND with content.js (AD_BRAND_PATTERN, GAMBLING_KEYWORDS): a service worker
+// cannot import content.js and there is no bundler.
 function looksLikeGamblingUrl(urlString) {
   try {
     const url = new URL(urlString);
@@ -189,20 +140,12 @@ function looksLikeGamblingUrl(urlString) {
   }
 }
 
-// Tracks, per tab, the last committed main-frame URL that did NOT look
-// like a gambling-pattern redirect — used as the revert target, since
-// chrome.tabs.goBack() depends on session history that a script-driven
-// redirect (e.g. via history.replaceState first) could leave in a
-// state where "back" doesn't land where the user actually was.
+// Per tab: the last committed main-frame URL that did not look like a gambling redirect — the
+// revert target (goBack() is unreliable after script-driven redirects).
 const lastSafeUrlByTab = new Map();
 
-// improvements.txt root cause CC follow-up: the user confirmed this
-// hijack sometimes opens a NEW tab rather than redirecting the current
-// one. A freshly-opened tab has no prior "safe" page to revert to (or
-// its only prior navigation was 'about:blank', the usual popup-then-
-// redirect technique to dodge popup blockers) — in that case there's
-// nothing legitimate to go back to, so close the tab outright instead
-// of reverting it to a blank page and leaving it lingering open.
+// The hijack sometimes opens a NEW tab, which has no legitimate prior page (or only about:blank):
+// close it instead of reverting to a blank page. (P60)
 function revertOrCloseGamblingTab(tabId, currentUrl, sourceLabel) {
   const safeUrl = lastSafeUrlByTab.get(tabId);
   const hasRealSafeUrl = safeUrl && safeUrl !== 'about:blank';
@@ -219,23 +162,10 @@ function revertOrCloseGamblingTab(tabId, currentUrl, sourceLabel) {
   }
 }
 
-// improvements.txt root cause JJ: gemwin.biz (redirects an EXISTING,
-// already-registered tab in place) is always caught by onCommitted
-// below, but bom88.fashion (spawns a BRAND-NEW tab and immediately
-// navigates it) was never even logged — confirmed by direct testing to
-// be a true zero (service worker active throughout; a real navigation;
-// a console-filter search found nothing). Leading theory: a Chromium-
-// level race where a brand-new tab's very first navigation can commit
-// before that tab is fully registered in the browser's internal
-// extension-API bookkeeping, so onCommitted misses it.
-// chrome.webNavigation.onCreatedNavigationTarget is a DIFFERENT event,
-// tied to the SOURCE (already-registered) tab's act of opening a new
-// one — not to the new tab's own registration — so it should not be
-// subject to the same race. Used here to proactively flag freshly-
-// created tabs and watch ONLY those tabs via chrome.tabs.onUpdated (a
-// different API from webNavigation entirely) — a narrower, purpose-
-// built version of the general-purpose safety net (P71) the user
-// rejected for being implemented without confirmation first.
+// Root cause JJ: a brand-new tab's first navigation can commit before the tab is registered, so
+// onCommitted misses it (bom88.fashion was never logged). onCreatedNavigationTarget is tied to the
+// already-registered SOURCE tab, so it flags fresh tabs and a chrome.tabs.onUpdated listener
+// watches ONLY those (P72) — a scoped version of the general safety net (P71) the user rejected.
 const pendingNewTabs = new Map(); // tabId -> Date.now() when flagged
 const PENDING_NEW_TAB_WATCH_MS = 10000; // give up watching after this long
 
@@ -245,12 +175,8 @@ chrome.webNavigation.onCreatedNavigationTarget.addListener((details) => {
     newTabId: details.tabId,
     requestedUrl: details.url
   });
-  // The requested URL here is what the page asked to open, which may
-  // itself be an ad-tracker link that hasn't yet redirected to the real
-  // gambling destination — check it anyway (cheap, and sometimes the
-  // first link IS the final URL), but don't rely on it alone: the tab
-  // is flagged for watching regardless, in case a further redirect
-  // happens after this initial load.
+  // The requested URL may itself be a tracker link that has not redirected yet: check it anyway,
+  // and watch the tab regardless.
   if (looksLikeGamblingUrl(details.url)) {
     revertOrCloseGamblingTab(details.tabId, details.url, 'webNavigation.onCreatedNavigationTarget');
     return; // already handled, no need to keep watching this tab
@@ -258,11 +184,8 @@ chrome.webNavigation.onCreatedNavigationTarget.addListener((details) => {
   pendingNewTabs.set(details.tabId, Date.now());
 });
 
-// Scoped fallback for root cause JJ: only acts on tabs flagged above (via
-// onCreatedNavigationTarget), and only within PENDING_NEW_TAB_WATCH_MS of
-// being flagged — deliberately NOT a general-purpose listener on every
-// tab update (that broader, unscoped approach was P71, reverted at the
-// user's request).
+// Scoped fallback for root cause JJ: flagged tabs only, within PENDING_NEW_TAB_WATCH_MS.
+// Deliberately not a general listener (P71, reverted).
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (!pendingNewTabs.has(tabId)) return;
   if (Date.now() - pendingNewTabs.get(tabId) > PENDING_NEW_TAB_WATCH_MS) {
@@ -277,34 +200,13 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 
 chrome.webNavigation.onCommitted.addListener((details) => {
   const qualifiers = details.transitionQualifiers || [];
-  // improvements.txt root cause CC (P62): a real captured example
-  // proved the original client_redirect-only assumption wrong —
-  // transitionType was 'link' (not a JS window.location assignment) and
-  // transitionQualifiers was ['server_redirect'], landing on a URL with
-  // `utm_medium=popunder` in its query string: a classic "popunder" ad
-  // pattern, a real full-page overlay <a href> pointing at an ad-network
-  // tracking URL that then issues an HTTP redirect to the actual
-  // gambling site. This is case 1 (overlay anchor) from the original
-  // writeup, not case 2 (JS-only redirect) — the "click anywhere on the
-  // page" report does NOT imply a JS click handler the way this project
-  // first assumed; a real full-page anchor produces the exact same
-  // user-visible behavior. Broadened the trigger from client_redirect
-  // ONLY to client_redirect OR server_redirect: a plain 'link' click
-  // straight to a URL with NO redirect at all is left alone (the
-  // clicked href already visibly WAS the destination, arguably within
-  // the user's own view of where they were going); a redirect of either
-  // kind having occurred means whatever was actually clicked did NOT
-  // transparently show the final destination up front. Known residual
-  // trade-off, accepted rather than solved: a genuinely intentional
-  // click on a visible "sponsored" link that happens to route through
-  // an affiliate/tracking redirect to a gambling-pattern domain would
-  // also get reverted/closed here — indistinguishable from a hijack
-  // using only webNavigation's metadata.
+  // Trigger = client_redirect OR server_redirect (P62). A plain 'link' click with no redirect is
+  // left alone (the clicked href was the visible destination). Accepted trade-off: a deliberate click
+  // on a sponsored link routed through an affiliate redirect to a gambling-pattern domain is also
+  // reverted — indistinguishable using only webNavigation metadata.
   const hasRedirectQualifier = qualifiers.includes('client_redirect') || qualifiers.includes('server_redirect');
   const matchesGamblingPattern = looksLikeGamblingUrl(details.url);
-  // TEMPORARY diagnostic logging (improvements.txt root cause CC
-  // follow-up): keep until this mechanism is confirmed working against
-  // a real capture where the revert/close branch itself actually fires.
+  // Diagnostic logging, kept because hijack timing is hard to reproduce.
   console.log('[background][P58c-debug] navigation committed:', {
     tabId: details.tabId,
     frameId: details.frameId,
@@ -364,21 +266,48 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  // 2026-09-11 UX fix: welcome.html's English path used to just tell the
-  // user "you can close this tab" and leave it open indefinitely — real
-  // reported friction. window.close() from within the tab itself is
-  // unreliable for a tab chrome.tabs.create() opened (Chrome only allows
-  // script-initiated self-close for windows with a script-opener history
-  // of exactly one), so welcome.js asks the background script — which
-  // always has permission to close any tab — to do it instead.
-  // sender.tab is only populated for a message sent from a real tab (not
-  // from the toolbar action popup, which isn't one), so this is safely
-  // unreachable from anywhere else.
+  // welcome.html's English path closes itself via the background: window.close() is unreliable for
+  // a tab opened by chrome.tabs.create() (P101). sender.tab exists only for real tabs, so this is
+  // unreachable from the popup.
   if (message.type === 'CLOSE_CURRENT_TAB') {
     if (sender.tab && sender.tab.id != null) {
       chrome.tabs.remove(sender.tab.id).catch((err) => console.warn('[background] could not close tab:', err));
     }
     sendResponse({ ok: true });
     return false;
+  }
+
+  // Iframe -> top-tab identity (P119): an iframe cannot read the top page's title/hostname
+  // (cross-origin), but canvas-game path 2 needs them. sender.tab is the TOP tab whichever frame sent
+  // the message; url/title come with the existing <all_urls> permission (no "tabs" permission),
+  // width/height are approximate. Stateless.
+  if (message.type === 'GET_TAB_IDENTITY') {
+    const tab = sender.tab;
+    if (!tab) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    sendResponse({ ok: true, url: tab.url || '', title: tab.title || '', width: tab.width || 0, height: tab.height || 0 });
+    return false;
+  }
+
+  // Iframe -> top badge relay (P120): forwards to frame 0 (chrome.tabs.sendMessage needs no "tabs"
+  // permission) and reports whether the top took it, so the iframe can fall back to its own badge.
+  // Stateless.
+  if (message.type === 'RELAY_CANVAS_GAME') {
+    const tabId = sender.tab && sender.tab.id;
+    if (tabId === undefined || !sender.frameId) {
+      sendResponse({ handled: false });
+      return false;
+    }
+    chrome.tabs.sendMessage(
+      tabId,
+      { target: 'top-frame', type: 'CANVAS_GAME_FROM_IFRAME', op: message.op, frameId: sender.frameId, signals: message.signals },
+      { frameId: 0 },
+      (response) => {
+        sendResponse({ handled: !chrome.runtime.lastError && !!response && response.handled === true });
+      }
+    );
+    return true; // async response
   }
 });

@@ -1,20 +1,33 @@
-# Manual test protocol (P98)
+# Testing
 
-Purpose: turn "user reports a bug, a round happens" into "did round N
-regress anything round N-1 fixed" — see `docs/improvements.txt` root
-cause XX. This project has no labeled dataset and can't reproduce live
-ad networks/redirects/popups on demand, so this is a **manual, by-hand**
-protocol, not an automated test suite.
+## Automated suites (`tests/`)
 
-This file is a **scaffold only** as of 2026-09-11 — no rows in the round
-log below have been filled in from an actual browser run (the assistant
-that created this file has no browser access in this environment). Fill
-in a row after manually loading the unpacked extension and visiting a
-URL from the pool below.
+```bash
+cd training/collector && npm install     # once: installs Playwright + Chromium
+node tests/run-all.js                    # from the repo root; ~2 minutes
+```
+On WSL / minimal Linux, Chromium may need system libraries (`npx playwright install-deps`, needs
+sudo); without sudo, extract the missing `.deb`s and point `LD_LIBRARY_PATH` at them.
 
-Unlike `changes.txt`/`improvements.txt`, this file's round log should
-**not** be summarized away during a future condensation pass — it's
-meant to accumulate comparable-over-time evidence, not a narrative.
+| Suite | What it runs | Covers |
+|---|---|---|
+| `synthetic.test.js` | real `content.js` + `i18n.js` injected into route-served pages (`http://*.test`) with a stubbed `chrome` API | canvas-game identity+canvas path (responsive canvas, aspect bound, Vietnamese NFC/NFD titles, hostname matching, meta terms, late `<title>`), attribute path in iframes, iframe log dedupe, fallback badge |
+| `extension.test.js` | the repo root loaded as an unpacked extension in headless Chromium | blank/`document.write` frames (3 s delay, silent until a canvas exists, size gate + resize wake), cross-origin iframe identity via the background, badge shown on the TOP frame and cleared when the iframe is removed, top-origin dismissal, ad-style canvas does not qualify |
+| `popup.test.js` | `popup.html` opened as a tab in the loaded extension | translation-panel "x", persistence, toolbar "!" clearing, undo, Dismissed list |
+
+Notes:
+- They test synthetic pages, not live sites, and are not a labeled-set evaluation.
+- The suites never touch `training/data/*.jsonl` (real collected data).
+- A stubbed `chrome` needs `runtime.onMessage` now that the top frame registers a listener.
+- Add a case here for every detection/keyword change (see architecture.txt, conventions).
+
+## Manual protocol (P98)
+
+Purpose: turn "user reports a bug, a round happens" into "did round N regress anything round N-1
+fixed". The project has no labeled dataset and cannot reproduce live ad networks, redirects or
+popups on demand, so live checks are manual. **Scaffold only** — no round-log row has been filled
+in from a real run. Unlike the other docs, this round log should not be summarized away: it is
+meant to accumulate comparable evidence.
 
 ## Fixed URL pool
 

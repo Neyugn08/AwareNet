@@ -18,15 +18,8 @@
         color: #1f2937;
         background: #fff;
       }
-      /* 2026-09-11 UX fix: this used to be a fixed 40px top BODY margin,
-         present regardless of context — meant for the rare "opened as a
-         full tab from welcome.html" case (so content isn't pinned to the
-         corner) but showing up as a big, unexplained blank gap in the
-         much more common real-toolbar-popup case, especially once the
-         translation section below is hidden (P102) and there's nothing
-         else to fill that space. popup.js adds this class only when
-         chrome.tabs.getCurrent() confirms this really is a full tab, not
-         a popup window. */
+      /* Top margin only when popup.html is a full browser tab (popup.js adds .as-tab); in the toolbar
+         popup it was unexplained blank space. */
       body.as-tab {
         margin: 40px auto 0;
       }
@@ -86,6 +79,7 @@
       }
 
       #translationSection {
+        position: relative; /* anchors the dismiss x */
         background: #f8fafc;
         border: 1px solid #e2e8f0;
         border-radius: 10px;
@@ -102,9 +96,7 @@
         white-space: pre-line;
         margin-top: 8px;
       }
-      /* Collapses to nothing when statusEl.textContent is '' — avoids a
-         reserved-but-invisible margin/line taking up space (part of the
-         2026-09-11 gap fix, alongside the top-margin change above). */
+      /* Collapses when #status is empty (no reserved gap). */
       #status:empty {
         display: none;
       }
@@ -127,6 +119,14 @@
         font-size: 12px;
         color: #9ca3af;
         font-style: italic;
+      }
+
+      /* Both lists grow with use: cap the height and scroll internally so the popup does not outgrow
+         the screen. Placeholder height (~4-5 rows). */
+      #exposureList,
+      #dismissedList {
+        max-height: 190px;
+        overflow-y: auto;
       }
 
       .exposureRow {
@@ -169,6 +169,28 @@
         color: #1e40af;
       }
 
+      /* P121: the "x" that hides the whole translation panel (overrides the global button style). */
+      .panelDismiss {
+        position: absolute;
+        top: 6px;
+        right: 6px;
+        width: 24px;
+        height: 24px;
+        padding: 0;
+        font-size: 16px;
+        line-height: 1;
+        background: transparent;
+        color: #6b7280;
+        border-radius: 999px;
+      }
+      .panelDismiss:hover {
+        background: #e5e7eb;
+        color: #111827;
+      }
+      #translationSection h1 {
+        padding-right: 26px; /* keep the title clear of the x */
+      }
+
       .dismissedRow {
         display: flex;
         align-items: center;
@@ -197,19 +219,14 @@
     </style>
   </head>
   <body>
-    <!-- Always present, static — renders synchronously, no async wait —
-         so the popup is never visually empty while chrome.storage.local
-         reads below resolve (also part of the 2026-09-11 fix: a "no
-         popup appeared" report is plausibly the popup opening but staying
-         blank for a moment since NOTHING used to render until the very
-         first storage read finished, when the translation section is
-         hidden — see popup.js). -->
+    <!-- Static header: renders synchronously so the popup is never blank while storage reads resolve. -->
     <div class="app-header">
       <span class="icon">🛡️</span>
       <span class="title">Digital Risk Awareness</span>
     </div>
 
     <div id="translationSection" hidden>
+      <button type="button" id="panelDismiss" class="panelDismiss">×</button>
       <h1 id="h1"></h1>
       <p id="intro"></p>
       <div id="pendingList"></div>

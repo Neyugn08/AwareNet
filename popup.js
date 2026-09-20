@@ -1,21 +1,14 @@
-// popup.js — the one place in this extension that ever has a real user
-// gesture available. offscreen.js can detect that a translation model
-// isn't downloaded yet, but it can't trigger the download itself (no
-// gesture); it records what's needed in chrome.storage.local instead (see
-// PENDING_DOWNLOADS_KEY in offscreen.js), and this popup reads that list
-// and does the actual downloading on click. Runs as a normal extension
-// page under the same chrome-extension:// origin as the offscreen
-// document, so a model downloaded here is available there right away.
-//
-// P78 (i18n): all visible text now goes through i18n.js's t(), keyed by
-// the user's chosen uiLanguage (chrome.storage.local) — previously this
-// entire page was hardcoded Vietnamese. lang defaults to
-// DEFAULT_UI_LANGUAGE while storage loads, same fallback content.js and
-// background.js use.
+// popup.js — toolbar popup; the one place with a real user gesture. offscreen.js can detect a
+// missing translation model but cannot download it (no gesture): it records what is needed
+// (PENDING_DOWNLOADS_KEY, written via background.js) and this popup downloads on click. Same
+// chrome-extension:// origin as the offscreen document, so a model downloaded here is usable there
+// at once. All text goes through i18n.js t(); lang defaults to DEFAULT_UI_LANGUAGE while storage
+// loads.
 
 const PENDING_DOWNLOADS_KEY = 'pendingTranslationDownloads';
 const EMPTY_PENDING = { languageDetector: false, sourceLanguages: [] };
-// P96/P97: must match content.js's constants of the same name.
+// Must match content.js's constants (P96, P97).
+const TRANSLATION_PANEL_DISMISSED_KEY = 'translationPanelDismissed'; // must match background.js (P121)
 const EXPOSURE_LOG_STORAGE_KEY = 'exposureLog';
 const WHITELIST_STORAGE_KEY = 'whitelistedOrigins';
 const EXPOSURE_LIST_MAX_ROWS = 10; // keeps this fixed-width popup from growing unbounded on a long-lived install
@@ -24,6 +17,7 @@ const translationSectionEl = document.getElementById('translationSection');
 const h1El = document.getElementById('h1');
 const introEl = document.getElementById('intro');
 const pendingListEl = document.getElementById('pendingList');
+const panelDismissBtn = document.getElementById('panelDismiss');
 const statusEl = document.getElementById('status');
 const enableBtn = document.getElementById('enableBtn');
 const exposureHeadingEl = document.getElementById('exposureHeading');
@@ -33,14 +27,8 @@ const dismissedListEl = document.getElementById('dismissedList');
 
 let lang = DEFAULT_UI_LANGUAGE;
 
-// 2026-09-11 UX fix: the fixed 40px top body margin used to apply
-// unconditionally — meant for the rare case of popup.html opened as a
-// real, full BROWSER TAB (welcome.html's Vietnamese path redirects here),
-// so content isn't pinned to the corner of a wide viewport. In the much
-// more common real-toolbar-popup case it just showed up as unexplained
-// blank space. chrome.tabs.getCurrent() resolves to a real Tab only when
-// this document IS a tab — the toolbar popup isn't one, so this reliably
-// tells the two contexts apart without guessing from window size.
+// The 40px top margin applies only when popup.html is opened as a real browser TAB (welcome.html's
+// Vietnamese path redirects here); chrome.tabs.getCurrent() resolves only in a tab. (P105)
 try {
   chrome.tabs.getCurrent((tab) => {
     if (tab) document.body.classList.add('as-tab');
@@ -81,12 +69,33 @@ async function renderPendingList() {
   return pending;
 }
 
+// The detector can misjudge short/mixed text (Czech/Turkish on an English or Vietnamese page), so
+// the whole panel can be hidden with its x. Persisted, undoable from the Dismissed section;
+// background.js also drops the toolbar "!" while hidden. (P121)
+async function showTranslationPanelIfNeeded() {
+  const { [TRANSLATION_PANEL_DISMISSED_KEY]: dismissed } = await chrome.storage.local.get(TRANSLATION_PANEL_DISMISSED_KEY);
+  const pending = await renderPendingList();
+  const hasPending = pending.languageDetector || pending.sourceLanguages.length > 0;
+  if (hasPending && !dismissed) {
+    translationSectionEl.hidden = false;
+    h1El.textContent = t('popup_h1', lang);
+    introEl.textContent = t('popup_intro', lang);
+    panelDismissBtn.title = t('popup_panel_dismiss', lang);
+    panelDismissBtn.setAttribute('aria-label', panelDismissBtn.title);
+  }
+}
+
+panelDismissBtn.addEventListener('click', async () => {
+  await chrome.storage.local.set({ [TRANSLATION_PANEL_DISMISSED_KEY]: true });
+  translationSectionEl.hidden = true;
+  statusEl.textContent = '';
+  renderDismissedList();
+});
+
 async function enableAll() {
   if (typeof self.LanguageDetector === 'undefined' || typeof self.Translator === 'undefined') {
-    // improvements.txt root cause O: the local fallback model this used
-    // to point to was removed — a browser without the built-in API now
-    // simply can't translate at all (see offscreen.js's translateIfNeeded()),
-    // not "will use something else instead."
+    // No built-in API: this browser cannot translate at all (there is no local fallback — root
+    // cause O).
     statusEl.textContent = t('popup_status_unsupported', lang);
     enableBtn.disabled = true;
     return;
@@ -141,9 +150,7 @@ async function enableAll() {
 
 enableBtn.addEventListener('click', enableAll);
 
-// P96: sums one origin's per-day counts (see content.js's recordExposure())
-// into a single total for display — this popup shows totals, not a day-
-// by-day breakdown, to stay small and simple (see improvements.txt P96).
+// Sums one origin's per-day counts; the popup shows totals only. (P96)
 function sumExposure(originLog) {
   let flagged = 0;
   let adsRemoved = 0;
@@ -170,9 +177,7 @@ async function renderExposureLog() {
     return;
   }
   exposureListEl.className = '';
-  // Built as DOM nodes (2026-09-11 redesign), not one long sentence per
-  // row — a hostname + two small stat "pills" reads faster at a glance
-  // than "{hostname}: N flagged, M removed" did.
+  // DOM nodes, not a sentence: a hostname plus small stat pills reads faster.
   rows.forEach((row) => {
     const rowEl = document.createElement('div');
     rowEl.className = 'exposureRow';
@@ -202,14 +207,15 @@ async function renderExposureLog() {
   });
 }
 
-// P97: lists dismissed origins with a per-row undo — the only management
-// surface this feature has (see content.js's dismissCurrentOrigin()).
+// Dismissed origins with a per-row undo — the only management surface for the per-origin
+// dismiss. (P97)
 async function renderDismissedList() {
   dismissedHeadingEl.textContent = t('popup_dismissed_heading', lang);
-  const { [WHITELIST_STORAGE_KEY]: list } = await chrome.storage.local.get(WHITELIST_STORAGE_KEY);
+  const { [WHITELIST_STORAGE_KEY]: list, [TRANSLATION_PANEL_DISMISSED_KEY]: panelDismissed } =
+    await chrome.storage.local.get([WHITELIST_STORAGE_KEY, TRANSLATION_PANEL_DISMISSED_KEY]);
   const hostnames = Object.keys(list || {});
 
-  if (hostnames.length === 0) {
+  if (hostnames.length === 0 && !panelDismissed) {
     dismissedListEl.textContent = t('popup_dismissed_empty', lang);
     dismissedListEl.className = 'emptyNote';
     return;
@@ -239,38 +245,36 @@ async function renderDismissedList() {
     row.appendChild(undoBtn);
     dismissedListEl.appendChild(row);
   });
+
+  // P121: the hidden on-device-translation panel
+  if (panelDismissed) {
+    const row = document.createElement('div');
+    row.className = 'dismissedRow';
+    const label = document.createElement('span');
+    label.textContent = t('popup_dismissed_translation_row', lang);
+    const undoBtn = document.createElement('button');
+    undoBtn.type = 'button';
+    undoBtn.className = 'undoBtn';
+    undoBtn.textContent = t('popup_dismissed_translation_undo', lang);
+    undoBtn.addEventListener('click', async () => {
+      await chrome.storage.local.remove(TRANSLATION_PANEL_DISMISSED_KEY);
+      await showTranslationPanelIfNeeded();
+      renderDismissedList();
+    });
+    row.appendChild(label);
+    row.appendChild(undoBtn);
+    dismissedListEl.appendChild(row);
+  }
 }
 
 chrome.storage.local.get(UI_LANGUAGE_STORAGE_KEY, (result) => {
   if (result && result[UI_LANGUAGE_STORAGE_KEY]) lang = result[UI_LANGUAGE_STORAGE_KEY];
 
-  // 2026-09-11 UX fix: the whole "on-device translation" section (heading,
-  // explanation, pending list, Enable button) used to render unconditionally
-  // — including the "Nothing pending right now..." message, which is the
-  // common case for most opens (nothing to do, just noise). Now it only
-  // shows at all when there's something ACTUALLY pending, decided once
-  // here at popup-open time. Deliberately NOT re-hidden later if pending
-  // drops to zero mid-session (e.g. right after a successful Enable click)
-  // — see enableAll()'s own renderPendingList() call — so the user still
-  // gets to see the "✓ Ready..." result of their own action instead of it
-  // vanishing out from under them.
-  // 2026-09-11 UX fix: each of these 3 sections is independent and
-  // already isolated from the others (an async function's own throw
-  // becomes a rejected promise, not a synchronous one that could stop
-  // the others from running) — .catch() here is just so a genuine bug in
-  // one section logs clearly instead of surfacing as a silent unhandled-
-  // rejection warning, rather than one broken section leaving the whole
-  // popup looking dead.
-  renderPendingList()
-    .then((pending) => {
-      const hasPending = pending.languageDetector || pending.sourceLanguages.length > 0;
-      if (hasPending) {
-        translationSectionEl.hidden = false;
-        h1El.textContent = t('popup_h1', lang);
-        introEl.textContent = t('popup_intro', lang);
-      }
-    })
-    .catch((err) => console.warn('[popup] could not render pending translation list:', err));
+  // The translation panel shows only when something is actually pending, decided once at open
+  // (P102); it is not re-hidden later, so the user still sees the "Ready" result of their own Enable
+  // click. The three sections are independent; .catch() only makes a bug in one log clearly instead
+  // of leaving the popup looking dead.
+  showTranslationPanelIfNeeded().catch((err) => console.warn('[popup] could not render pending translation list:', err));
   renderExposureLog().catch((err) => console.warn('[popup] could not render exposure log:', err));
   renderDismissedList().catch((err) => console.warn('[popup] could not render dismissed list:', err));
 });

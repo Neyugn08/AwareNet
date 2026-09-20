@@ -1,0 +1,18 @@
+{
+  "name": "risk-ext-collector",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Data-collection tool for the AwareNet custom classifier (docs/new_feature_plan.txt, Initiative 1). Reuses content.js's own extractSegments()/extractAdSignals() via extract.js so collected data matches production extraction exactly.",
+  "type": "commonjs",
+  "scripts": {
+    "postinstall": "playwright install chromium",
+    "install-deps": "playwright install-deps",
+    "collect:interactive": "node interactive.js",
+    "collect:automated": "node automated.js",
+    "translate": "node translate.js",
+    "label": "node ../label_cli.js"
+  },
+  "dependencies": {
+    "playwright": "^1.63.0"
+  }
+}

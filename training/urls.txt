@@ -1,0 +1,2 @@
+# One URL per line for `npm run collect:automated` (training/collector/).
+# Lines starting with '#' and blank lines are ignored.

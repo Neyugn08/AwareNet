@@ -1,0 +1,252 @@
+ARCHITECTURE — Digital Risk Awareness (AwareNet)
+================================================
+
+Chrome MV3 extension that detects gambling / social-casino content and gambling ads, badges
+the page, removes gambling ads, and reverts click-hijack redirects. Everything runs on-device.
+Current phase: PRODUCT ONLY (surveys, academic evaluation, school integration are a later phase;
+scam/phishing/dark patterns are not a focus).
+
+Companion docs: improvements.txt (why it is this way, reverted ideas, open risks — READ BEFORE
+re-trying something), changes.txt (chronological log), new_feature_plan.txt (unbuilt work),
+testing.md (automated + manual tests). Code comments cite "P<n>" (a decision) and "root cause
+<letters>" (a diagnosed failure); both are indexed in improvements.txt.
+
+
+1. REPO MAP
+-----------
+manifest.json         permissions: storage, offscreen, webNavigation; host <all_urls>. One content
+                      script (i18n.js + content.js, document_idle, all_frames, match_about_blank,
+                      match_origin_as_fallback). CSP allows wasm ('wasm-unsafe-eval').
+content.js            page logic (top frame: full pipeline; iframes: canvas-game only).
+background.js        service worker: offscreen lifecycle, storage relay, toolbar "!", welcome page,
+                      hijack revert, iframe->top messaging.
+offscreen.html/js     hidden document: translation + orchestration of classification.
+classifier-worker.js  Worker spawned by offscreen.js; runs bart-large-mnli (Transformers.js).
+popup.html/js         toolbar popup (translation downloads, exposure log, dismissed list).
+welcome.html/js       first-run language picker.   i18n.js  shared string table (en, vi).
+libs/                 vendored Transformers.js + ONNX wasm (MV3 forbids remote code). NOTE:
+                      libs/transformers.web.min.js is patched (bare `onnxruntime-web/webgpu`
+                      import rewritten to a relative path). Model WEIGHTS are fetched from the
+                      Hugging Face Hub on first run and cached by the browser (~110MB, q8).
+test-pages/           static gambling / control HTML fixtures (manual testing).
+tests/                automated Playwright suites (see testing.md).
+training/             dev-only data pipeline (collector, labeler) — not shipped. See section 9.
+docs/                 documentation. product_story.txt is gitignored (vision doc, private).
+
+
+2. RUNTIME COMPONENTS AND FLOWS
+-------------------------------
+Text classification (top frame):
+  content.js extractSegments() --ENSURE_OFFSCREEN--> background (creates offscreen doc)
+  content.js --CLASSIFY_TEXT {segments}--> offscreen.js (direct; NOT via the service worker,
+      which can be recycled mid-await) -> per segment: translate if needed -> pool short
+      segments -> classifyBatch() -> classifier-worker.js -> {labels, scores} per text
+  offscreen.js -> content.js {results, untranslatableCount} -> aggregate()/decideTextFlag() -> badge.
+
+Translation downloads: Chrome's built-in Translator/LanguageDetector can only download a model
+under a user gesture. offscreen.js cannot (no gesture) and cannot touch chrome.storage, so it
+sends MARK/CLEAR_TRANSLATION_PENDING to background.js, which stores what is missing
+(pendingTranslationDownloads) and lights the toolbar "!". popup.js (same origin, real clicks)
+downloads on "Enable"; the model is then usable in the offscreen document.
+
+Iframes (canvas games): an iframe's content script runs runIframeCanvasGameOnly(). It asks the
+background for the TOP tab's identity (GET_TAB_IDENTITY) and, when it qualifies, sends
+RELAY_CANVAS_GAME; background forwards it to frame 0 (chrome.tabs.sendMessage) and the top frame
+shows the badge (one badge stack per page). Fallback: if the top cannot take it, the iframe shows
+its own badge and retries (10 x 3 s).
+
+Message contracts (all runtime messages carry {target, type, ...}):
+  background: ENSURE_OFFSCREEN | MARK_TRANSLATION_PENDING {payload} | CLEAR_TRANSLATION_PENDING
+              | SET_UI_LANGUAGE {payload.language} | CLOSE_CURRENT_TAB | GET_TAB_IDENTITY
+              -> {ok,url,title,width,height} | RELAY_CANVAS_GAME {op:'set'|'clear',signals}
+              -> {handled}
+  offscreen : CLASSIFY_TEXT {payload.segments} -> {ok,results,untranslatableCount}
+  top frame : {target:'top-frame', type:'CANVAS_GAME_FROM_IFRAME', op, frameId, signals}
+              -> {handled}. Answers {handled:true} when taken OR when the top origin is dismissed,
+              {handled:false} before runMain() has started (the iframe retries).
+  worker    : CLASSIFY_BATCH {requestId,texts,candidateLabels} -> CLASSIFY_BATCH_RESULT.
+
+chrome.storage.local keys:
+  uiLanguage ('vi'|'en'; default 'vi')      pendingTranslationDownloads {languageDetector,
+  sourceLanguages[]}                        translationPanelDismissed (bool)
+  exposureLog {host:{YYYY-MM-DD:{flagged,adsRemoved}}}, 30-day retention, counts only
+  whitelistedOrigins {hostname: timestamp}  (per-origin dismiss; exact hostname match)
+Constants shared by hand across contexts (no bundler): NEUTRAL_LABEL / candidate labels
+(content.js <-> offscreen.js), storage keys (content/popup/background), GAMBLING_BRAND_PATTERN
+and GAMBLING_KEYWORD_PATTERN in background.js mirror content.js's AD_BRAND_PATTERN /
+GAMBLING_KEYWORDS (no automated sync check).
+
+
+3. TEXT PIPELINE (content.js -> offscreen.js -> worker)
+-------------------------------------------------------
+extractSegments() (max 20 segments, each cut to 500 chars in offscreen.js):
+  1. h1/h2/h3/p outside UI chrome (nav/header/footer/button/aside): a heading is chunked with ALL
+     following paragraphs until the next heading, up to MAX_CHUNK_WORDS (300). document.title is
+     folded into the first unit. Units under MIN_SEGMENT_WORDS (4) are dropped.
+  2. <img> alt+title text (always).
+  3. Sparse pages only (<= 1 part so far): leaf-text tier (bare div/span UI text, merged into
+     chunks; skips script/style/etc. and code-like text; scans <= 4000 elements).
+  4. Nothing found: sentence-split of body text.
+offscreen.js translateIfNeeded(): pure-ASCII text skips translation. Otherwise LanguageDetector
++ Translator (built-in API only). If the detector says en/und but text has non-Latin/diacritic
+characters, the source is forced to Vietnamese. Typographic punctuation (smart quotes, dashes,
+TM, bullets) is stripped before the non-ASCII test. Degenerate translations (empty, <0.3x or >3x
+length) are rejected. If translation is needed but impossible (API missing, model not
+downloaded) the segment is SKIPPED (never classified untranslated) and counted in
+untranslatableCount, shown in the badge and the toolbar "!".
+Pooling: post-translation segments < 8 words are concatenated up to 40 words; a pool still
+under 4 words is dropped. Pooled results carry pooled:true (badge caveat).
+Classifier: zero-shot bart-large-mnli, multi_label:true (independent sigmoid per label), labels:
+  "an advertisement or promotion for online gambling", "a social casino or free-coin
+  casino-style game", NEUTRAL "general content unrelated to gambling or casino games".
+content.js decisions:
+  segmentQualifies(score, text, neutral): score > FLAG_THRESHOLD (0.75) AND either
+    (a) score >= HIGH_CONFIDENCE_THRESHOLD (0.85) and beats neutral by NEUTRAL_MARGIN (0.15), or
+    (b) GAMBLING_KEYWORDS matches the text (no margin needed).
+  decideTextFlag(): page flags if >= 2 segments qualify (counted across both gambling labels) or
+    one is >= 0.85; displayed label = highest-scoring qualifying one. Do not trust the ad-vs-
+    social-casino label beyond "gambling-related" (the two swap on the same content).
+  aggregate(): max score per label across segments + that segment's neutral score, used for the
+    "clean" vs "borderline" (top score lost to neutral by < 0.15) states.
+Re-classification: the debounced rescan re-extracts text and reclassifies if it changed (max 5
+times per page/route; late-booting SPAs); every classify request has an id and stale responses
+are discarded.
+
+
+4. AD DETECTION AND REMOVAL (extractAdSignals, removeAdElements)
+----------------------------------------------------------------
+Non-NLI pattern matching on <img>, <iframe> and ad-slot <div>/<ins> (class/id matches
+GENERIC_AD_MARKERS; scan capped at 3000 elements). Haystack = alt + title + src + id/class + the
+nearest wrapping <a>'s href/id/class. Signals: brand (AD_BRAND_PATTERN: 2-10 letters + vip/win/
+bet/8/9/2-3 digits, e.g. net88, uk88; a relaxed no-trailing-\b variant for a wrapping anchor's
+HOSTNAME), path (AD_PATH_PATTERN: /ads/, banner, popup, promo), generic ad-network marker,
+IAB banner dimensions (width/height attributes; parseInt), suspicious image CDN
+(lh1-6.googleusercontent.com). An element qualifies if:
+  (brand && path) || (dimension && (brand||path)) || (generic && (brand||path)) || (cdn && brand)
+Generic signals never flag alone. Cluster inference: the nearest ancestor (<= 3 levels up, holding
+<= 15 candidates) containing another candidate is an "ad block"; all its candidates qualify.
+Bare click-trap anchors (empty <a target=_blank> with a brand hostname + ad path or
+rel=sponsored) are detected separately.
+Removal (the ONLY DOM mutation in the extension): leaf ad elements are deleted; a full-viewport
+fixed overlay wrapping (or being) the ad is HIDDEN, not deleted (display:none !important via an
+injected stylesheet keyed on [data-risk-ext-hidden], plus inline styles) because deleting a
+subtree a framework (React/Next.js) still references crashes the page, and a site's popup timer
+can reset an inline display. Hidden overlays are excluded from later scans.
+Timing: initial scan at document_idle; MutationObserver (childList + attributes src/alt/title/
+width/height/class/id) with a synchronous fast path for newly added/newly identifiable
+img/iframe (removed immediately) and a 500 ms debounced full rescan; the observer lives ~120 s.
+removeAdElements() runs on every rescan (idempotent). bfcache restore (pageshow.persisted) and
+SPA route changes (pushState/replaceState/popstate, treated as a NEW page: all state reset and
+rescanned) restart everything. Signals accumulate (removed elements never reappear).
+Ad badge wording says the PAGE itself may not be gambling ("ad detected"), since a page hosting
+a gambling ad is usually not the operator.
+
+
+5. CANVAS-GAME DETECTION (extractCanvasGameSignals) — badge only, never removes anything
+-------------------------------------------------------------------------------------
+Social-casino games rendered in <canvas> (e.g. Facebook Instant Games) have no text. Two paths
+(either qualifies; label = social casino; shown as the "social casino game detected" badge):
+  Path 1, attribute path (all frames): id/class/onclick VALUES of up to 3000 elements matched
+    against STRONG terms (chip_balance, slot_player, quay hu, no hu, song bai) — 1 qualifies — or
+    WEAK terms (recharge, nap ngay, buy_in, contest, tournament, jackpot, table_N,
+    password_protected) — 2 distinct needed. No canvas required (lobbies have none).
+  Path 2, identity + canvas (top frame; iframes via the top tab's identity):
+    identity: hostname / title / og:title / og:site_name contains ONE strong casino term (casino,
+    slot(s), poker, jackpot, roulette, blackjack, no hu, bai, ...; hostnames use substring match
+    without bet/win and slot(?!h)); or meta description / og:description / keywords contain 2
+    DISTINCT terms. Vietnamese text is NFC-normalized; Unicode lookarounds replace \b.
+    game canvas: >= 150px in both dimensions AND (own or an ancestor's (<= 4 up) id/class matches
+    game|webgl|unity|cocos|phaser|pixi|c2canvas|emscripten, OR covers >= 25% of the viewport with
+    aspect 0.5-2). Sizes are re-measured on every scan (canvases are responsive).
+    In an iframe, "viewport" = the top tab's size (background reply), because an iframe's own
+    viewport would make any canvas filling it look dominant.
+Scanning: top frame polls every 3 s for 5 min (stops when identified; restarted on SPA route
+change) plus the debounced rescan. Iframes: ordinary frames scan at once then poll; BLANK-CLASS
+frames (document.write / srcdoc / about:blank / javascript: / data: / blob:, detected via
+window.frameElement, not location) self-gate: no work for the first 3 s, no attribute path, sleep
+while their viewport is < 150px (woken by their own resize), nothing until a <canvas> exists,
+and no startup log until then. Identity is requested from the background only when a >= 150px
+canvas exists. Iframes never call recordExposure (exposure is keyed by the visited site; the top
+frame records relayed detections).
+Logging: every scan that is non-quiet, qualifying, or in a frame containing a <canvas> logs one
+deduped line: attribute path counts; canvas verdict per canvas; identity verdict; path verdict
+naming the missing half. Startup line "[risk-ext] content script running — frame: ..." is
+unconditional (except blank frames, until activated). Check the right frame in the DevTools
+console context dropdown.
+
+
+6. BADGES, DISMISSAL, EXPOSURE LOG
+----------------------------------
+renderBadges(): one fixed bottom-right flex container (id __risk_ext_badge_container) stacking:
+ad badge, canvas-game badge, content badge (flagged / borderline / clean, with untranslatable and
+pooled caveats). Each has an "x" (session-only, per kind, reset on SPA route change). When
+something was flagged, a "Not gambling? Don't check this site again" button writes the hostname to
+whitelistedOrigins; main() then skips ALL scanning on that origin from the next load (top-origin
+dismissal also silences iframe badges). Undo: popup "Dismissed" list. Exposure log: recordExposure
+('flagged' once per page/route from any of the three flags, 'adsRemoved' per removal) — a plain
+count, NOT a risk score; popup shows per-origin totals (top 10).
+Hijack protection (background.js): webNavigation.onCommitted main-frame navigations that are
+client_redirect or server_redirect AND whose URL matches the gambling patterns are reverted to the
+tab's last safe URL, or the tab is closed when there is none (new tab). New tabs are also watched
+briefly via onCreatedNavigationTarget + a scoped tabs.onUpdated (Chromium can miss a brand-new
+tab's first commit). Produces a "flash then revert". Gambling-specific by design; a deliberate
+click on a sponsored link that redirects to a gambling-pattern domain is also reverted (accepted).
+
+
+7. UI LANGUAGE AND POPUP
+------------------------
+First install opens welcome.html (both languages); the choice is stored as uiLanguage and drives
+badges, popup and toolbar tooltip through i18n.js t(). Console logs stay English. Choosing
+Vietnamese pre-marks the vi->en translator as pending. The popup shows: the translation panel
+(only when something is pending; has an "x" that hides it persistently and clears the toolbar
+"!"; undo in the Dismissed list), the exposure log, and the Dismissed list (sites + the hidden
+translation prompt). Labels sent to the model stay English; displayLabel() translates them for
+display only.
+
+
+8. FRAMES
+---------
+Top frame -> runMain() (full pipeline). Non-top frame -> runIframeCanvasGameOnly() only (the
+full pipeline in every iframe produced duplicate badges and multiplied classify requests; ads
+inside an iframe are covered because the top frame scans the <iframe> element itself).
+Dismissed origins skip everything; the top frame's relay listener is registered before that check.
+
+
+9. TRAINING PIPELINE (dev-only; nothing ships)
+----------------------------------------------
+Goal: replace zero-shot with a fine-tuned English classifier (docs/new_feature_plan.txt).
+training/collector/ (Node + Playwright; `npm install` there):
+  extract.js  slices the EXTRACTION_CORE region of content.js (between the START/END markers) and
+              injects it into every frame of a page, so training data uses production extraction.
+              Keep the region DOM-only and keep extractAdSignals/extractCanvasGameSignals in it.
+              Iframes receive the top page's {url,title,size} (stand-in for GET_TAB_IDENTITY).
+  interactive.js  headed browser, Alt+C captures the current page (any frame) to
+              training/data/collected_raw.jsonl. Persistent profile lives OUTSIDE the repo
+              (~/.risk-ext-collector/chrome-profile/).
+  automated.js  headless, visits training/urls.txt.
+  translate.js  headed; translates captured text with Chrome's on-device Translator into
+              training/data/translated.jsonl (separate file; originals are kept).
+training/label_cli.js  terminal labeler: shows translated candidates, appends labels to
+              training/data/contributed.jsonl. Only translated text is shown (English-only model).
+Never modify or delete training/data/collected_raw.jsonl during tests (real user data).
+Not built: training/label.py (LLM pre-label), seed set, train.py / export_onnx.py / Kaggle
+notebook, classifier swap. See new_feature_plan.txt.
+
+
+10. CONVENTIONS AND HOW-TO
+--------------------------
+- Thresholds are reasoned placeholders, NOT tuned on a labeled set. Most fixes were verified on
+  synthetic pages or the reporter's page, not re-verified live. Say so when reporting results.
+- Every code change is logged in docs/changes.txt; decisions/root causes in improvements.txt.
+  Keep write-ups short (facts, numbers, bullets).
+- A false positive has real cost only where the extension acts: ad removal/hiding is the only
+  destructive path; text and canvas-game detection are badge-only by construction.
+- Add a keyword/pattern: content.js constants near their functions (GAMBLING_KEYWORDS, AD_*,
+  SOCIAL_CASINO_*); mirror hijack patterns in background.js by hand; add a case to
+  tests/synthetic.test.js.
+- Change extraction code: keep it inside the EXTRACTION_CORE markers; re-run the collector on one
+  page to confirm it still injects.
+- Debug locations: page console (content.js: scan logs, per-segment results); chrome://extensions
+  > service worker (background); > offscreen.html (translation + classify logs); the classifier's
+  own logs are in that document's DevTools Workers panel.
+- Run tests: node tests/run-all.js (needs Playwright Chromium; see testing.md).

@@ -1,0 +1,10 @@
+docs/product_story.txt
+
+# training/: the collector source is committed; data, deps and artifacts are not.
+training/.venv/
+training/checkpoints/
+training/collector/node_modules/
+training/data/collected_raw.jsonl
+# interactive.js keeps its browser profile OUTSIDE the repo (~/.risk-ext-collector/); this line only
+# covers an old in-repo copy that its auto-migration has not yet moved.
+training/collector/.chrome-profile/

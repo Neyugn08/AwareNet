@@ -2,19 +2,11 @@
 <html>
   <head><meta charset="utf-8" /><title>offscreen</title></head>
   <body>
-    <!-- No UI here on purpose — this document exists only to keep the
-         model loaded and run inference. See offscreen.js.
-
-         Note: the vendored transformers.web.min.js originally contained a
-         static `import ... from "onnxruntime-web/webgpu"` — a bare
-         specifier that browsers can't resolve without either a bundler or
-         an import map. An inline <script type="importmap"> was tried
-         first, but Manifest V3's extension-page CSP forbids inline
-         scripts entirely (no 'unsafe-inline' allowed), so that approach
-         was blocked too. Fixed instead by patching the bare specifier in
-         libs/transformers.web.min.js directly to a relative path
-         ("./onnxruntime-web/webgpu.bundle.min.mjs") — no import map, no
-         inline script, nothing for the CSP to object to. -->
+    <!-- No UI: this document only keeps the model loaded and runs inference (see offscreen.js).
+         NOTE: libs/transformers.web.min.js is PATCHED — its bare `import ... from
+         "onnxruntime-web/webgpu"` was rewritten to the relative
+         "./onnxruntime-web/webgpu.bundle.min.mjs" (an import map needs an inline script, which
+         the MV3 extension-page CSP forbids). -->
     <script type="module" src="offscreen.js"></script>
   </body>
 </html>
