@@ -222,9 +222,9 @@ content.js label constants now hold the model's own short label IDs directly (no
 table): GAMBLING_AD_LABEL renamed GAMBLING_OPERATOR_LABEL = 'gambling_operator', NEUTRAL_LABEL =
 'non_gambling', SOCIAL_CASINO_LABEL = 'social_casino'. i18n.js: label_gambling_ad renamed
 label_gambling_operator (en+vi), LABEL_DISPLAY_KEYS keyed on the short IDs.
-Thresholds (FLAG_THRESHOLD 0.75 / HIGH_CONFIDENCE_THRESHOLD 0.85 / NEUTRAL_MARGIN 0.15) were
-originally tuned for independent zero-shot sigmoid scores; the user hand-tuned them by eye for the
-softmax model after live-testing on real sites — NOT validated against a labeled set. Both the
+Thresholds are now FLAG_THRESHOLD 0.45 / HIGH_CONFIDENCE_THRESHOLD 0.75 / NEUTRAL_MARGIN 0.15
+(were 0.75 / 0.85 / 0.15 for the old zero-shot sigmoid scores); the user hand-tuned them by eye for
+the softmax model after live-testing on real sites — NOT validated against a labeled set. Both the
 confidence and keyword (GAMBLING_KEYWORDS) qualification paths remain as a safety net (P8).
 
 

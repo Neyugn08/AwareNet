@@ -106,13 +106,13 @@ Classifier (R84): fine-tuned distilbert-base-uncased (checkpoints/run13_smooth, 
   3-way softmax, labels: "gambling_operator", "social_casino", NEUTRAL "non_gambling". Replaced
   zero-shot bart-large-mnli — see docs/classifier_training_pipeline.txt for training/export detail.
 content.js decisions:
-  segmentQualifies(score, text, neutral): score > FLAG_THRESHOLD (0.75) AND either
-    (a) score >= HIGH_CONFIDENCE_THRESHOLD (0.85) and beats neutral by NEUTRAL_MARGIN (0.15), or
+  segmentQualifies(score, text, neutral): score > FLAG_THRESHOLD (0.45) AND either
+    (a) score >= HIGH_CONFIDENCE_THRESHOLD (0.75) and beats neutral by NEUTRAL_MARGIN (0.15), or
     (b) GAMBLING_KEYWORDS matches the text (no margin needed).
-    These three thresholds were tuned for the old model's independent sigmoid scores and are
-    carried over unvalidated for the new softmax scores (classifier_training_pipeline.txt sec. 9).
+    Values were 0.75/0.85/0.15 for the old zero-shot model; the user hand-tuned them by eye for the
+    new softmax scores (not validated on a labeled set; classifier_training_pipeline.txt sec. 9).
   decideTextFlag(): page flags if >= 2 segments qualify (counted across both gambling labels) or
-    one is >= 0.85; displayed label = highest-scoring qualifying one. Do not trust the
+    one is >= 0.75; displayed label = highest-scoring qualifying one. Do not trust the
     gambling_operator-vs-social_casino label beyond "gambling-related" (the two swap on the same
     content).
   aggregate(): max score per label across segments + that segment's neutral score, used for the

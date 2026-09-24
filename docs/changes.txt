@@ -452,6 +452,10 @@ R84c (09-24) Docs brought current with the now-complete, now-live classifier swa
     - README.md: classifier description, model size (~67MB not ~110MB), Known limitations updated.
     - docs/architecture.txt: classifier description (section on classify flow) and section 9
       (training pipeline) updated to DONE/live, not "goal: replace zero-shot".
+    - Thresholds corrected everywhere to the live values in extension/content.js: FLAG 0.45,
+      HIGH_CONFIDENCE 0.75, NEUTRAL_MARGIN 0.15 (docs had wrongly said 0.75/0.85/0.15 — the user's
+      hand-tuning was missed at first); content.js's stale "carried over unvalidated" TODO comment
+      reworded to match.
     - node tests/run-all.js: ALL PASS (doc-only changes, confirms nothing functional touched).
 
 NOT IMPLEMENTED (see improvements.txt sections 2-3 and new_feature_plan.txt)

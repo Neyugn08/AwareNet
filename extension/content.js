@@ -167,11 +167,9 @@ const GAMBLING_OPERATOR_LABEL = 'gambling_operator';
 // gambling content itself, and the ad badge wording ("this page itself may not be a gambling
 // site") would be wrong.
 const SOCIAL_CASINO_LABEL = 'social_casino';
-// TODO(run13_smooth swap): these were calibrated for zero-shot multi_label:true independent
-// sigmoid scores. The fine-tuned model's scores are a 3-way softmax (always sums to 1 across
-// gambling_operator/non_gambling/social_casino) — a different distribution shape — so these
-// values are carried over unvalidated for now, not re-tuned. GAMBLING_KEYWORDS remains as a
-// safety net either way.
+// Thresholds for the fine-tuned model's 3-way softmax scores (sum to 1 across the three labels).
+// Hand-tuned by eye on real sites after the run13_smooth swap (was 0.75/0.85 for the old zero-shot
+// sigmoid scores) — NOT validated against a labeled set. GAMBLING_KEYWORDS remains as a safety net.
 const FLAG_THRESHOLD = 0.45;
 // A single segment at or above this can flag the page alone; below it needs corroboration.
 const HIGH_CONFIDENCE_THRESHOLD = 0.75;

@@ -35,11 +35,12 @@ Standing caveats (apply to everything below):
   entailment logits only, which sit close together for these hypotheses, so blatant gambling copy
   scored ~0.35 and recall collapsed (B) — kept here because it's why softmax needed re-justifying
   for the new model, not because it still applies.
-- Qualification = confidence path (>= 0.85 and beats neutral by 0.15) OR keyword path (score >
-  0.75 + GAMBLING_KEYWORDS, no margin) (P8). Page flags on >= 2 qualifying segments across BOTH
-  gambling labels, or one >= 0.85 (P4, P41). Threshold 0.5 -> 0.65 -> 0.75 (P3). These three values
-  carried over unchanged into the fine-tuned model's softmax scores — NOT re-validated (P134 caveat,
-  classifier_training_pipeline.txt section 9).
+- Qualification = confidence path (>= 0.75 and beats neutral by 0.15) OR keyword path (score >
+  0.45 + GAMBLING_KEYWORDS, no margin) (P8). Page flags on >= 2 qualifying segments across BOTH
+  gambling labels, or one >= 0.75 (P4, P41). (Current values, hand-tuned for the fine-tuned model;
+  0.85/0.75 before R84.) Threshold 0.5 -> 0.65 -> 0.75 (P3). The current values
+  were hand-tuned by eye on real sites for the fine-tuned softmax scores — NOT validated on a
+  labeled set (P134 caveat, classifier_training_pipeline.txt section 9).
 - Short text scores unreliably (A): segments < 4 words are dropped (P1); a heading is chunked with
   ALL following paragraphs up to 300 words and the <title> is folded into the first unit (P10,
   P12, P109/ZZ); post-translation short segments are pooled to 40 words (P31, P32; L). The 300-word
@@ -259,7 +260,7 @@ docs/changes.txt R76, docs/classifier_training_pipeline.txt sections 1-2)
   public HF Hub repo (training/publish_to_hub.py), and wired into extension/classifier-worker.js in
   place of zero-shot bart-large-mnli (R84) — Initiative 1 complete and live. int8 quantization costs
   ~5 points of seed.jsonl accuracy vs. the unquantized checkpoint (52/60 -> 49/60), concentrated in
-  gambling_operator; not investigated further. Thresholds (P3/P4/P8 above) carried over unvalidated.
+  gambling_operator; not investigated further. Thresholds (P3/P4/P8 above) were re-tuned by eye, not validated.
 - P135: repo restructured — all extension files moved into extension/ (R84b). Cause: manifest.json
   had been at the repo root, so Chrome's "Load unpacked"/reload scanned the ENTIRE repo, which had
   grown to 12GB/~43,000 files (training/.venv + training/checkpoints, both gitignored but not
@@ -405,9 +406,9 @@ fine-tuned classifier (P134) — this exact pair is now train.py's automated acc
 5. KNOWN OPEN RISKS (as of 2026-09-24, updated R84)
 ----------------------------------------------------
 - TT and UU are fixed (P134, see root cause index). Residual risk: the confidence thresholds
-  (FLAG/HIGH/MARGIN below) were carried over from the old zero-shot sigmoid scores unvalidated
+  (FLAG/HIGH/MARGIN below) were hand-tuned by eye for the new softmax scores, unvalidated
   against the new model's softmax scores — see classifier_training_pipeline.txt section 9.
-- Thresholds (FLAG 0.75, HIGH 0.85, MARGIN 0.15, chunk 300, pool 40, poll 3 s/5 min, canvas 25% /
+- Thresholds (FLAG 0.45, HIGH 0.75, MARGIN 0.15, chunk 300, pool 40, poll 3 s/5 min, canvas 25% /
   aspect 0.5-2 / 150px / depth 4, meta min 2) are untuned; chunking (P109) changed the score
   distribution so the classifier thresholds also need re-validation.
 - Ad removal is irreversible for leaf elements; cluster inference and overlay hiding are the
