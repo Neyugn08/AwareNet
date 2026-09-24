@@ -4,8 +4,8 @@
 const { chromium } = require(require('path').join(__dirname, '..', 'training', 'collector', 'node_modules', 'playwright'));
 const fs = require('fs');
 const STUB = `window.chrome={storage:{local:{get:(k,cb)=>cb({}),set:(o,cb)=>cb&&cb()}},runtime:{sendMessage:(m,cb)=>cb&&cb(undefined),lastError:undefined,onMessage:{addListener:()=>{}}}};`;
-const i18n = fs.readFileSync(require('path').join(__dirname, '..', 'i18n.js'), 'utf8');
-const content = fs.readFileSync(require('path').join(__dirname, '..', 'content.js'), 'utf8');
+const i18n = fs.readFileSync(require('path').join(__dirname, '..', 'extension', 'i18n.js'), 'utf8');
+const content = fs.readFileSync(require('path').join(__dirname, '..', 'extension', 'content.js'), 'utf8');
 
 // responsive canvas like the real game: keeps 16:9, fits the window
 const FIT = `<script>function fit(){var c=document.getElementById('canvas');var w=Math.min(window.innerWidth,window.innerHeight*16/9);c.style.width=w+'px';c.style.height=(w*9/16)+'px';c.width=Math.round(w);c.height=Math.round(w*9/16);}window.addEventListener('resize',fit);fit();</script>`;

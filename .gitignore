@@ -4,7 +4,8 @@ docs/product_story.txt
 training/.venv/
 training/checkpoints/
 training/collector/node_modules/
-training/data/collected_raw.jsonl
+training/data/
+training/__pycache__/
 # interactive.js keeps its browser profile OUTSIDE the repo (~/.risk-ext-collector/); this line only
 # covers an old in-repo copy that its auto-migration has not yet moved.
 training/collector/.chrome-profile/

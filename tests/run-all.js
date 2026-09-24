@@ -5,7 +5,7 @@ const { spawnSync } = require('child_process');
 const path = require('path');
 
 let failed = 0;
-for (const file of ['synthetic.test.js', 'extension.test.js', 'popup.test.js']) {
+for (const file of ['synthetic.test.js', 'extension.test.js', 'popup.test.js', 'collector.test.js']) {
   console.log(`\n=== ${file}`);
   const result = spawnSync(process.execPath, [path.join(__dirname, file)], { stdio: 'inherit' });
   if (result.status !== 0) failed++;

@@ -1,4 +1,5 @@
-// classifier-worker.js — runs the zero-shot classifier (bart-large-mnli, q8) in a dedicated Worker
+// classifier-worker.js — runs the fine-tuned 3-way classifier (checkpoints/run13_smooth, exported
+// to ONNX + int8 quantized; see docs/classifier_training_pipeline.txt) in a dedicated Worker
 // spawned by offscreen.js (P108, root cause YY). The forward pass is CPU-bound WASM without
 // SharedArrayBuffer threading (no COOP/COEP), so it blocked whichever thread ran it, and a "popup
 // intermittently doesn't open" report tracked page loads. Scoped to the classifier only:
@@ -11,7 +12,10 @@ import { pipeline, env } from './libs/transformers.web.min.js';
 env.allowLocalModels = false;
 env.backends.onnx.wasm.wasmPaths = new URL('libs/ort-wasm/', self.location.href).href;
 
-const CLASSIFIER_MODEL_ID = 'Xenova/bart-large-mnli'; // must match offscreen.js's own comment on why this model
+// Was Xenova/bart-large-mnli (zero-shot NLI). Now the fine-tuned run13_smooth checkpoint,
+// exported to ONNX + int8 quantized (~67MB) and published to the HF Hub — see
+// training/publish_to_hub.py and docs/classifier_training_pipeline.txt section 6/7.
+const CLASSIFIER_MODEL_ID = 'Neyugn08/awarenet-gambling-classifier-first-version';
 
 // Model-download progress logger; output appears in this worker's console (chrome://extensions
 // > Inspect views, or the DevTools Workers panel).
@@ -42,30 +46,43 @@ let classifierPromise = null;
 function getClassifier() {
   if (!classifierPromise) {
     console.log('[classifier-worker] loading classifier model…');
-    classifierPromise = pipeline('zero-shot-classification', CLASSIFIER_MODEL_ID, {
+    classifierPromise = pipeline('text-classification', CLASSIFIER_MODEL_ID, {
       dtype: 'q8',
+      top_k: null, // return the full softmax over all 3 labels, not just the argmax
       progress_callback: makeProgressLogger('classifier')
     });
   }
   return classifierPromise;
 }
 
-// Protocol with offscreen.js: { type: 'CLASSIFY_BATCH', requestId, texts, candidateLabels } in;
+// text-classification returns [{label, score}, ...] per text (softmax, all summing to 1 since
+// top_k: null). content.js/offscreen.js's aggregate()/decideTextFlag()/neutralScoreOf() expect the
+// old zero-shot shape instead: {sequence, labels: [...], scores: [...]}. Reshape here so nothing
+// downstream needs to know the pipeline type changed.
+function toZeroShotShape(text, raw) {
+  const sorted = [...raw].sort((a, b) => b.score - a.score);
+  return {
+    sequence: text,
+    labels: sorted.map((r) => r.label),
+    scores: sorted.map((r) => r.score)
+  };
+}
+
+// Protocol with offscreen.js: { type: 'CLASSIFY_BATCH', requestId, texts } in;
 // { type: 'CLASSIFY_BATCH_RESULT', requestId, ok, results | error } out. requestId only routes
 // responses; batches are processed one at a time.
 self.addEventListener('message', (event) => {
   const message = event.data;
   if (!message || message.type !== 'CLASSIFY_BATCH') return;
-  const { requestId, texts, candidateLabels } = message;
+  const { requestId, texts } = message;
 
   (async () => {
     try {
       const classifier = await getClassifier();
       const results = [];
       for (const text of texts) {
-        // multi_label: true — see offscreen.js NEUTRAL_LABEL.
-        const r = await classifier(text, candidateLabels, { multi_label: true });
-        results.push(r);
+        const raw = await classifier(text);
+        results.push(toZeroShotShape(text, raw));
       }
       self.postMessage({ type: 'CLASSIFY_BATCH_RESULT', requestId, ok: true, results });
     } catch (err) {

@@ -1,14 +1,30 @@
 // Shared helpers for both collector modes. To avoid train/production extraction drift,
-// getExtractionCoreSource() slices the EXTRACTION_CORE region out of ../../content.js and injects
-// that exact source into every frame of a Playwright page (capturePage()), matching the extension's
-// all_frames:true. Changes to content.js extraction flow through as long as they stay inside the
-// markers.
+// getExtractionCoreSource() slices the EXTRACTION_CORE region out of ../../extension/content.js and
+// injects that exact source into every frame of a Playwright page (capturePage()), matching the
+// extension's all_frames:true. Changes to content.js extraction flow through as long as they stay
+// inside the markers.
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
-const CONTENT_JS_PATH = path.join(__dirname, '..', '..', 'content.js');
+// Dedicated persistent browser profile shared by interactive.js and translate.js (translate.js
+// needs the translation model interactive.js's profile already downloaded). Lives OUTSIDE the repo:
+// real browsing cache grew to 677MB, inside the folder loaded as the unpacked extension.
+const USER_DATA_DIR = path.join(os.homedir(), '.risk-ext-collector', 'chrome-profile');
+const OLD_IN_REPO_USER_DATA_DIR = path.join(__dirname, '.chrome-profile');
+
+// Moves an old in-repo profile to USER_DATA_DIR (once, if the new one does not exist yet).
+function migrateProfileIfNeeded() {
+  if (fs.existsSync(USER_DATA_DIR) || !fs.existsSync(OLD_IN_REPO_USER_DATA_DIR)) return;
+  fs.mkdirSync(path.dirname(USER_DATA_DIR), { recursive: true });
+  fs.renameSync(OLD_IN_REPO_USER_DATA_DIR, USER_DATA_DIR);
+  console.log(`[collector] moved existing profile out of the repo: ${USER_DATA_DIR}`);
+  console.log('[collector] (preserves your existing logins/cookies — nothing to redo)');
+}
+
+const CONTENT_JS_PATH = path.join(__dirname, '..', '..', 'extension', 'content.js');
 const START_MARKER = '// === EXTRACTION_CORE_START ===';
 const END_MARKER = '// === EXTRACTION_CORE_END ===';
 
@@ -114,7 +130,8 @@ async function capturePage(page, extra) {
   };
 }
 
-const DATA_DIR = path.join(__dirname, '..', 'data');
+// RISK_EXT_DATA_DIR lets tests run the scripts against a throwaway directory; unset = training/data.
+const DATA_DIR = process.env.RISK_EXT_DATA_DIR || path.join(__dirname, '..', 'data');
 const RAW_OUTPUT_PATH = path.join(DATA_DIR, 'collected_raw.jsonl');
 // translate.js's output — original-language text alongside its English
 // translation. Deliberately a SEPARATE file from RAW_OUTPUT_PATH, never
@@ -144,6 +161,8 @@ module.exports = {
   capturePage,
   appendJsonlLine,
   readJsonlLines,
+  migrateProfileIfNeeded,
+  USER_DATA_DIR,
   DATA_DIR,
   RAW_OUTPUT_PATH,
   TRANSLATED_OUTPUT_PATH

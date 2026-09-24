@@ -4,26 +4,19 @@
 // Usage: npm run collect:interactive
 'use strict';
 
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
 const { chromium } = require('playwright');
-const { injectExtractionCore, capturePage, appendJsonlLine, RAW_OUTPUT_PATH } = require('./extract');
+const {
+  injectExtractionCore,
+  capturePage,
+  appendJsonlLine,
+  migrateProfileIfNeeded,
+  USER_DATA_DIR,
+  RAW_OUTPUT_PATH
+} = require('./extract');
 
-// Dedicated persistent profile (never your everyday one): a brand-new anonymous browser is itself
-// a strong CAPTCHA/bot signal on the ad-heavy sites this targets. Lives OUTSIDE the repo — real
-// browsing cache grew to 677MB, inside the folder loaded as the unpacked extension. Migrated below
-// if an old in-repo profile exists.
-const USER_DATA_DIR = path.join(os.homedir(), '.risk-ext-collector', 'chrome-profile');
-const OLD_IN_REPO_USER_DATA_DIR = path.join(__dirname, '.chrome-profile');
-
-function migrateProfileIfNeeded() {
-  if (fs.existsSync(USER_DATA_DIR) || !fs.existsSync(OLD_IN_REPO_USER_DATA_DIR)) return;
-  fs.mkdirSync(path.dirname(USER_DATA_DIR), { recursive: true });
-  fs.renameSync(OLD_IN_REPO_USER_DATA_DIR, USER_DATA_DIR);
-  console.log(`[collector] moved existing profile out of the repo: ${USER_DATA_DIR}`);
-  console.log('[collector] (preserves your existing logins/cookies — nothing to redo)');
-}
+// The persistent profile (USER_DATA_DIR, extract.js) is a dedicated one, never your everyday
+// profile: a brand-new anonymous browser is itself a strong CAPTCHA/bot signal on the ad-heavy
+// sites this targets.
 
 // Auto-repeat from holding the key down, or a stray double-press, could
 // otherwise write the same page to collected_raw.jsonl several times —

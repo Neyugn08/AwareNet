@@ -13,6 +13,7 @@
     "label": "node ../label_cli.js"
   },
   "dependencies": {
-    "playwright": "^1.63.0"
+    "playwright": "^1.63.0",
+    "tinyld": "^1.3.4"
   }
 }

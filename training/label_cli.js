@@ -1,7 +1,12 @@
 // Interactive terminal labeler for training/data/collected_raw.jsonl. Flattens page captures into
-// candidate segment/ad-signal strings (deduped by text), shows each with its URL/title, and appends
-// your label to training/data/contributed.jsonl (schema: docs/new_feature_plan.txt). Already-labeled
+// candidate segment strings (deduped by text), shows each with its URL/title, and appends your
+// label to training/data/contributed.jsonl (schema: docs/new_feature_plan.txt). Already-labeled
 // text is skipped, so sessions resume.
+// page.adSignals[].sequence candidates are DELIBERATELY EXCLUDED (P122): that text is pattern-
+// matched by extractAdSignals() and never reaches the NLI text classifier in production — training
+// the classifier on it teaches it inputs it will never actually see. Some of it (bare image alt
+// text like "Tài Xỉu") is also short enough that MIN_SEGMENT_WORDS would have dropped it from
+// extractSegments() too. See docs/improvements.txt.
 // Only candidates present in training/data/translated.jsonl (`npm run translate`) are shown: the
 // classifier is English-only (translate-then-classify), so the stored `text` must be the English
 // translation, matching production; the original is shown alongside to judge translation quality.
@@ -61,9 +66,9 @@ function loadTranslations() {
   return map;
 }
 
-// Flattens every page capture's segments/adSignals into one candidate list,
-// deduped by exact text — the same segment often appears verbatim across
-// multiple page loads of the same site.
+// Flattens every page capture's segments into one candidate list, deduped by exact text — the same
+// segment often appears verbatim across multiple page loads of the same site. adSignals are not
+// included (see the file header comment, P122).
 function collectCandidates(translations) {
   const pages = readJsonlLines(RAW_PATH);
   const candidates = [];
@@ -73,16 +78,7 @@ function collectCandidates(translations) {
     for (const text of page.segments || []) {
       if (!text || seenText.has(text)) continue;
       seenText.add(text);
-      candidates.push({ text, kind: 'segment', translation: translations.get(text), ...ctx });
-    }
-    for (const signal of page.adSignals || []) {
-      const text = signal && signal.sequence;
-      if (!text || seenText.has(text)) continue;
-      seenText.add(text);
-      // `hint` is extractAdSignals()'s own pattern-match label (a
-      // DIFFERENT vocabulary than this tool's 3 primary labels) — shown
-      // as context only, never trusted as ground truth.
-      candidates.push({ text, kind: 'ad-signal', hint: signal.label, translation: translations.get(text), ...ctx });
+      candidates.push({ text, translation: translations.get(text), ...ctx });
     }
   }
   return candidates;
@@ -152,7 +148,7 @@ async function main() {
     const isTranslated = translatedText !== c.text;
 
     console.log(`\n${'='.repeat(WRAP_WIDTH)}`);
-    console.log(`[${i + 1}/${remaining.length}] ${c.kind}${c.hint ? ` (pattern-match hint: ${c.hint})` : ''}`);
+    console.log(`[${i + 1}/${remaining.length}]`);
     console.log(`source: ${c.url}${c.title ? ` — "${c.title}"` : ''}`);
     console.log('-'.repeat(WRAP_WIDTH));
     if (isTranslated) {

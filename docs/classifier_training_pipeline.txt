@@ -1,0 +1,277 @@
+CLASSIFIER TRAINING PIPELINE — design for training/train.py
+=============================================================
+
+Initiative 1 (docs/new_feature_plan.txt): replace the zero-shot bart-large-mnli classifier with a
+fine-tuned, 1-pass, English-only softmax classifier. This doc is the detailed design; new_feature_
+plan.txt stays the status/roadmap index. Read docs/improvements.txt section 1.1 and root causes
+TT/UU/B before changing anything here — multi_label:false (softmax) was already tried and reverted
+once for the CURRENT zero-shot model (root cause B); this pipeline produces a DIFFERENT model
+(fine-tuned, not zero-shot), so softmax output is correct here, not a repeat of that revert.
+
+
+1. SCOPE AND STATUS (2026-09-24, updated — R84/R84b, DONE and LIVE)
+-----------------------------------------------------------
+Initiative 1 is complete and shipped: the production classifier is the fine-tuned run13_smooth
+model, not zero-shot bart-large-mnli. Exported to ONNX/int8 (section 6), published to the Hugging
+Face Hub, wired into extension/classifier-worker.js (section 7), and live-tested by the user on
+real sites (~1.5-2s per page, even ~20 segments). Thresholds were hand-tuned by eye afterward, not
+validated against a labeled set (section 9).
+
+train.py fine-tunes distilbert-base-uncased locally on the user's RTX 5060 Laptop GPU (8GB VRAM,
+Blackwell). Setup: training/requirements-train.txt (venv at training/.venv/, plain
+`pip install torch` — no special index-url needed). transformers 5.17.0 for training (R73);
+installing optimum[onnxruntime] for export downgraded this venv to transformers 4.57.6 /
+huggingface_hub 0.36.2 (pip's resolver) — re-verified train.py still works under it.
+
+Current data: training/data/contributed.jsonl has 1,244 rows across 177 hostnames
+(gambling_operator 643, non_gambling 421 [34 gambling_news, 31 anti_gambling sub_tag],
+social_casino 180). Plus four bootstrap files: public_corpus_agnews.jsonl (400, AG News),
+hard_negative_promotional.jsonl (100, root cause D), hard_negative_chunk_dilution.jsonl (31, root
+cause ZZ) — all non_gambling-only — and synthetic_social_casino.jsonl (86, hand-written, addresses
+social_casino's persistent shortfall directly). Combined + deduped, train.py trains on ~1,850 rows.
+seed.jsonl (never trained on): 60 rows, 20/class.
+
+Best checkpoint: checkpoints/run13_smooth (distilbert-base-uncased, lr=1e-5, label_smoothing=0.1,
+batch=16, warmup_ratio=0.1, weight_decay=0.01, NO synthetic data — it was tried and made things
+slightly worse in combination, see docs/changes.txt). val: accuracy 0.693, f1_macro 0.689
+(gambling_operator F1 0.715, non_gambling 0.680, social_casino 0.670). seed.jsonl: 52/60 (87%),
+both TT anchors PASS (LUCKY88 -> gambling_operator; MySydney -> non_gambling).
+
+Full round-by-round history (R73-R83: bugs found/fixed, every data addition, every hyperparameter
+experiment tried and its result) is condensed but complete in docs/changes.txt.
+
+
+2. DATA SOURCES
+----------------
+training/data/contributed.jsonl   human/LLM-labeled real captures (training/label_cli.js). See
+                                   docs/changes.txt for the full labeling-round history.
+training/data/public_corpus_agnews.jsonl  400 rows from fancyzhx/ag_news (100 each World/Sports/
+                                   Business/Sci-Tech), built by training/build_public_corpus.py.
+                                   Filtered through gambling_keyword_filter.py (a conservative
+                                   word-boundary list: bet/casino/gambl*/wager/poker/jackpot/
+                                   lottery/sportsbook/parlay/roulette/blackjack/slot machine/free
+                                   spins/odds) before sampling — deliberately over-filters rather
+                                   than risk a mislabeled non_gambling row. label=non_gambling,
+                                   labeled_by=human (AG News's own categories were human-curated;
+                                   the non_gambling mapping is deterministic).
+training/data/hard_negative_promotional.jsonl  100 rows addressing root cause D (promotional TONE
+                                   alone scored high on the old zero-shot model even with zero
+                                   gambling content). 75 mined from McAuley-Lab/Amazon-Reviews-2023
+                                   product copy (5 categories picked for genuine marketing tone),
+                                   filtered through gambling_keyword_filter.py. 25 hand-written for
+                                   angles a generic product-copy dataset won't cover — including
+                                   literal gambling words used figuratively ("bet everything on
+                                   flavor") — deliberately NOT run through the keyword filter (it
+                                   would wrongly drop several of them); each checked individually.
+training/data/hard_negative_chunk_dilution.jsonl  31 hand-written rows, root cause ZZ: a mostly-
+                                   neutral multi-sentence chunk with exactly one small gambling-
+                                   sounding word/brand/idiom, extending the seed.jsonl "MegaWin"
+                                   precedent across ~25 domains.
+training/data/synthetic_social_casino.jsonl  86 hand-written rows addressing social_casino's
+                                   persistent shortfall (still 180 real rows vs. 643/421 for the
+                                   other two classes). Grounded in contributed.jsonl's real
+                                   social_casino brands for register; zero overlap with seed.jsonl
+                                   (checked explicitly; seed.jsonl itself untouched). Trimmed down
+                                   from an initial 194 rows — the full batch made val WORSE via an
+                                   unintended split-algorithm interaction, not because synthetic
+                                   data itself is bad (see section 3).
+                                   All four bootstrap files above are picked up automatically by
+                                   train.py's globs (PUBLIC_CORPUS_GLOB, HARD_NEGATIVE_GLOB,
+                                   SYNTHETIC_GLOB) — no code changes needed to add more.
+training/data/seed.jsonl          hand-written + real-pull, NEVER included in training. Three
+                                   roles: (a) the acceptance test (root cause TT) — MySydney-shaped
+                                   row must NOT be predicted gambling_operator/social_casino with
+                                   high confidence; LUCKY88-shaped row MUST be predicted
+                                   gambling_operator, on confidence alone; (b) general hard-negative
+                                   coverage — figurative "bet"/"jackpot" language across domains,
+                                   gambling_news (4 rows) and anti_gambling (4 rows) sub_tag
+                                   examples; (c) per-class game-type diversity and targeted anchors
+                                   for specific known failures. 60 rows (20/class), grown from 18 at
+                                   the user's request. 18 rows reviewed:true; 42 LLM-authored rows
+                                   reviewed:false pending a human pass — run_dry_run() prints this
+                                   count as a reminder every time.
+
+Schema (both files): {"text","label","sub_tags":[],"lang":"en",
+"source":"seed_mined|user_capture|public_corpus|hard_negative","labeled_by":"human|llm",
+"reviewed":bool,"date_added","notes"}. train.py only reads `text` and `label`.
+
+Excluded on purpose: page.adSignals[].sequence (ad-creative alt text, P122) — pattern-matched by
+extractAdSignals() in production, never reaches the text classifier.
+
+
+3. PREPROCESSING (load_training_rows, group_key, stratified_group_split — train.py)
+--------------------------------------------------------------------------------------
+- Load contributed.jsonl + any public_corpus_*.jsonl, drop rows with no text or an unrecognized
+  label, de-duplicate by EXACT text (first occurrence wins). A duplicate text with a CONFLICTING
+  label prints a warning and keeps the first — should be rare (0 found in the current data) but
+  silent-drop would hide a labeling regression.
+- Split is by SITE, not by row (P124). Rationale: reviewing contributed.jsonl found 10-20 rows per
+  hostname that are close paraphrases of the same page's copy (e.g. many UK88-branded feature
+  names). A random row-level split would let near-duplicates of the same page sit on both sides of
+  train/val, making validation accuracy look better than the model actually generalizes.
+  group_key() reads the hostname out of the row's `notes` ("from <url>..."); a row with no
+  recoverable URL (every seed.jsonl-shaped row, though seed.jsonl itself is never split — see
+  section 2) falls back to a singleton group keyed on its own text.
+  stratified_group_split() is a greedy heuristic, NOT an exact stratified split (exact group-
+  stratification is a bin-packing problem): groups are shuffled, sorted largest-first, and each
+  whole group goes to whichever split is further below its per-label target share.
+  MAX_GROUP_VAL_SHARE = 0.10: any single group larger than 10% of the overall val target is barred
+  from val unconditionally and goes to train instead. Added after babacasino.com (121 rows,
+  captured all at once, never capped per-host) landed entirely in val — 23% of it by itself, zero
+  rows in train — which turned out to be why an early good result (54/60 on seed.jsonl) couldn't
+  be reproduced run to run. Fixed together with downsampling babacasino.com to 25 rows in
+  contributed.jsonl; the cap itself prints a warning naming any group it excludes, so this can't
+  silently recur. Re-measured: largest val group is now doubleucasino.com at 7.0%.
+  Separate gotcha: rows with no recoverable host (every seed.jsonl-shaped row, every
+  synthetic_*.jsonl row) fall to a singleton group each, and singleton groups are processed LAST
+  (largest-first ordering). Adding a large batch of them to one class still enlarges that class's
+  val TARGET up front (target = new_total * val_fraction), so real host-groups get greedily
+  assigned toward the bigger target BEFORE any singleton is even considered — pulling more real
+  diversity into val than before, while every singleton row ends up in train by construction. Not
+  a bug — the heuristic is doing what it's documented to do — but check where a large synthetic/
+  singleton batch actually lands (per-split breakdown) rather than assuming proportional split.
+- Class weights (compute_class_weights): the standard "balanced" formula, n_samples / (n_classes *
+  n_samples_in_class), applied via a custom Trainer.compute_loss override (WeightedTrainer) rather
+  than oversampling — keeps every real example distinct instead of literally repeating minority-
+  class rows (P125). On the current train split: gambling_operator 0.754, non_gambling 0.963,
+  social_casino 1.573 (social_casino is the minority class and gets the highest weight).
+- Tokenization: the base model's own tokenizer, truncation=True, max_length=256 (DEFAULT_MAX_
+  LENGTH). Chosen to roughly match production's pre-translation 500-character cap
+  (offscreen.js CLASSIFY_TEXT: `.slice(0, 500)`) so training and inference truncate consistently.
+  Placeholder, like every other threshold in this project — not validated against the actual token-
+  length distribution of Chrome-translated (vs. LLM-translated) text.
+
+
+4. MODEL AND TRAINING CONFIG
+------------------------------
+- Base model: distilbert-base-uncased (DEFAULT_MODEL_NAME), matching new_feature_plan.txt's stated
+  choice — small enough to plausibly replace bart-large-mnli's latency (root cause VV: the current
+  model costs one forward pass PER LABEL; this one costs one forward pass total, softmax over 3
+  classes).
+- 3-way softmax (AutoModelForSequenceClassification, num_labels=3) — NOT multi_label:true sigmoid
+  like the current zero-shot model. This is intentional and different from the P2/root-cause-B
+  revert: that revert was about softmaxing raw zero-shot ENTAILMENT logits over dissimilar
+  hypothesis lengths, which sit close together regardless of content. A model fine-tuned end-to-end
+  FOR this exact 3-way decision doesn't have that problem — softmax is the natural choice for a
+  single-label classification head. Re-validate this reasoning empirically once a checkpoint
+  exists (compare confidence separation on the TT pair) rather than trusting it by analogy alone.
+- Label order is fixed alphabetically in train.py (LABELS = [gambling_operator, non_gambling,
+  social_casino]) and becomes the saved model's id2label/label2id (config.json). The
+  classifier-worker.js integration diff (new_feature_plan.txt "Integration") must read labels from
+  that config rather than hardcoding the list a second time, or a label-order mismatch would
+  silently swap gambling_operator and social_casino predictions.
+- Hyperparameters (all CLI flags): 4 epochs (default — R80's best runs used --epochs 8, see
+  section 1), batch size 16, learning rate 2e-5, val_fraction 0.2, seed 42.
+  warmup_ratio 0.1 / weight_decay 0.01 (R80 — both were previously unset/0, a plausible
+  contributor to the epoch-to-epoch metric oscillation reported by the user; converted to an
+  absolute warmup_steps count internally since transformers 5.17.0's TrainingArguments has no
+  warmup_ratio parameter, only warmup_steps). load_best_model_at_end on f1_macro,
+  save_total_limit=1 (found needed the hard way, R73 — without it Trainer keeps a full
+  model+optimizer+scheduler checkpoint per epoch forever; 3.3GB for a 4-epoch run of this
+  66M-parameter model). All still placeholders in the sense of "not exhaustively tuned," but
+  warmup/weight_decay are no longer simply absent.
+- Metrics: accuracy, per-class precision/recall/F1, macro F1 (compute_metrics, sklearn if
+  installed).
+
+
+5. ACCEPTANCE TEST (run_acceptance_test)
+-------------------------------------------
+Runs after training, over ALL of seed.jsonl (never seen during training). Reports overall row
+accuracy, then explicitly calls out the two TT anchor rows by matching a stable substring in their
+`notes` field (not by exact text — text may be edited after a human review pass; notes membership
+is the stable identifier):
+  - MySydney-shaped row: PASS only if predicted non_gambling.
+  - LUCKY88-shaped row: PASS only if predicted gambling_operator.
+This mirrors docs/new_feature_plan.txt's own line: "Acceptance test before cutover: MySydney must
+NOT qualify on confidence; LUCKY88 should qualify on raw confidence, not only via keywords." A
+FAIL on either anchor should block cutover regardless of overall accuracy — that was the entire
+reason root cause TT is a named, tracked problem.
+`--dry-run` runs a lighter version of this (check_acceptance_anchors_present): confirms both
+anchor rows exist in seed.jsonl with the right label, without needing a trained model. This is what
+has actually been run so far (section 1).
+
+
+6. EXPORT (DONE — training/export_onnx.py)
+-----------------------------------------
+optimum's ONNX exporter (ORTModelForSequenceClassification) + int8 dynamic quantization
+(ORTQuantizer, AutoQuantizationConfig.avx512_vnni), producing config.json, tokenizer files, and
+onnx/model_quantized.onnx — the layout Transformers.js expects.
+  training/.venv/bin/python training/export_onnx.py --checkpoint checkpoints/run13_smooth --output-dir checkpoints/run13_smooth_onnx
+Run against run13_smooth: onnx/model.onnx 267.9MB (fp32, unused at runtime, kept for reference),
+onnx/model_quantized.onnx 67.4MB (int8, what the extension actually loads). Verified: the ONNX
+conversion itself is lossless (fp32 ONNX matches the PyTorch checkpoint exactly on seed.jsonl,
+52/60); int8 quantization alone costs ~5 points (49/60, 82%), concentrated in gambling_operator
+(18/20 -> 14/20). Both TT anchors PASS after quantization.
+Published to the Hugging Face Hub (public repo, the user's choice over bundling in the extension)
+via training/publish_to_hub.py (needs the user's own HF login — training/.venv/bin/huggingface-cli
+login or HF_TOKEN — not run with my credentials):
+  training/.venv/bin/python training/publish_to_hub.py
+Live at: Neyugn08/awarenet-gambling-classifier-first-version.
+
+
+7. INTEGRATION (extension/classifier-worker.js) — DONE
+-----------------------------------------------------------
+CLASSIFIER_MODEL_ID = 'Neyugn08/awarenet-gambling-classifier-first-version'.
+pipeline('text-classification', CLASSIFIER_MODEL_ID, {dtype:'q8', top_k: null}) replaces
+'zero-shot-classification'; toZeroShotShape() reshapes the raw [{label,score}] softmax output into
+the {sequence, labels, scores} triple content.js/offscreen.js already expected, so NO logic changes
+were needed in aggregate()/decideTextFlag()/neutralScoreOf() — only the label constant VALUES
+changed. offscreen.js's dead CANDIDATE_LABELS/NEUTRAL_LABEL and the candidateLabels field in the
+CLASSIFY_BATCH worker message were removed.
+content.js label constants now hold the model's own short label IDs directly (no separate mapping
+table): GAMBLING_AD_LABEL renamed GAMBLING_OPERATOR_LABEL = 'gambling_operator', NEUTRAL_LABEL =
+'non_gambling', SOCIAL_CASINO_LABEL = 'social_casino'. i18n.js: label_gambling_ad renamed
+label_gambling_operator (en+vi), LABEL_DISPLAY_KEYS keyed on the short IDs.
+Thresholds (FLAG_THRESHOLD 0.75 / HIGH_CONFIDENCE_THRESHOLD 0.85 / NEUTRAL_MARGIN 0.15) were
+originally tuned for independent zero-shot sigmoid scores; the user hand-tuned them by eye for the
+softmax model after live-testing on real sites — NOT validated against a labeled set. Both the
+confidence and keyword (GAMBLING_KEYWORDS) qualification paths remain as a safety net (P8).
+
+
+8. HOW TO RUN
+---------------
+  cd training
+  python train.py --dry-run                       # data checks only, no ML deps needed
+  python3 -m venv .venv                            # gitignored: training/.venv/ — see section 9
+                                                    # for why this must NOT live under extension/
+  .venv/bin/pip install torch                      # plain PyPI; see requirements-train.txt header
+  .venv/bin/pip install -r requirements-train.txt
+  .venv/bin/python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"  # confirm the GPU is visible first
+  .venv/bin/python train.py --output-dir checkpoints/run14
+  .venv/bin/python export_onnx.py --checkpoint checkpoints/run14 --output-dir checkpoints/run14_onnx
+  .venv/bin/python publish_to_hub.py --local-dir checkpoints/run14_onnx --repo-id <you>/<name>
+Then update CLASSIFIER_MODEL_ID in extension/classifier-worker.js to the new repo id.
+
+
+9. KNOWN LIMITATIONS / OPEN ITEMS
+------------------------------------
+- Thresholds (section 7) are hand-tuned by eye, not validated against a labeled set — highest-
+  priority remaining gap now that the classifier is live.
+- int8 quantization costs ~5 points of seed.jsonl accuracy vs. the unquantized PyTorch checkpoint
+  (52/60 -> 49/60), concentrated in gambling_operator. Not investigated further (e.g. per-channel
+  quantization, or shipping fp32) — acceptable so far per live testing, revisit if
+  gambling_operator recall looks weak on real sites.
+- Model hosting is a public HF Hub repo (env.allowLocalModels=false, unchanged): the extension
+  fetches it at runtime and relies on the browser's Cache Storage after the first load. During
+  integration, a live investigation (docs/changes.txt R84b) proved Cache Storage persistence, key
+  matching, and cache.match() all work correctly end-to-end, yet the classifier still re-fetched
+  the ~67MB model over the network on every dev reload — the root cause inside transformers.js's
+  own ONNX-loading path was not identified. This was superseded by a much bigger, unrelated bug
+  (next item) and was not conclusively resolved; worth re-checking if users report repeat
+  downloads.
+- R84b also found and fixed the actual cause of slow dev reloads: extension files now live in
+  extension/ (see README.md/architecture.txt), separate from training/ (which can legitimately grow
+  to several GB — a venv, checkpoints) so Chrome's unpacked-extension load never scans it. Do not
+  add large files under extension/ for any reason.
+- social_casino remains the weakest class (val F1 0.670 vs. 0.715/0.680 for the other two, run13_
+  smooth) — still the class with the least real-world volume/diversity. A dedicated collector pass
+  against new social-casino-app sources would help more than further hyperparameter tuning.
+- Train/serve translation skew (docs/changes.txt R70): a majority of contributed.jsonl's rows were
+  translated by an LLM (Claude), not Chrome's on-device Translator. Production always uses the
+  rougher Chrome translation — not separately validated.
+- seed.jsonl: 18 of 60 rows are reviewed:true (the original hand-written set); the 42 LLM-authored
+  rows added later are reviewed:false, pending a human pass.
+- GPU training has run-to-run float variance even with TrainingArguments(seed=...) fixed (cuDNN
+  kernel non-determinism) — exact metric reproduction across runs isn't expected.
+- No LLM pre-labeling pipeline (training/label.py, new_feature_plan.txt item c) — every real row so
+  far was labeled one at a time via label_cli.js, not an automated pre-label-then-flag pipeline.

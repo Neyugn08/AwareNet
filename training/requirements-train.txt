@@ -1,0 +1,34 @@
+# Python dependencies for train.py (real training, i.e. without --dry-run). `python train.py
+# --dry-run` needs none of this.
+#
+# VERIFIED LOCALLY (R73, 2026-09-22): RTX 5060 Laptop GPU (Blackwell, compute capability 12.0),
+# driver 591.44 (CUDA 13.1 capable), WSL2, Python 3.14. Setup that worked:
+#   cd training
+#   python3 -m venv .venv                          # gitignored: training/.venv/
+#   .venv/bin/pip install torch                     # plain PyPI — no special --index-url needed.
+#                                                    # Modern PyPI torch wheels bundle a matching
+#                                                    # CUDA runtime (nvidia-*-cu13 here) as regular
+#                                                    # pip dependencies; a CUDA-specific index (e.g.
+#                                                    # download.pytorch.org/whl/cu128) is only
+#                                                    # needed for a pinned older CUDA version.
+#   .venv/bin/pip install -r requirements-train.txt
+#   .venv/bin/python train.py --output-dir checkpoints/run
+# Verify the GPU is visible first: .venv/bin/python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+#
+# Versions below are what was actually installed together and verified working (pip resolved these
+# from the lower bounds; transformers landed on a 5.x major version, not the 4.46 originally
+# assumed when this file was first written — the Trainer API this script uses, processing_class=
+# and eval_strategy=, exists in both, but only 5.17.0 has been exercised end to end for training).
+transformers>=4.46
+torch>=2.2
+datasets>=2.19
+scikit-learn>=1.4
+accelerate>=0.30
+numpy
+# For export_onnx.py and publish_to_hub.py (see docs/classifier_training_pipeline.txt section 6/7),
+# not train.py itself — installing this in the same venv is what downgraded transformers from
+# 5.17.0 to 4.57.6 and huggingface_hub to 0.36.2 (pip's resolver, not a manual choice). Re-verified
+# with a 1-epoch smoke test that train.py still works under the downgrade; huggingface_hub (used
+# directly by publish_to_hub.py) comes along as optimum's own dependency, so it's not listed
+# separately here.
+optimum[onnxruntime]>=1.20

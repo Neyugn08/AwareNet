@@ -7,18 +7,9 @@
 // feature-detects and logs which path ran.
 
 // The classifier runs in a dedicated Worker (classifier-worker.js, P108) so a slow forward pass
-// cannot starve this document's messaging; classifyBatch() is the only interface to it.
-
-// Must match content.js's NEUTRAL_LABEL. Scoring is multi_label:true (independent sigmoid of
-// entailment vs contradiction). multi_label:false softmaxed only the entailment logit, which sits
-// close together for these hypotheses even on blatant gambling copy (~0.35) and collapsed recall
-// (root cause B), so content.js does the "must beat neutral" check itself (NEUTRAL_MARGIN).
-const NEUTRAL_LABEL = 'general content unrelated to gambling or casino games';
-const CANDIDATE_LABELS = [
-  'an advertisement or promotion for online gambling',
-  'a social casino or free-coin casino-style game',
-  NEUTRAL_LABEL
-];
+// cannot starve this document's messaging; classifyBatch() is the only interface to it. It's a
+// fine-tuned 3-way softmax classifier (Initiative 1), not zero-shot NLI, so there are no
+// candidate labels to pass in — the worker returns the model's own fixed label set directly.
 
 // Must match MIN_SEGMENT_WORDS in content.js: that filter only sees PRE-translation length, and
 // translation can shrink text below it (P30). Final floor after pooling.
@@ -114,11 +105,11 @@ function getClassifierWorker() {
 
 // Sends the whole batch in ONE message; requestId routes each concurrent call's response (the
 // CLASSIFY_TEXT handler runs one async IIFE per message).
-function classifyBatch(texts, candidateLabels) {
+function classifyBatch(texts) {
   return new Promise((resolve, reject) => {
     const requestId = ++workerRequestCounter;
     pendingWorkerRequests.set(requestId, { resolve, reject });
-    getClassifierWorker().postMessage({ type: 'CLASSIFY_BATCH', requestId, texts, candidateLabels });
+    getClassifierWorker().postMessage({ type: 'CLASSIFY_BATCH', requestId, texts });
   });
 }
 
@@ -341,8 +332,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       // One message to the worker for the whole batch. translationPath/pooled metadata is attached
-      // here; the worker only sees plain text + labels.
-      const rawResults = pooled.length > 0 ? await classifyBatch(pooled.map((item) => item.text), CANDIDATE_LABELS) : [];
+      // here; the worker only sees plain text.
+      const rawResults = pooled.length > 0 ? await classifyBatch(pooled.map((item) => item.text)) : [];
       const results = rawResults.map((r, i) => {
         r.translationPath = pooled[i].path; // P13a — read by content.js as a confidence signal
         if (pooled[i].pooled) r.pooled = true; // P31 — read by content.js as a second, distinct confidence caveat

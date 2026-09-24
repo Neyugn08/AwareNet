@@ -1,2 +1,14 @@
 # One URL per line for `npm run collect:automated` (training/collector/).
 # Lines starting with '#' and blank lines are ignored.
+
+# anti_gambling sourcing (R79, at the user's request): advocacy/public-health orgs, NOT gambling
+# operators. contributed.jsonl has 0 anti_gambling rows; real captured gambling-site data cannot
+# supply this class (confirmed R78 scan). URLs verified reachable via WebFetch before adding here;
+# GamCare returned 403 to WebFetch's crawler (may be bot-blocking a generic fetcher, not a real
+# browser) so it's included to let the real Playwright browser try.
+https://gamblingwithlives.org/
+https://www.gamcare.org.uk/
+https://www.responsiblegambling.org/
+https://www.greo.ca/
+https://igamingontario.ca/
+https://www.gambleaware.org/

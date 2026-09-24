@@ -8,71 +8,27 @@ exists, improvements.txt for reverted ideas (do not re-litigate: multi_label:tru
 P107 reverts, translate-then-classify stays).
 
 STATUS
-  1 Fine-tuned English classifier  — data pipeline built; labeling/training/swap NOT built.
+  1 Fine-tuned English classifier  — DONE and LIVE (R84): replaced zero-shot in production.
   2 Temporal risk scoring          — designed only, NOT built.
   3 Canvas-rendered social casino  — Layer 1 DONE (P109-P120); Layer 2 dropped; Layer 3 deferred.
-Suggested order for one person: keep collecting data (slow, start early) -> Initiative 2 PR-1+PR-2
-(fast, independent) -> the classifier code that needs no data (train.py, export, worker diff) ->
-train and cut over last.
+Full design/history for Initiative 1: docs/classifier_training_pipeline.txt (training pipeline,
+export, integration) and docs/changes.txt (round-by-round: R73-R83 condensed, R84/R84b current).
 
 
-INITIATIVE 1 — Fine-tuned English classifier (replaces zero-shot)
-------------------------------------------------------------------
-Why: the zero-shot model cannot separate gambling from unrelated text on confidence alone (root
-cause TT: "MySydney Entry and Scholarship Scheme" scores ad 0.878 vs neutral 0.541 and solo-flags a
-page) and costs one forward pass per label (VV). A fine-tuned 1-pass softmax classifier fixes both.
-Weights go to a PUBLIC Hugging Face Hub repo and are fetched like the current model
-(env.allowLocalModels=false unchanged; manifest unchanged). English-only: text is translated first.
-
-Taxonomy (v1, 3 classes; the ad label is dropped — every real ad in the project's history was
-caught by the pattern path, and the ad label mislabeled operator sites, UU):
-  social_casino  "a social casino or free-coin casino-style game"
-  non_gambling   "general content unrelated to gambling or casino games" (= NEUTRAL_LABEL)
-  gambling_operator "gambling operator websites"
-  v2 sub_tags (metadata only in v1): gambling_news, anti_gambling (anti_gambling is the only real fix
-  for warning-vs-promoting articles both being full of gambling keywords).
-Known accepted gap: third-party promotional copy (affiliate/review sites) has no clean class.
-Code impact of the label change: i18n.js LABEL_DISPLAY_KEYS gets label_gambling_operator replacing
-label_gambling_ad (en + vi); NEUTRAL_LABEL, aggregate(), decideTextFlag(), neutralScoreOf() need no
-change.
-
-Data (JSONL, one example per line):
-  {"text","label","sub_tags":[],"lang":"en","source":"seed_mined|user_capture|public_corpus|
-   hard_negative","labeled_by":"human|llm","reviewed":true,"date_added","notes"}
-- BUILT: training/collector (interactive Alt+C, automated urls.txt), translate.js (English text in
-  translated.jsonl, originals kept), label_cli.js (manual labeling into contributed.jsonl; shows
-  only translated candidates; skips already-labeled text).
-- NOT BUILT: (a) seed set of ~15-20 hand-written examples (mechanics smoke test only): LUCKY88 ->
-  operator; "1,047,690,633,338 VND Recent big win ..." and "At Ty Phu Quy ..." -> social_casino;
-  hard negatives: MySydney (TT), "Deals around the world" (TT), "Pre-Communicator" (A), "Adjust how
-  often you receive digest emails ..." (D); "net88 popup ads"/"rikvip" -> operator. (b) negative
-  bootstrap: a public news corpus (e.g. AG News) as non_gambling volume PLUS a smaller
-  promotional/product-copy hard-negative bucket (root cause D is the class that broke the model).
-  Include "mostly neutral chunk with one small gambling snippet" examples (chunk-dilution, ZZ).
-  (c) training/label.py: LLM pre-label with a flagging rule that forces human review of short
-  segments (< ~40 chars), keyword/label disagreements, and low self-reported confidence (to avoid
-  learning the LLM's own blind spots). Needs an LLM provider/API-key decision. (d) optional bulk
-  "label all remaining segments on this page as X" action in label_cli.js.
-- Public datasets assessed 2026-09-13, none usable wholesale: Indonesian multimodal set (wrong
-  language, binary labels); Online-Casino-Text-Data (37,856 English rows, article-length
-  affiliate/review copy — at most a curated, chunked operator supplement); ICAST-ES paper (no
-  public data). None supplies social_casino, which is why the collector exists.
-- Volume target (placeholder): ~150-300 labeled examples per class before expecting to beat
-  zero-shot.
-
-Training / export (NOT BUILT): distilbert-base-uncased, AutoModelForSequenceClassification with 3
-labels, stratified split, class weighting (highly imbalanced); train on a Kaggle notebook
-(training/kaggle_train.ipynb; HF token in Kaggle Secrets; upload training/data as a Dataset);
-export with optimum to ONNX, int8-quantize, producing config.json, tokenizer files and
-onnx/model_quantized.onnx (same layout as Xenova/bart-large-mnli). checkpoints/ are gitignored.
-Integration (only classifier-worker.js changes; content.js/offscreen.js untouched except removing
-the now-dead candidateLabels from the worker message): pipeline('text-classification', NEW_ID)
-called with top_k:null and reshaped to {sequence, labels, scores} so content.js sees the same shape.
-Thresholds (0.75 / 0.85 / 0.15) were tuned for independent sigmoid scores and MUST be re-validated
-for a softmax head; keep both qualification paths as a safety net until a validation round shows
-confidence alone is trustworthy. Acceptance test before cutover: MySydney must NOT qualify on
-confidence; LUCKY88 should qualify on raw confidence, not only via keywords. Keep zero-shot easy to
-revert until a live round confirms.
+INITIATIVE 1 — Fine-tuned English classifier (DONE — replaced zero-shot)
+--------------------------------------------------------------------------
+Why: the zero-shot model couldn't separate gambling from unrelated text on confidence alone (root
+cause TT) and cost one forward pass per label (VV). Replaced with distilbert-base-uncased fine-tuned
+on training/data/*.jsonl (~1,850 rows after dedup, see classifier_training_pipeline.txt section 1-2
+for the full data pipeline and section 9 for open gaps), 3-way softmax
+(gambling_operator/non_gambling/social_casino), exported to ONNX + int8 quantized, published to a
+public HF Hub repo (Neyugn08/awarenet-gambling-classifier-first-version), and wired into
+extension/classifier-worker.js. Best checkpoint: run13_smooth — val f1_macro 0.689, seed.jsonl
+52/60 (49/60 after int8 quantization), both TT acceptance anchors PASS.
+Live-tested by the user on real sites: ~1.5-2s per page even with ~20 segments. Thresholds
+hand-tuned by eye afterward — NOT validated against a labeled set (see classifier_training_pipeline.
+txt section 9 for this and every other open item: social_casino data volume, quantization accuracy
+cost, an unresolved dev-reload caching question, train/serve translation skew).
 Environment note: `npm install` in training/collector downloads Chromium; on minimal Linux/WSL run
 `npx playwright install-deps` (needs sudo) or supply libnspr4/libnss3/libasound2 via
 LD_LIBRARY_PATH.

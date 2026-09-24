@@ -13,13 +13,22 @@ const { chromium } = require('playwright');
 const { capturePage, appendJsonlLine, RAW_OUTPUT_PATH } = require('./extract');
 
 const URLS_PATH = path.join(__dirname, '..', 'urls.txt');
-const NAV_TIMEOUT_MS = 30000;
+// A site that has not reached domcontentloaded in this long is skipped (30 s was too slow for a
+// list of ~1,000 sites; the dead ones dominated the run time). Placeholder.
+const NAV_TIMEOUT_MS = 5000;
 // Ad-heavy pages rarely reach Playwright's 'networkidle' (ad/analytics
 // SDKs keep polling in the background, so goto() would time out on nearly
 // every real target instead of just settling) — 'domcontentloaded' plus a
 // fixed settle delay is a deliberately cruder but more reliable stand-in.
 // Placeholder value, not validated against real sites yet.
 const SETTLE_DELAY_MS = 3000;
+
+// A bare domain ("yabet.com") is not navigable: Playwright's goto() rejects it as an invalid URL,
+// so every entry of a scheme-less list was skipped. Default to https://; an explicit http(s)://
+// entry is left as written.
+function normalizeUrl(entry) {
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(entry) ? entry : `https://${entry}`;
+}
 
 function readUrls() {
   if (!fs.existsSync(URLS_PATH)) {
@@ -32,7 +41,27 @@ function readUrls() {
     .readFileSync(URLS_PATH, 'utf8')
     .split('\n')
     .map((line) => line.trim())
-    .filter((line) => line && !line.startsWith('#'));
+    .filter((line) => line && !line.startsWith('#'))
+    .map(normalizeUrl);
+}
+
+// Every URL gets its OWN browser context, closed afterwards. With one shared page, the previous
+// site's late redirect (or popup/timer) fired during the NEXT goto() and cancelled it: "Navigation
+// to https://724sports.com/ is interrupted by another navigation to https://www.666casino.com/"
+// (666casino.com was the entry before it; 724sports.com worked when listed first). Closing the
+// context kills whatever the previous site still had pending. Returns the snapshot; throws on
+// navigation failure/timeout.
+async function visitUrl(browser, url) {
+  const context = await browser.newContext({ bypassCSP: true });
+  try {
+    const page = await context.newPage();
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+    await page.waitForTimeout(SETTLE_DELAY_MS);
+    // capturePage() injects into and reads EVERY frame of the page itself (extract.js).
+    return await capturePage(page, { source: 'automated' });
+  } finally {
+    await context.close().catch(() => {});
+  }
 }
 
 async function main() {
@@ -43,20 +72,13 @@ async function main() {
   }
 
   const browser = await chromium.launch({ headless: true });
-  const context = await browser.newContext({ bypassCSP: true });
-  const page = await context.newPage();
 
   let captured = 0;
   let skipped = 0;
 
   for (const url of urls) {
     try {
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
-      await page.waitForTimeout(SETTLE_DELAY_MS);
-      // capturePage() injects into and reads EVERY frame of the page
-      // itself (extract.js) — no separate injectExtractionCore(page) call
-      // needed here anymore.
-      const snapshot = await capturePage(page, { source: 'automated' });
+      const snapshot = await visitUrl(browser, url);
       appendJsonlLine(RAW_OUTPUT_PATH, snapshot);
       captured++;
       console.log(
@@ -75,7 +97,12 @@ async function main() {
   console.log(`[collector] output: ${RAW_OUTPUT_PATH}`);
 }
 
-main().catch((err) => {
-  console.error('[collector] fatal error:', err);
-  process.exit(1);
-});
+module.exports = { normalizeUrl, visitUrl, NAV_TIMEOUT_MS, SETTLE_DELAY_MS };
+
+// Guarded so the helpers can be required (tested) without launching a browser.
+if (require.main === module) {
+  main().catch((err) => {
+    console.error('[collector] fatal error:', err);
+    process.exit(1);
+  });
+}

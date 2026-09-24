@@ -1,11 +1,11 @@
-// Real-extension test: loads the repo root as an unpacked extension in headless Chromium and
+// Real-extension test: loads extension/ as an unpacked extension in headless Chromium and
 // checks iframe canvas-game detection end to end (blank/document.write frames, cross-origin
 // frames, top-frame badge relay, dismissal). Run: node tests/extension.test.js
 const { chromium } = require(require('path').join(__dirname, '..', 'training', 'collector', 'node_modules', 'playwright'));
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const EXT = path.join(__dirname, '..');
+const EXT = path.join(__dirname, '..', 'extension');
 const PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), 'risk-ext-test-'));
 process.on('exit', () => fs.rmSync(PROFILE, { recursive: true, force: true }));
 const CANVAS_GAME = '<!doctype html><html><head><title>x</title></head><body style="margin:0"><canvas id="gameview" width="562" height="282" style="width:375px;height:188px"></canvas></body></html>';

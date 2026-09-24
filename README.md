@@ -4,8 +4,9 @@ A Manifest V3 Chrome extension that detects gambling-related content, gambling a
 canvas-rendered social casino games on web pages. Everything runs on-device; nothing leaves the
 browser (the model weights are downloaded once from the Hugging Face Hub and cached).
 
-- **Page text** is classified by a local zero-shot model (Transformers.js + `Xenova/bart-large-mnli`,
-  in a Worker). Non-English text is translated first with Chrome's built-in on-device Translator.
+- **Page text** is classified by a fine-tuned distilbert model (Transformers.js, ONNX/int8, in a
+  Worker) into gambling_operator / non_gambling / social_casino. Non-English text is translated
+  first with Chrome's built-in on-device Translator.
 - **Gambling ads** (images, iframes, ad slots, click-trap overlays) are found by pattern matching and
   removed — leaf elements deleted, popup overlays hidden.
 - **Social casino games** rendered in `<canvas>` (e.g. Facebook Instant Games) are detected from DOM
@@ -13,7 +14,7 @@ browser (the model weights are downloaded once from the Hugging Face Hub and cac
 - **Redirect hijacks** (a click anywhere sends the tab to a gambling site) are reverted or closed.
 - A badge stack (bottom-right) reports what was found; each badge can be closed, and a site can be
   dismissed ("Not gambling? Don't check this site again"). A counts-only exposure log per site is
-  shown in the toolbar popup. There is no risk *score* and no fine-tuned model yet.
+  shown in the toolbar popup. There is no risk *score* yet.
 
 First audience is Vietnamese speakers; the UI is bilingual (a first-run page picks Vietnamese or
 English; console logs stay English).
@@ -24,21 +25,25 @@ English; console logs stay English).
 - `docs/improvements.txt` — why it is this way, reverted ideas, known risks. Read before changing
   detection logic.
 - `docs/changes.txt` — chronological change log (append a round for every change).
-- `docs/new_feature_plan.txt` — unbuilt work (fine-tuned classifier, risk scoring, canvas layers).
+- `docs/new_feature_plan.txt` — unbuilt work (risk scoring, canvas layers) and the classifier's status.
+- `docs/classifier_training_pipeline.txt` — the fine-tuned classifier's data/training/export/
+  integration design, and its known limitations.
 - `docs/testing.md` — automated suites and the manual protocol.
 
 ## Install (load unpacked)
 
 1. Keep this folder somewhere permanent (Chrome loads the extension from these files).
-2. `chrome://extensions` -> enable **Developer mode** -> **Load unpacked** -> select this folder.
+2. `chrome://extensions` -> enable **Developer mode** -> **Load unpacked** -> select the `extension/`
+   folder (not the repo root — `training/` sits outside it on purpose, see Layout below).
 3. Logs: the page's own DevTools console (scan logs, per-segment results); `chrome://extensions` ->
    **service worker** (background: hijack revert, translation bookkeeping); **offscreen.html**
    (translation + classify logs; the classifier's own model-loading logs are in that document's
    DevTools **Workers** panel).
 
-The model (~110MB quantized) downloads on first use, so the first classification is slow.
-Chrome's on-device translation models need one click: use the toolbar popup's **Enable** button
-(the toolbar icon shows "!" while something is pending).
+The model (~67MB, int8) downloads from the Hugging Face Hub on first use, so the first
+classification is slow; the browser caches it after that. Chrome's on-device translation models
+need one click: use the toolbar popup's **Enable** button (the toolbar icon shows "!" while
+something is pending).
 
 ## Try it
 
@@ -59,19 +64,21 @@ See `docs/testing.md`.
 
 ## Layout
 
-`content.js` page logic (full pipeline in the top frame, canvas-game detection only in iframes) ·
-`background.js` service worker · `offscreen.js` + `classifier-worker.js` translation and
-classification · `popup.*` toolbar popup · `welcome.*` first-run language picker · `i18n.js` strings
-· `libs/` vendored Transformers.js / ONNX wasm (patched, see `offscreen.html`) · `test-pages/`
-fixtures · `tests/` automated suites · `training/` dev-only data-collection and labeling tools for
-the planned fine-tuned classifier.
+`extension/` is what Chrome loads (Load unpacked points here): `content.js` page logic (full
+pipeline in the top frame, canvas-game detection only in iframes) · `background.js` service worker
+· `offscreen.js` + `classifier-worker.js` translation and classification · `popup.*` toolbar popup ·
+`welcome.*` first-run language picker · `i18n.js` strings · `libs/` vendored Transformers.js / ONNX
+wasm (patched, see `offscreen.html`).
+
+Everything else lives outside `extension/` deliberately, so it never bloats what Chrome has to scan
+on every reload: `test-pages/` fixtures · `tests/` automated suites · `training/` data-collection,
+labeling and fine-tuning tools (can grow to multiple GB — a Python venv, model checkpoints — which
+is exactly why it's not inside `extension/`).
 
 ## Known limitations
 
-- Thresholds are reasoned placeholders, not tuned on a labeled set; most fixes were verified on
-  synthetic pages or the reporter's page, not live.
-- The zero-shot classifier can flag unrelated short text on confidence alone, and can label a
-  gambling operator's own site "an advertisement" — the planned fix is a fine-tuned classifier.
+- Confidence thresholds were tuned by eye for the current fine-tuned classifier's softmax scores,
+  not validated against a labeled set.
 - Ad removal is irreversible for leaf elements; cluster inference (one ad implies its neighbours)
   and overlay hiding are the biggest false-positive risks.
 - Canvas-game detection can flag a casino-titled page that has a game-shaped non-game canvas, and

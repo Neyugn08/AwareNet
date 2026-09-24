@@ -14,23 +14,29 @@ testing.md (automated + manual tests). Code comments cite "P<n>" (a decision) an
 
 1. REPO MAP
 -----------
-manifest.json         permissions: storage, offscreen, webNavigation; host <all_urls>. One content
-                      script (i18n.js + content.js, document_idle, all_frames, match_about_blank,
-                      match_origin_as_fallback). CSP allows wasm ('wasm-unsafe-eval').
-content.js            page logic (top frame: full pipeline; iframes: canvas-game only).
-background.js        service worker: offscreen lifecycle, storage relay, toolbar "!", welcome page,
-                      hijack revert, iframe->top messaging.
-offscreen.html/js     hidden document: translation + orchestration of classification.
-classifier-worker.js  Worker spawned by offscreen.js; runs bart-large-mnli (Transformers.js).
-popup.html/js         toolbar popup (translation downloads, exposure log, dismissed list).
-welcome.html/js       first-run language picker.   i18n.js  shared string table (en, vi).
-libs/                 vendored Transformers.js + ONNX wasm (MV3 forbids remote code). NOTE:
+extension/ is what Chrome's "Load unpacked" points at (R84b, 09-24): everything else lives outside
+it on purpose, so training/'s multi-GB venv and checkpoints never sit inside the directory Chrome
+scans on every reload — that was silently making dev reloads take ~30s+ before the split.
+
+extension/manifest.json   permissions: storage, offscreen, webNavigation; host <all_urls>. One
+                      content script (i18n.js + content.js, document_idle, all_frames,
+                      match_about_blank, match_origin_as_fallback). CSP allows wasm.
+extension/content.js      page logic (top frame: full pipeline; iframes: canvas-game only).
+extension/background.js   service worker: offscreen lifecycle, storage relay, toolbar "!", welcome
+                      page, hijack revert, iframe->top messaging.
+extension/offscreen.html/js  hidden document: translation + orchestration of classification.
+extension/classifier-worker.js  Worker spawned by offscreen.js; runs the fine-tuned run13_smooth
+                      classifier (Transformers.js) — see section 9(ish)/changes.txt R84.
+extension/popup.html/js   toolbar popup (translation downloads, exposure log, dismissed list).
+extension/welcome.html/js first-run language picker.  extension/i18n.js  shared string table.
+extension/libs/            vendored Transformers.js + ONNX wasm (MV3 forbids remote code). NOTE:
                       libs/transformers.web.min.js is patched (bare `onnxruntime-web/webgpu`
-                      import rewritten to a relative path). Model WEIGHTS are fetched from the
-                      Hugging Face Hub on first run and cached by the browser (~110MB, q8).
+                      import rewritten to a relative path). Model weights are fetched from the
+                      Hugging Face Hub on first run and cached by the browser.
 test-pages/           static gambling / control HTML fixtures (manual testing).
-tests/                automated Playwright suites (see testing.md).
-training/             dev-only data pipeline (collector, labeler) — not shipped. See section 9.
+tests/                automated Playwright suites (see testing.md) — reference extension/ by path.
+training/             dev-only data pipeline (collector, labeler, fine-tuning) — not shipped, and
+                      not inside extension/. See section 9.
 docs/                 documentation. product_story.txt is gitignored (vision doc, private).
 
 
@@ -96,16 +102,19 @@ downloaded) the segment is SKIPPED (never classified untranslated) and counted i
 untranslatableCount, shown in the badge and the toolbar "!".
 Pooling: post-translation segments < 8 words are concatenated up to 40 words; a pool still
 under 4 words is dropped. Pooled results carry pooled:true (badge caveat).
-Classifier: zero-shot bart-large-mnli, multi_label:true (independent sigmoid per label), labels:
-  "an advertisement or promotion for online gambling", "a social casino or free-coin
-  casino-style game", NEUTRAL "general content unrelated to gambling or casino games".
+Classifier (R84): fine-tuned distilbert-base-uncased (checkpoints/run13_smooth, ONNX/int8, HF Hub),
+  3-way softmax, labels: "gambling_operator", "social_casino", NEUTRAL "non_gambling". Replaced
+  zero-shot bart-large-mnli — see docs/classifier_training_pipeline.txt for training/export detail.
 content.js decisions:
   segmentQualifies(score, text, neutral): score > FLAG_THRESHOLD (0.75) AND either
     (a) score >= HIGH_CONFIDENCE_THRESHOLD (0.85) and beats neutral by NEUTRAL_MARGIN (0.15), or
     (b) GAMBLING_KEYWORDS matches the text (no margin needed).
+    These three thresholds were tuned for the old model's independent sigmoid scores and are
+    carried over unvalidated for the new softmax scores (classifier_training_pipeline.txt sec. 9).
   decideTextFlag(): page flags if >= 2 segments qualify (counted across both gambling labels) or
-    one is >= 0.85; displayed label = highest-scoring qualifying one. Do not trust the ad-vs-
-    social-casino label beyond "gambling-related" (the two swap on the same content).
+    one is >= 0.85; displayed label = highest-scoring qualifying one. Do not trust the
+    gambling_operator-vs-social_casino label beyond "gambling-related" (the two swap on the same
+    content).
   aggregate(): max score per label across segments + that segment's neutral score, used for the
     "clean" vs "borderline" (top score lost to neutral by < 0.15) states.
 Re-classification: the debounced rescan re-extracts text and reclassifies if it changed (max 5
@@ -212,9 +221,11 @@ inside an iframe are covered because the top frame scans the <iframe> element it
 Dismissed origins skip everything; the top frame's relay listener is registered before that check.
 
 
-9. TRAINING PIPELINE (dev-only; nothing ships)
-----------------------------------------------
-Goal: replace zero-shot with a fine-tuned English classifier (docs/new_feature_plan.txt).
+9. TRAINING PIPELINE (dev-only; produced the classifier now in production — see section 3)
+------------------------------------------------------------------------------------------
+DONE (R84): fine-tuned English classifier replaced zero-shot. This section's code (training/) never
+ships in the extension package itself — extension/classifier-worker.js fetches the trained model
+from the HF Hub at runtime instead. Full design: docs/classifier_training_pipeline.txt.
 training/collector/ (Node + Playwright; `npm install` there):
   extract.js  slices the EXTRACTION_CORE region of content.js (between the START/END markers) and
               injects it into every frame of a page, so training data uses production extraction.
@@ -222,10 +233,24 @@ training/collector/ (Node + Playwright; `npm install` there):
               Iframes receive the top page's {url,title,size} (stand-in for GET_TAB_IDENTITY).
   interactive.js  headed browser, Alt+C captures the current page (any frame) to
               training/data/collected_raw.jsonl. Persistent profile lives OUTSIDE the repo
-              (~/.risk-ext-collector/chrome-profile/).
-  automated.js  headless, visits training/urls.txt.
+              (~/.risk-ext-collector/chrome-profile/; USER_DATA_DIR in extract.js, shared with
+              translate.js).
+  automated.js  headless, visits training/urls.txt (a bare domain gets https:// prepended). Each
+              URL runs in its OWN browser context (visitUrl), closed afterwards, so one site's
+              late redirect cannot cancel the next navigation; a site that has not reached
+              domcontentloaded in 5 s (NAV_TIMEOUT_MS) is skipped. Captures of bot checks/WAF
+              block pages carry no site content: they were pruned from collected_raw.jsonl and
+              listed in training/antibot_urls.txt (R66); expect the same on the next big run.
   translate.js  headed; translates captured text with Chrome's on-device Translator into
-              training/data/translated.jsonl (separate file; originals are kept).
+              training/data/translated.jsonl (separate file; originals are kept). Uses the same
+              profile as interactive.js, so do not run both at once. The source language is
+              detected LOCALLY (Vietnamese letters, scripts, then tinyld): Playwright's Chromium has
+              no LanguageDetector model. Text with no non-ASCII letter is kept as-is (like
+              production); the rest is translated in an offline https page (about:blank is not a
+              secure context: the API does not exist there), one language at a time. A model
+              download with no progress for 2 min aborts with a diagnosis; 5 failures in a row
+              stop the run. --plan classifies without a browser. UNVERIFIED that Playwright's
+              Chromium can download the models; fallback `--channel=chrome` (real Google Chrome).
 training/label_cli.js  terminal labeler: shows translated candidates, appends labels to
               training/data/contributed.jsonl. Only translated text is shown (English-only model).
 Never modify or delete training/data/collected_raw.jsonl during tests (real user data).

@@ -3,22 +3,23 @@
 // modules (content script, service worker via importScripts, extension pages via <script>), so it
 // defines the globals STRINGS / t() / displayLabel().
 // NOT used for: developer console logs (they stay English so the docs can quote exact text), or
-// offscreen.js CANDIDATE_LABELS/NEUTRAL_LABEL (English hypothesis text the model is tuned on;
-// displayLabel() is the display-only layer for those).
+// the classifier's own label strings (content.js NEUTRAL_LABEL/GAMBLING_OPERATOR_LABEL/
+// SOCIAL_CASINO_LABEL — the fine-tuned model's native label IDs; displayLabel() is the
+// display-only layer for those).
 
 const UI_LANGUAGE_STORAGE_KEY = 'uiLanguage';
 const DEFAULT_UI_LANGUAGE = 'vi'; // the original behavior; installs that predate the welcome flow are unchanged
 
-// Maps each internal English (model-facing) label to a STRINGS key, kept separate from STRINGS so
+// Maps each internal model-facing label ID to a STRINGS key, kept separate from STRINGS so
 // classifier text and display text are never conflated.
 const LABEL_DISPLAY_KEYS = {
-  'an advertisement or promotion for online gambling': 'label_gambling_ad',
-  'a social casino or free-coin casino-style game': 'label_social_casino'
+  gambling_operator: 'label_gambling_operator',
+  social_casino: 'label_social_casino'
 };
 
 const STRINGS = {
   en: {
-    label_gambling_ad: 'an advertisement or promotion for online gambling',
+    label_gambling_operator: 'a gambling operator, or an advertisement or promotion for one',
     label_social_casino: 'a social casino or free-coin casino-style game',
     badge_ad_flagged: 'gambling-related ad detected — this page itself may not be a gambling site — {score}%',
     badge_canvas_game_flagged: 'social casino game detected — {score}%',
@@ -63,49 +64,49 @@ const STRINGS = {
     welcome_done_body: 'Digital Risk Awareness is ready to go. This tab will close automatically.'
   },
   vi: {
-    label_gambling_ad: 'quảng cáo hoặc khuyến mãi cờ bạc trực tuyến',
-    label_social_casino: 'trò chơi casino xã hội hoặc casino đổi điểm miễn phí',
-    badge_ad_flagged: 'Đã phát hiện quảng cáo liên quan đến cờ bạc — trang này có thể không phải là trang cờ bạc — {score}%',
-    badge_canvas_game_flagged: 'Đã phát hiện trò chơi casino xã hội trên trang này — {score}%',
-    badge_content_flagged: '{label} — {score}%',
-    badge_borderline: 'chưa rõ ràng — cao nhất: {score}% ({label}, độ tin cậy thấp)',
-    badge_clean: 'không phát hiện rủi ro — cao nhất: {score}%',
-    badge_untranslatable: ' ({countPhrase} cần dịch trên thiết bị để kiểm tra — nhấn vào biểu tượng trên thanh công cụ để bật)',
-    badge_pooled: ' (kết quả này kết hợp nhiều đoạn văn bản ngắn trên trang)',
-    badge_dismiss: 'Không phải cờ bạc? Ngừng kiểm tra trang này',
+    label_gambling_operator: 'nhà cái cờ bạc, hoặc quảng cáo/nội dung quảng bá cho một nhà cái',
+    label_social_casino: 'trò chơi casino xã hội hoặc game kiểu casino dùng xu miễn phí',
+    badge_ad_flagged: 'Phát hiện quảng cáo liên quan đến cờ bạc ({score}%), nhưng bản thân trang này có thể không phải trang cờ bạc',
+    badge_canvas_game_flagged: 'Phát hiện trò chơi casino xã hội ({score}%)',
+    badge_content_flagged: '{label} ({score}%)',
+    badge_borderline: 'chưa đủ chắc chắn, mức cao nhất là {score}% ({label}, độ tin cậy thấp)',
+    badge_clean: 'không phát hiện rủi ro, mức cao nhất là {score}%',
+    badge_untranslatable: ' ({countPhrase} chưa thể kiểm tra vì cần bật tính năng dịch trên thiết bị. Nhấp vào biểu tượng trên thanh công cụ để bật)',
+    badge_pooled: ' (kết quả được tổng hợp từ nhiều đoạn văn bản ngắn trên trang)',
+    badge_dismiss: 'Không phải cờ bạc? Đừng kiểm tra trang này nữa',
     toolbar_title_default: 'Digital Risk Awareness',
-    toolbar_title_pending: 'Digital Risk Awareness — nhấn để bật dịch trên thiết bị (cần để kiểm tra một số trang)',
+    toolbar_title_pending: 'Digital Risk Awareness: nhấp để bật tính năng dịch trên thiết bị (cần thiết để kiểm tra một số trang)',
 
-    popup_h1: 'Dịch ngay trên thiết bị',
+    popup_h1: 'Dịch trên thiết bị',
     popup_intro:
-      'Các trang không phải bằng tiếng Anh sẽ được dịch ngay trên thiết bị trước khi được quét để phát hiện nội dung liên quan đến cờ bạc. Trình dịch tích hợp của Chrome chỉ có thể tải mô hình lần đầu sau khi người dùng thực hiện một thao tác nhấp chuột. Vì vậy, hãy nhấn nút bên dưới để bật tính năng này.',
-    popup_pending_intro: 'Cần thiết cho các trang bạn vừa truy cập:',
+      'Các trang không sử dụng tiếng Anh sẽ được dịch ngay trên thiết bị trước khi được kiểm tra nội dung liên quan đến cờ bạc. Trình dịch tích hợp của Chrome chỉ có thể tải mô hình dịch sau lần nhấp đầu tiên của bạn, vì vậy hãy nhấp vào nút bên dưới để bật tính năng này.',
+    popup_pending_intro: 'Các tính năng cần bật để kiểm tra những trang bạn vừa truy cập:',
     popup_item_lang_detector: 'Nhận diện ngôn ngữ',
     popup_item_translator: '{lang} → Tiếng Anh',
     popup_btn_enable_default: 'Bật dịch trên thiết bị',
     popup_btn_enable_count: 'Bật ({count})',
     popup_status_unsupported:
-      'Phiên bản Chrome này không hỗ trợ API dịch tích hợp — tiện ích sẽ không thể kiểm tra các trang không phải tiếng Anh cho đến khi bạn cập nhật Chrome.',
-    popup_status_checking_detector: 'Đang kiểm tra bộ nhận diện ngôn ngữ…',
-    popup_status_detector_progress: 'Bộ nhận diện ngôn ngữ: {pct}%',
-    popup_status_checking_translator: 'Đang kiểm tra bộ dịch {label}…',
+      'Phiên bản Chrome này chưa hỗ trợ API dịch tích hợp nên tiện ích sẽ không thể kiểm tra các trang không sử dụng tiếng Anh cho đến khi bạn cập nhật Chrome.',
+    popup_status_checking_detector: 'Đang kiểm tra tính năng nhận diện ngôn ngữ…',
+    popup_status_detector_progress: 'Nhận diện ngôn ngữ: {pct}%',
+    popup_status_checking_translator: 'Đang kiểm tra trình dịch {label}…',
     popup_status_translator_progress: '{label}: {pct}%',
-    popup_status_done: '✓ Đã sẵn sàng. Tải lại các tab đang mở để sử dụng tính năng dịch trên thiết bị.',
-    popup_status_error: 'Không thể bật dịch: {err}',
+    popup_status_done: '✓ Đã sẵn sàng. Hãy tải lại các tab đang mở để sử dụng tính năng dịch trên thiết bị.',
+    popup_status_error: 'Không thể bật tính năng dịch: {err}',
 
-    popup_exposure_heading: '📊 Nhật ký tiếp xúc',
-    popup_exposure_empty: 'Chưa có trang nào bị gắn cờ.',
-    popup_exposure_flagged_stat: '{count} lần gắn cờ',
-    popup_exposure_ads_stat: '{count} quảng cáo đã gỡ',
-    popup_dismissed_heading: '🚫 Đã bỏ qua',
-    popup_dismissed_empty: 'Bạn chưa bỏ qua mục nào.',
-    popup_dismissed_undo: 'Hiện cảnh báo lại',
-    popup_dismissed_translation_row: 'Lời nhắc dịch trên thiết bị',
+    popup_exposure_heading: '📊 Lịch sử cảnh báo',
+    popup_exposure_empty: 'Chưa có trang nào bị cảnh báo.',
+    popup_exposure_flagged_stat: '{count} cảnh báo',
+    popup_exposure_ads_stat: '{count} quảng cáo đã được gỡ',
+    popup_dismissed_heading: '🚫 Đã ẩn',
+    popup_dismissed_empty: 'Bạn chưa ẩn mục nào.',
+    popup_dismissed_undo: 'Hiện lại cảnh báo',
+    popup_dismissed_translation_row: 'Nhắc bật tính năng dịch trên thiết bị',
     popup_dismissed_translation_undo: 'Hiện lại',
-    popup_panel_dismiss: 'Ẩn mục này — ngôn ngữ phát hiện được có thể sai',
+    popup_panel_dismiss: 'Ẩn mục này vì ngôn ngữ được nhận diện có thể không chính xác',
 
-    welcome_done_heading: 'Đã xong!',
-    welcome_done_body: 'Digital Risk Awareness đã sẵn sàng. Tab này sẽ tự đóng.'
+    welcome_done_heading: 'Mọi thứ đã sẵn sàng!',
+    welcome_done_body: 'Digital Risk Awareness đã sẵn sàng. Tab này sẽ tự động đóng.'
   }
 };
 

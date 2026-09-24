@@ -12,8 +12,9 @@ sudo); without sudo, extract the missing `.deb`s and point `LD_LIBRARY_PATH` at 
 | Suite | What it runs | Covers |
 |---|---|---|
 | `synthetic.test.js` | real `content.js` + `i18n.js` injected into route-served pages (`http://*.test`) with a stubbed `chrome` API | canvas-game identity+canvas path (responsive canvas, aspect bound, Vietnamese NFC/NFD titles, hostname matching, meta terms, late `<title>`), attribute path in iframes, iframe log dedupe, fallback badge |
-| `extension.test.js` | the repo root loaded as an unpacked extension in headless Chromium | blank/`document.write` frames (3 s delay, silent until a canvas exists, size gate + resize wake), cross-origin iframe identity via the background, badge shown on the TOP frame and cleared when the iframe is removed, top-origin dismissal, ad-style canvas does not qualify |
+| `extension.test.js` | `extension/` loaded as an unpacked extension in headless Chromium | blank/`document.write` frames (3 s delay, silent until a canvas exists, size gate + resize wake), cross-origin iframe identity via the background, badge shown on the TOP frame and cleared when the iframe is removed, top-origin dismissal, ad-style canvas does not qualify |
 | `popup.test.js` | `popup.html` opened as a tab in the loaded extension | translation-panel "x", persistence, toolbar "!" clearing, undo, Dismissed list |
+| `collector.test.js` | `training/collector/` scripts against a local HTTP server and headless Chromium | bare-domain URL normalization, one visit's late redirect not cancelling the next visit, 5 s navigation timeout, no script uses an unimported `chromium`/`fs`/`os`/`path`/`readline` (`node --check` cannot see that), `translate.js`'s language detection, secure-context page, user activation, and `translate.js` `main()` end to end in a temp data dir/profile (asserts what holds whether or not models can download: no-translation rows written, no hang, a stalled download reported with exit 1). Does NOT verify an actual translation or run `interactive.js` |
 
 Notes:
 - They test synthetic pages, not live sites, and are not a labeled-set evaluation.

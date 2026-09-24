@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Digital Risk Awareness — MVP Shell",
+  "name": "Digital Risk Awareness",
   "version": "0.1.0",
-  "description": "MVP shell: detects gambling ads and social casino content using a local, multilingual zero-shot classifier. No network calls except the one-time model download; nothing leaves the device.",
+  "description": "Detects gambling content, gambling ads and social casino games on-device. Non-English text is translated locally. Only the one-time model download uses the network.",
   "permissions": ["storage", "offscreen", "webNavigation"],
   "host_permissions": ["<all_urls>"],
   "action": {

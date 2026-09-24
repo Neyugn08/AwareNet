@@ -154,18 +154,27 @@ function extractLeafTextSegments() {
   return parts;
 }
 
-// Must match the neutral label in offscreen.js CANDIDATE_LABELS.
-const NEUTRAL_LABEL = 'general content unrelated to gambling or casino games';
-// Must match CANDIDATE_LABELS[0] in offscreen.js. Also the label of pattern-matched ad signals.
-const GAMBLING_AD_LABEL = 'an advertisement or promotion for online gambling';
-// Must match CANDIDATE_LABELS[1]. Label of canvas-game signals — deliberately not the ad
-// label: a canvas game is the gambling content itself, and the ad badge wording ("this page
-// itself may not be a gambling site") would be wrong.
-const SOCIAL_CASINO_LABEL = 'a social casino or free-coin casino-style game';
-// Placeholder thresholds, untuned; calibrated for multi_label:true independent sigmoid scores.
-const FLAG_THRESHOLD = 0.75;
+// The fine-tuned classifier's own label strings (train.py LABELS / config.json id2label) — not
+// NLI hypothesis text anymore (Initiative 1 swap, root cause TT/VV/D; see
+// docs/new_feature_plan.txt). Reused directly rather than mapped, so there's one source of truth
+// for what these three strings mean instead of a second table that can drift from the model.
+const NEUTRAL_LABEL = 'non_gambling';
+// Also the label of pattern-matched ad signals — an ad promoting a gambling operator IS
+// gambling_operator content, so both signal types share one label now (was a distinct "ad" label
+// before the swap; see root cause UU on why "ad" as its own class was unreliable).
+const GAMBLING_OPERATOR_LABEL = 'gambling_operator';
+// Label of canvas-game signals — deliberately not the operator label: a canvas game is the
+// gambling content itself, and the ad badge wording ("this page itself may not be a gambling
+// site") would be wrong.
+const SOCIAL_CASINO_LABEL = 'social_casino';
+// TODO(run13_smooth swap): these were calibrated for zero-shot multi_label:true independent
+// sigmoid scores. The fine-tuned model's scores are a 3-way softmax (always sums to 1 across
+// gambling_operator/non_gambling/social_casino) — a different distribution shape — so these
+// values are carried over unvalidated for now, not re-tuned. GAMBLING_KEYWORDS remains as a
+// safety net either way.
+const FLAG_THRESHOLD = 0.45;
 // A single segment at or above this can flag the page alone; below it needs corroboration.
-const HIGH_CONFIDENCE_THRESHOLD = 0.85;
+const HIGH_CONFIDENCE_THRESHOLD = 0.75;
 // A gambling label must beat the segment's own neutral score by this margin to qualify on
 // confidence alone (path a of segmentQualifies). A keyword match bypasses it (path b, P8):
 // "Lucky Coins - Free Social Casino Game" scored social .881 vs neutral .787.
@@ -400,7 +409,7 @@ function findBareOverlayAdAnchors() {
     found.push({
       element: overlay || a,
       signal: {
-        label: GAMBLING_AD_LABEL,
+        label: GAMBLING_OPERATOR_LABEL,
         sequence: `<a> href="${href.slice(0, 80)}" rel="${rel}" (bare click-trap anchor${
           overlay ? ', full-viewport overlay' : ''
         })`
@@ -520,7 +529,7 @@ function evaluateAdCandidate(el) {
     genericMatch,
     signal: qualifies
       ? {
-          label: GAMBLING_AD_LABEL,
+          label: GAMBLING_OPERATOR_LABEL,
           sequence: `<${el.tagName.toLowerCase()}> alt="${alt}" title="${title}" src="${src.slice(0, 80)}"`,
           element: el
         }
@@ -560,7 +569,7 @@ function extractAdSignals() {
       qualifyingElements.add(candidate);
       inferredCount.value++;
       signals.push({
-        label: GAMBLING_AD_LABEL,
+        label: GAMBLING_OPERATOR_LABEL,
         sequence: `<${candidate.tagName.toLowerCase()}> inferred sibling of a qualifying ad in the same container`,
         element: candidate
       });
