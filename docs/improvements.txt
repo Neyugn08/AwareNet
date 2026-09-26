@@ -57,6 +57,29 @@ Standing caveats (apply to everything below):
   every round — less pressing now that the fine-tuned model costs one forward pass total (P134),
   not one per label (I, VV).
 - Text flags never touch the page (badge only) — root cause UU's constraint.
+- OPEN, P140 (found 2026-09-26 reading the vendored library, not observed live): the worker's
+  pipeline('text-classification', id, {top_k: null, ...}) does NOT return the full softmax.
+  pipeline() only reads loading options (dtype, progress_callback, ...) and silently drops top_k,
+  so every call runs with the pipeline's default top_k=1 and returns ONLY the winning label. The
+  live effects, which the eye-tuned thresholds were set under:
+    - gambling label wins -> neutralScoreOf() reads 0, so NEUTRAL_MARGIN never applies and the
+      "borderline" badge cannot appear;
+    - non_gambling wins -> no gambling scores at all for that segment, so a clean page gets no
+      "no risk detected" badge, and the losing gambling label can never qualify via keywords.
+  Fix when picked up: pass {top_k: null} at CALL time (classifier(text, {top_k: null})); then
+  re-check the thresholds on real sites, since flagging/badges will change. Deferred by the user
+  (2026-09-26). Check live: each "[risk-ext] per-segment results" entry shows one label.
+- DEFERRED, P139: batch the worker's inference (one classifier(texts) call instead of a per-text
+  loop; P20). The user judged the current ~1.5-2 s/page fast enough (2026-09-26). The library
+  pads the batch and returns one entry per text; with top_k=1 the result is flat, with
+  {top_k: null} it is an array per text — pick the shape together with P140.
+- DEFERRED, P141 (problem found 2026-09-24): decide on P(gambling) = 1 - P(non_gambling) instead
+  of each gambling label alone. The two gambling labels split probability mass on the same content
+  (C, P11), so a clearly gambling segment at operator 0.50 / social 0.40 / neutral 0.10 (90%
+  gambling) never reaches HIGH_CONFIDENCE_THRESHOLD and needs a keyword to qualify. Consistent with
+  "trust only gambling-related" (1.1 above). Blocked by P140: with winner-only output the losing
+  gambling label's score is not available. Evaluate with a threshold harness on seed.jsonl/val
+  before shipping; it changes what flags.
 
 1.2 Translation (translate-then-classify; the classifier is English-only)
 - Chrome's built-in Translator/LanguageDetector ONLY. The local opus-mt fallback was removed
@@ -106,6 +129,11 @@ Standing caveats (apply to everything below):
   10 s (P72). A general tabs.onUpdated net (P71) was rejected. The mechanism is a "flash then
   revert", gambling-specific, and cannot distinguish a deliberate sponsored click routed through
   a tracker (accepted). Diagnostic console logs are intentionally kept.
+- Revert target survives the service worker shutting down (P136): lastSafeUrlByTab was
+  in-memory only, and MV3 stops the worker after ~30 s idle, so a hijack in a tab the user had
+  been reading found no safe URL and CLOSED the tab. Now mirrored to chrome.storage.session (per-tab
+  key, cleared on tab close; session storage is wiped on browser restart, like tab ids).
+  Reproduced (old code: tab closed) and fixed in tests/hijack.test.js; not re-verified live.
 - Click-based signals (isTrusted, href-vs-destination) are sound signals but unsafe unscoped (CC/JJ
   refinement); general anti-hijack was built and reverted (PP, section 3).
 
@@ -153,6 +181,11 @@ Standing caveats (apply to everything below):
 - i18n: en + vi via i18n.js; welcome.html first-run picker (P78; older installs default 'vi');
   English path auto-closes via a background message because window.close() is unreliable (P101).
   Console logs stay English (NN).
+- Per-origin dismiss button also shown for a canvas-game-only flag (P137; it used to need an ad or
+  text flag), top frame only: an iframe's fallback badge would have dismissed the iframe's own
+  hostname (e.g. a game CDN) rather than the site.
+- Exposure-log day keys use LOCAL time (P138; were UTC, so in Vietnam a "day" began 07:00). Needed
+  for Initiative 2's day-based frequency/trend. Old UTC-keyed entries stay (at most one day shifted).
 - Popup: header static so it never paints blank (P105, P106 — the "popup sometimes does not open"
   report recurred after that fix; the Worker (P108) is the current mitigation, YY still open);
   translation panel hidden unless something is pending (P102) and dismissible with an "x"
@@ -334,8 +367,11 @@ Training pipeline (train.py — docs/classifier_training_pipeline.txt) and class
   classifier-worker.js swap — Initiative 1 (P6/P93) is DONE and LIVE, superseding zero-shot; P135
   repo restructured into extension/ (fixed a severe dev-reload regression, see 1.1/1.7 and
   changes.txt R84b).
-OPEN / DEFERRED: P9 headings corroborate but not solo-flag; P11 label-gap trust; P13b/c, P14b/c
-  (garbled translation, wording of hypotheses); P20-P23 speed; P26 detector ranked list; P34/P36
+Fixes (R85): P136 hijack revert target persisted in chrome.storage.session; P137 dismiss button on
+  a canvas-game-only flag; P138 exposure log keyed by local date.
+OPEN / DEFERRED: P139 batched inference (speed OK for now); P140 top_k ignored -> winner-only
+  classifier output; P141 combined P(gambling) decision (blocked by P140); P9 headings
+  corroborate but not solo-flag; P11 label-gap trust; P13b/c, P14b/c (garbled translation, wording of hypotheses); P20-P23 speed; P26 detector ranked list; P34/P36
   hypotheses; P99 declarativeNetRequest pre-commit block for hijacks; P18 canvas OCR (superseded by
   section 1.5).
 ANSWERED / NOT A FIX: P33, P44 (size growth = Chrome's model cache, not the package), P63 (a
@@ -403,8 +439,10 @@ fine-tuned classifier (P134) — this exact pair is now train.py's automated acc
 (run_acceptance_test), and both anchors PASS on checkpoints/run13_smooth.
 
 
-5. KNOWN OPEN RISKS (as of 2026-09-24, updated R84)
+5. KNOWN OPEN RISKS (as of 2026-09-26, updated R85)
 ----------------------------------------------------
+- The classifier returns only the winning label per segment (P140, 1.1): NEUTRAL_MARGIN, the
+  borderline badge and the clean badge are inert on live pages. Deferred.
 - TT and UU are fixed (P134, see root cause index). Residual risk: the confidence thresholds
   (FLAG/HIGH/MARGIN below) were hand-tuned by eye for the new softmax scores, unvalidated
   against the new model's softmax scores — see classifier_training_pipeline.txt section 9.
@@ -420,7 +458,8 @@ fine-tuned classifier (P134) — this exact pair is now train.py's automated acc
   via 2 weak attribute terms; real-money casinos badge as "social casino". Unmeasured: memory cost
   of the extra about:blank frame instances on ad-heavy pages; DoubleDown's real game-frame layout
   (needs login); a parent-fullscreened iframe hides the top badge (reasoned).
-- Hijack protection: unverified against a repeat of bom88.fashion; patterns are hand-synced with
+- Hijack protection: unverified against a repeat of bom88.fashion (the P136 service-worker fix is
+  verified in headless Chromium only); patterns are hand-synced with
   content.js.
 - Popup "does not open" report (YY): the Worker is the current mitigation, not a confirmed fix.
 - The in-page "N segments need translation" note still counts segments of any language, including

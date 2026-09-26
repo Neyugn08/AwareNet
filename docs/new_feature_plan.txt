@@ -42,7 +42,8 @@ Scope: PER-ORIGIN gates behavior (extends the exposure log). A cross-site aggreg
 sensitive-site history dump, so at most one coarse global daily scalar
 (GLOBAL_EXPOSURE_SUMMARY {date:{flaggedLoads,flaggedVisibleMs}}, no per-origin breakdown), shown
 in the popup only, gating nothing.
-Storage: exposureLog[host][date] gains flaggedVisibleMs (old entries read as 0). No total-visit
+Storage: exposureLog[host][date] (local-time date since R85, P138) gains flaggedVisibleMs (old
+entries read as 0). No total-visit
 counting (broader collection than anything today).
 Duration: Page Visibility — accumulate visible ms only while the page is flagged (adFlag||textFlag||
 canvasGameFlag); flush on visibilitychange->hidden, pagehide and a ~15 s periodic flush (a hard tab

@@ -75,10 +75,13 @@ Message contracts (all runtime messages carry {target, type, ...}):
 chrome.storage.local keys:
   uiLanguage ('vi'|'en'; default 'vi')      pendingTranslationDownloads {languageDetector,
   sourceLanguages[]}                        translationPanelDismissed (bool)
-  exposureLog {host:{YYYY-MM-DD:{flagged,adsRemoved}}}, 30-day retention, counts only
+  exposureLog {host:{YYYY-MM-DD:{flagged,adsRemoved}}}, LOCAL-time date (P138; entries before R85
+  are UTC-keyed), 30-day retention, counts only
   whitelistedOrigins {hostname: timestamp}  (per-origin dismiss; exact hostname match)
-Constants shared by hand across contexts (no bundler): NEUTRAL_LABEL / candidate labels
-(content.js <-> offscreen.js), storage keys (content/popup/background), GAMBLING_BRAND_PATTERN
+chrome.storage.session keys (background.js only): lastSafeUrl:<tabId> -> URL, the hijack revert
+  target, so it survives the service worker being shut down when idle (P136).
+Constants shared by hand across contexts (no bundler): storage keys (content/popup/background),
+the label strings (content.js <-> the model's config.json id2label), GAMBLING_BRAND_PATTERN
 and GAMBLING_KEYWORD_PATTERN in background.js mirror content.js's AD_BRAND_PATTERN /
 GAMBLING_KEYWORDS (no automated sync check).
 
@@ -105,6 +108,10 @@ under 4 words is dropped. Pooled results carry pooled:true (badge caveat).
 Classifier (R84): fine-tuned distilbert-base-uncased (checkpoints/run13_smooth, ONNX/int8, HF Hub),
   3-way softmax, labels: "gambling_operator", "social_casino", NEUTRAL "non_gambling". Replaced
   zero-shot bart-large-mnli — see docs/classifier_training_pipeline.txt for training/export detail.
+  CAVEAT (P140, open): the worker's top_k:null is passed to pipeline(), which ignores it, so each
+  segment returns ONLY its winning label/score. Neutral then reads 0 when a gambling label wins,
+  and a segment won by non_gambling contributes nothing — the margin, borderline and clean-badge
+  logic below is inert live. Texts are classified one per call (batching deferred, P139).
 content.js decisions:
   segmentQualifies(score, text, neutral): score > FLAG_THRESHOLD (0.45) AND either
     (a) score >= HIGH_CONFIDENCE_THRESHOLD (0.75) and beats neutral by NEUTRAL_MARGIN (0.15), or
@@ -189,16 +196,17 @@ console context dropdown.
 renderBadges(): one fixed bottom-right flex container (id __risk_ext_badge_container) stacking:
 ad badge, canvas-game badge, content badge (flagged / borderline / clean, with untranslatable and
 pooled caveats). Each has an "x" (session-only, per kind, reset on SPA route change). When
-something was flagged, a "Not gambling? Don't check this site again" button writes the hostname to
-whitelistedOrigins; main() then skips ALL scanning on that origin from the next load (top-origin
-dismissal also silences iframe badges). Undo: popup "Dismissed" list. Exposure log: recordExposure
+something was flagged (ad, text or canvas game, P137; top frame only), a "Not gambling? Don't
+check this site again" button writes the hostname to whitelistedOrigins; main() then skips ALL
+scanning on that origin from the next load (top-origin dismissal also silences iframe badges). Undo: popup "Dismissed" list. Exposure log: recordExposure
 ('flagged' once per page/route from any of the three flags, 'adsRemoved' per removal) — a plain
 count, NOT a risk score; popup shows per-origin totals (top 10).
 Hijack protection (background.js): webNavigation.onCommitted main-frame navigations that are
 client_redirect or server_redirect AND whose URL matches the gambling patterns are reverted to the
-tab's last safe URL, or the tab is closed when there is none (new tab). New tabs are also watched
-briefly via onCreatedNavigationTarget + a scoped tabs.onUpdated (Chromium can miss a brand-new
-tab's first commit). Produces a "flash then revert". Gambling-specific by design; a deliberate
+tab's last safe URL, or the tab is closed when there is none (new tab). The last safe URL is kept
+in memory AND chrome.storage.session, since MV3 shuts the worker down when idle (P136). New tabs
+are also watched briefly via onCreatedNavigationTarget + a scoped tabs.onUpdated (Chromium can
+miss a brand-new tab's first commit). Produces a "flash then revert". Gambling-specific by design; a deliberate
 click on a sponsored link that redirects to a gambling-pattern domain is also reverted (accepted).
 
 
@@ -254,8 +262,8 @@ training/collector/ (Node + Playwright; `npm install` there):
 training/label_cli.js  terminal labeler: shows translated candidates, appends labels to
               training/data/contributed.jsonl. Only translated text is shown (English-only model).
 Never modify or delete training/data/collected_raw.jsonl during tests (real user data).
-Not built: training/label.py (LLM pre-label), seed set, train.py / export_onnx.py / Kaggle
-notebook, classifier swap. See new_feature_plan.txt.
+Also (all built, see classifier_training_pipeline.txt): train.py, export_onnx.py, publish_to_hub.py,
+seed.jsonl, the bootstrap data builders. Not built: training/label.py (LLM pre-label).
 
 
 10. CONVENTIONS AND HOW-TO

@@ -160,8 +160,9 @@ extractAdSignals() in production, never reaches the text classifier.
   classifier-worker.js integration diff (new_feature_plan.txt "Integration") must read labels from
   that config rather than hardcoding the list a second time, or a label-order mismatch would
   silently swap gambling_operator and social_casino predictions.
-- Hyperparameters (all CLI flags): 4 epochs (default — R80's best runs used --epochs 8, see
-  section 1), batch size 16, learning rate 2e-5, val_fraction 0.2, seed 42.
+- Hyperparameters (all CLI flags): 4 epochs, batch size 16, learning rate 2e-5, val_fraction 0.2,
+  seed 42, label smoothing 0. The DEFAULTS DO NOT reproduce the best checkpoint: run13_smooth used
+  --epochs 8 --lr 1e-5 --label-smoothing 0.1 (section 1).
   warmup_ratio 0.1 / weight_decay 0.01 (R80 — both were previously unset/0, a plausible
   contributor to the epoch-to-epoch metric oscillation reported by the user; converted to an
   absolute warmup_steps count internally since transformers 5.17.0's TrainingArguments has no
@@ -187,8 +188,9 @@ NOT qualify on confidence; LUCKY88 should qualify on raw confidence, not only vi
 FAIL on either anchor should block cutover regardless of overall accuracy — that was the entire
 reason root cause TT is a named, tracked problem.
 `--dry-run` runs a lighter version of this (check_acceptance_anchors_present): confirms both
-anchor rows exist in seed.jsonl with the right label, without needing a trained model. This is what
-has actually been run so far (section 1).
+anchor rows exist in seed.jsonl with the right label, without needing a trained model. The full
+test has since run on every real training run (section 1); --eval-only re-runs it on a saved
+checkpoint (P128).
 
 
 6. EXPORT (DONE — training/export_onnx.py)
@@ -213,7 +215,11 @@ Live at: Neyugn08/awarenet-gambling-classifier-first-version.
 -----------------------------------------------------------
 CLASSIFIER_MODEL_ID = 'Neyugn08/awarenet-gambling-classifier-first-version'.
 pipeline('text-classification', CLASSIFIER_MODEL_ID, {dtype:'q8', top_k: null}) replaces
-'zero-shot-classification'; toZeroShotShape() reshapes the raw [{label,score}] softmax output into
+'zero-shot-classification'. CAVEAT (P140, found 2026-09-26, open/deferred): pipeline() ignores
+top_k (it only reads loading options), so calls run with top_k=1 and return ONLY the winning
+{label,score}, not the full softmax this section assumed. Fix: classifier(text, {top_k: null}) at
+call time, then re-check thresholds. See improvements.txt 1.1. toZeroShotShape() reshapes the raw
+[{label,score}] output into
 the {sequence, labels, scores} triple content.js/offscreen.js already expected, so NO logic changes
 were needed in aggregate()/decideTextFlag()/neutralScoreOf() — only the label constant VALUES
 changed. offscreen.js's dead CANDIDATE_LABELS/NEUTRAL_LABEL and the candidateLabels field in the

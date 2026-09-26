@@ -286,7 +286,7 @@ R72 (09-22) At the user's request: added hard-negative/seed data and a first des
     NOT verified: an actual training run (no GPU-backed torch/transformers install in this sandbox;
     the project's own plan targets a Kaggle notebook, not yet built) — everything past data-loading
     and the split/weighting logic is designed, not measured.
-R73-R83 (09-22 to 09-25) CONDENSED (09-25) — the local training pipeline was built, debugged,
+R73-R83 (09-22 to 09-24) CONDENSED (09-24) — the local training pipeline was built, debugged,
     and iterated on across eleven rounds; the round-by-round investigation narrative is cut here,
     decisions/numbers/bugs kept (full detail recoverable from git history if ever needed again).
 
@@ -458,8 +458,32 @@ R84c (09-24) Docs brought current with the now-complete, now-live classifier swa
       reworded to match.
     - node tests/run-all.js: ALL PASS (doc-only changes, confirms nothing functional touched).
 
+R85 (09-26) Fixes from a full read of the repo (problems found 2026-09-24), at the user's request:
+    - P136 background.js: the hijack revert target (lastSafeUrlByTab) lived only in memory; MV3
+      stops the service worker after ~30 s idle, so a gambling redirect in a tab the user had been
+      reading found no safe URL and CLOSED the tab. Now mirrored to chrome.storage.session
+      (key lastSafeUrl:<tabId>, removed on tab close); revertOrCloseGamblingTab() is async and
+      falls back to the session copy.
+    - P137 content.js renderBadges(): the "Don't check this site again" button now also appears for
+      a canvas-game-only flag (was ad or text only), top frame only (an iframe fallback badge would
+      dismiss the iframe's own hostname).
+    - P138 content.js todayDateKey(): exposure-log day keys use LOCAL time (were UTC: a Vietnam day
+      started 07:00); pruning compares against local midnight. Existing UTC-keyed entries are left.
+    - DEFERRED by the user, recorded in improvements.txt 1.1: P139 batched worker inference (speed is
+      fine); P140 NEW FINDING — pipeline() ignores the worker's top_k:null, so live output is the
+      winning label only (NEUTRAL_MARGIN / borderline / clean badge inert); P141 decide on
+      1 - P(non_gambling) (blocked by P140). No worker code changed.
+    - Tests: new tests/hijack.test.js (3 checks; control run against the old background.js: tab
+      CLOSED, fails as expected) and tests/exposure-dismiss.test.js (5 checks), both added to
+      run-all.js. node tests/run-all.js: ALL PASS (6 suites). Headless Chromium only, not live.
+    - Docs: out-of-date passages fixed — architecture.txt (storage keys incl. the new session key,
+      stale "Not built: train.py ... classifier swap", candidate labels no longer shared with
+      offscreen.js, P140 caveat), classifier_training_pipeline.txt (section 4: defaults do not
+      reproduce run13_smooth; section 5: acceptance test has run for real; section 7: P140),
+      new_feature_plan.txt (local-date keys), testing.md (two new suites), this file (R73-R83 date).
+
 NOT IMPLEMENTED (see improvements.txt sections 2-3 and new_feature_plan.txt)
-P9, P11, P14b/c, P20-P23 speed, P26, P99; risk-scoring layer.
+P9, P11, P14b/c, P20-P23 speed, P26, P99, P139-P141; risk-scoring layer.
 Reverted and to be redesigned, not resurrected: PP (general hijack), P92, P95/P100/P104/P107, P116
 text half, P71.
 

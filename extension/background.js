@@ -141,13 +141,42 @@ function looksLikeGamblingUrl(urlString) {
 }
 
 // Per tab: the last committed main-frame URL that did not look like a gambling redirect — the
-// revert target (goBack() is unreliable after script-driven redirects).
+// revert target (goBack() is unreliable after script-driven redirects). Mirrored to
+// chrome.storage.session (P136): this service worker is shut down after ~30 s idle, which emptied
+// an in-memory-only map, so a hijack in a tab the user had been reading for a while found no safe
+// URL and CLOSED the tab instead of reverting it. The map is a cache in front of the session copy.
 const lastSafeUrlByTab = new Map();
+const SAFE_URL_SESSION_KEY_PREFIX = 'lastSafeUrl:';
+
+function rememberSafeUrl(tabId, url) {
+  lastSafeUrlByTab.set(tabId, url);
+  chrome.storage.session
+    .set({ [SAFE_URL_SESSION_KEY_PREFIX + tabId]: url })
+    .catch((err) => console.warn('[background] could not persist safe URL:', err));
+}
+
+async function getSafeUrl(tabId) {
+  if (lastSafeUrlByTab.has(tabId)) return lastSafeUrlByTab.get(tabId);
+  const key = SAFE_URL_SESSION_KEY_PREFIX + tabId;
+  try {
+    const { [key]: url } = await chrome.storage.session.get(key);
+    if (url) lastSafeUrlByTab.set(tabId, url);
+    return url;
+  } catch (err) {
+    console.warn('[background] could not read persisted safe URL:', err);
+    return undefined;
+  }
+}
+
+function forgetSafeUrl(tabId) {
+  lastSafeUrlByTab.delete(tabId);
+  chrome.storage.session.remove(SAFE_URL_SESSION_KEY_PREFIX + tabId).catch(() => {});
+}
 
 // The hijack sometimes opens a NEW tab, which has no legitimate prior page (or only about:blank):
 // close it instead of reverting to a blank page. (P60)
-function revertOrCloseGamblingTab(tabId, currentUrl, sourceLabel) {
-  const safeUrl = lastSafeUrlByTab.get(tabId);
+async function revertOrCloseGamblingTab(tabId, currentUrl, sourceLabel) {
+  const safeUrl = await getSafeUrl(tabId);
   const hasRealSafeUrl = safeUrl && safeUrl !== 'about:blank';
   if (hasRealSafeUrl) {
     console.log(`[background] (${sourceLabel}) reverting tab ${tabId}: ${currentUrl} -> ${safeUrl}`);
@@ -226,11 +255,11 @@ chrome.webNavigation.onCommitted.addListener((details) => {
   }
 
   pendingNewTabs.delete(details.tabId); // JJ: onCommitted itself reached this tab, no need for the fallback watch anymore
-  lastSafeUrlByTab.set(details.tabId, details.url);
+  rememberSafeUrl(details.tabId, details.url);
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  lastSafeUrlByTab.delete(tabId);
+  forgetSafeUrl(tabId);
   pendingNewTabs.delete(tabId); // JJ — avoid an unbounded leak across long browsing sessions
 });
 

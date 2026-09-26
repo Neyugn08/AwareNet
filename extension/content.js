@@ -192,8 +192,13 @@ const EXPOSURE_LOG_STORAGE_KEY = 'exposureLog'; // must match popup.js's constan
 // Bounds storage growth; placeholder.
 const EXPOSURE_LOG_RETENTION_DAYS = 30;
 
+// YYYY-MM-DD in the user's LOCAL time zone (P138). Was UTC, which in Vietnam (UTC+7) started a
+// new "day" at 07:00 local; the planned temporal risk score counts days. Entries written before
+// the change keep their UTC key (at most one day shifted; counts unaffected).
 function todayDateKey() {
-  return new Date().toISOString().slice(0, 10); // YYYY-MM-DD, UTC
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 // Best-effort: concurrent tabs can race this read-modify-write (rare undercount accepted).
@@ -207,7 +212,7 @@ function recordExposure(kind, count) {
     const originLog = { ...(log[hostname] || {}) };
     const cutoff = Date.now() - EXPOSURE_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
     for (const dateKey of Object.keys(originLog)) {
-      if (new Date(`${dateKey}T00:00:00Z`).getTime() < cutoff) delete originLog[dateKey];
+      if (new Date(`${dateKey}T00:00:00`).getTime() < cutoff) delete originLog[dateKey]; // no Z: local midnight
     }
     const today = todayDateKey();
     const todayCounts = { ...(originLog[today] || { flagged: 0, adsRemoved: 0 }) };
@@ -1073,8 +1078,10 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
 
   if (children.length === 0) return;
 
-  // Offer the per-origin dismiss only when something was flagged or acted on. (P97)
-  if (adFlag || isFlagged) {
+  // Offer the per-origin dismiss only when something was flagged or acted on (P97), including a
+  // canvas-game-only flag (P137). Top frame only: an iframe's fallback badge would dismiss the
+  // iframe's own hostname (e.g. a game CDN), not the site the user is on.
+  if ((adFlag || isFlagged || canvasGameFlag) && window === window.top) {
     const dismissButton = document.createElement('button');
     dismissButton.type = 'button';
     dismissButton.textContent = t('badge_dismiss', lang);
