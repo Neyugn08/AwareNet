@@ -1,6 +1,7 @@
 // Interactive terminal labeler for training/data/collected_raw.jsonl. Flattens page captures into
 // candidate segment strings (deduped by text), shows each with its URL/title, and appends your
-// label to training/data/contributed.jsonl (schema: docs/new_feature_plan.txt). Already-labeled
+// label to training/data/contributed.jsonl (schema: docs/classifier_training_pipeline.txt section 2).
+// Label by the rules in docs/label_policy.txt (the prompt below shows names only). Already-labeled
 // text is skipped, so sessions resume.
 // page.adSignals[].sequence candidates are DELIBERATELY EXCLUDED (P122): that text is pattern-
 // matched by extractAdSignals() and never reaches the NLI text classifier in production — training

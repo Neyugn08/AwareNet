@@ -168,8 +168,10 @@ const GAMBLING_OPERATOR_LABEL = 'gambling_operator';
 // site") would be wrong.
 const SOCIAL_CASINO_LABEL = 'social_casino';
 // Thresholds for the fine-tuned model's 3-way softmax scores (sum to 1 across the three labels).
-// Hand-tuned by eye on real sites after the run13_smooth swap (was 0.75/0.85 for the old zero-shot
-// sigmoid scores) — NOT validated against a labeled set. GAMBLING_KEYWORDS remains as a safety net.
+// Hand-tuned by eye after the run13_smooth swap (were 0.75/0.85 for the zero-shot model), then checked
+// at SEGMENT level on seed.jsonl + held-out rows (training/threshold_eval/, R86-R91) and kept (P147):
+// within ~0.01 F1 of each set's best sweep point, and the best points differ between sets. Page-level
+// behavior is unmeasured. GAMBLING_KEYWORDS remains as a safety net.
 const FLAG_THRESHOLD = 0.45;
 // A single segment at or above this can flag the page alone; below it needs corroboration.
 const HIGH_CONFIDENCE_THRESHOLD = 0.75;
@@ -201,25 +203,41 @@ function todayDateKey() {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-// Best-effort: concurrent tabs can race this read-modify-write (rare undercount accepted).
-// Prunes the written origin's entries older than the retention window.
-function recordExposure(kind, count) {
+// Best-effort: concurrent TABS can still race this read-modify-write (rare undercount accepted),
+// but writes from THIS tab are serialized through one promise chain (P142): flagged counts, removed
+// ads and the periodic visible-time flushes would otherwise overlap and drop each other's update.
+// Prunes the written origin's entries older than the retention window. `kind` is 'flagged',
+// 'adsRemoved' or 'flaggedVisibleMs'; `onWritten(originLog)` runs after the write lands.
+let exposureWriteChain = Promise.resolve();
+function recordExposure(kind, count, onWritten) {
   if (!count) return;
   const hostname = location.hostname;
   if (!hostname) return;
-  chrome.storage.local.get(EXPOSURE_LOG_STORAGE_KEY, (result) => {
-    const log = (result && result[EXPOSURE_LOG_STORAGE_KEY]) || {};
-    const originLog = { ...(log[hostname] || {}) };
-    const cutoff = Date.now() - EXPOSURE_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
-    for (const dateKey of Object.keys(originLog)) {
-      if (new Date(`${dateKey}T00:00:00`).getTime() < cutoff) delete originLog[dateKey]; // no Z: local midnight
-    }
-    const today = todayDateKey();
-    const todayCounts = { ...(originLog[today] || { flagged: 0, adsRemoved: 0 }) };
-    todayCounts[kind] = (todayCounts[kind] || 0) + count;
-    originLog[today] = todayCounts;
-    chrome.storage.local.set({ [EXPOSURE_LOG_STORAGE_KEY]: { ...log, [hostname]: originLog } });
-  });
+  exposureWriteChain = exposureWriteChain.then(
+    () =>
+      new Promise((resolve) => {
+        try {
+          chrome.storage.local.get(EXPOSURE_LOG_STORAGE_KEY, (result) => {
+            const log = (result && result[EXPOSURE_LOG_STORAGE_KEY]) || {};
+            const originLog = { ...(log[hostname] || {}) };
+            const cutoff = Date.now() - EXPOSURE_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+            for (const dateKey of Object.keys(originLog)) {
+              if (new Date(`${dateKey}T00:00:00`).getTime() < cutoff) delete originLog[dateKey]; // no Z: local midnight
+            }
+            const today = todayDateKey();
+            const todayCounts = { ...(originLog[today] || { flagged: 0, adsRemoved: 0 }) };
+            todayCounts[kind] = (todayCounts[kind] || 0) + count;
+            originLog[today] = todayCounts;
+            chrome.storage.local.set({ [EXPOSURE_LOG_STORAGE_KEY]: { ...log, [hostname]: originLog } }, () => {
+              resolve();
+              if (onWritten) onWritten(originLog);
+            });
+          });
+        } catch (e) {
+          resolve(); // e.g. extension context invalidated by a reload — never stall the chain
+        }
+      })
+  );
 }
 
 // Per-origin dismiss, reachable from the badge. main() checks it before runMain() and skips
@@ -863,21 +881,18 @@ function extractCanvasGameSignals(options) {
 // === EXTRACTION_CORE_END ===
 
 function aggregate(results) {
-  // Max score per label across segments: one strong sentence counts even inside an unrelated page.
-  // Also records that segment's neutral score so renderBadges() can tell a clean "no risk" from a
-  // borderline one. (P35)
+  // Max gambling score (P141) per displayed label across segments: one strong sentence counts even
+  // inside an unrelated page. Also records that segment's neutral score so renderBadges() can tell a
+  // clean "no risk" from a borderline one. (P35)
   const best = {};
   for (const r of results) {
     if (!r) continue;
-    const neutralScore = neutralScoreOf(r);
-    r.labels.forEach((label, i) => {
-      if (label === NEUTRAL_LABEL) return;
-      const score = r.scores[i];
-      if (!best[label] || score > best[label].score) {
-        // `pooled` is recorded per entry so the badge caveat refers to the displayed segment. (P70)
-        best[label] = { score, sequence: r.sequence, neutralScore, pooled: !!r.pooled };
-      }
-    });
+    const g = gamblingReadingOf(r);
+    if (!g.label) continue;
+    if (!best[g.label] || g.score > best[g.label].score) {
+      // `pooled` is recorded per entry so the badge caveat refers to the displayed segment. (P70)
+      best[g.label] = { score: g.score, sequence: r.sequence, neutralScore: g.neutralScore, pooled: !!r.pooled };
+    }
   }
   return best;
 }
@@ -885,6 +900,29 @@ function aggregate(results) {
 function neutralScoreOf(result) {
   const i = result.labels.indexOf(NEUTRAL_LABEL);
   return i === -1 ? 0 : result.scores[i];
+}
+
+// A segment's gambling reading (P141): score = 1 - P(non_gambling), i.e. both gambling labels
+// combined, because the model splits probability mass between them on the same content (root cause
+// C, P11) — a segment at operator 0.50 / social 0.40 / neutral 0.10 is 90% gambling but no single
+// label reached HIGH_CONFIDENCE_THRESHOLD. `label` (display only) is the higher gambling label.
+// Needs the full softmax (P140). If the neutral score is missing, the gambling labels' own scores are
+// summed instead of reading neutral as 0 (which would make every segment 100% gambling).
+function gamblingReadingOf(result) {
+  let label = null;
+  let labelScore = -1;
+  let gamblingSum = 0;
+  result.labels.forEach((l, i) => {
+    if (l === NEUTRAL_LABEL) return;
+    gamblingSum += result.scores[i];
+    if (result.scores[i] > labelScore) {
+      labelScore = result.scores[i];
+      label = l;
+    }
+  });
+  const hasNeutral = result.labels.includes(NEUTRAL_LABEL);
+  const neutralScore = neutralScoreOf(result);
+  return { label, score: hasNeutral ? 1 - neutralScore : gamblingSum, neutralScore };
 }
 
 // Two independent paths (P8): (a) score >= HIGH_CONFIDENCE_THRESHOLD and beats neutral by
@@ -919,21 +957,18 @@ function decideAdFlag(imageSignals) {
 }
 
 // The page flags if >= 2 qualifying segments agree, or one reaches HIGH_CONFIDENCE_THRESHOLD.
-// Agreement is counted across both gambling labels combined (P41): the ad-vs-social-casino split
-// is unreliable (the same content swaps which label is on top). The displayed label is the
-// highest-scoring qualifying one (P11). Text results only — see decideAdFlag() for ads.
+// Each segment is judged once on its combined gambling score (P141; before, each gambling label was
+// judged alone and agreement was counted across both labels, P41): the operator-vs-social-casino
+// split is unreliable (the same content swaps which label is on top). The displayed label is the
+// segment's higher gambling label (P11). Text results only — see decideAdFlag() for ads.
 function decideTextFlag(results) {
   const qualifying = [];
   for (const r of results) {
     if (!r) continue;
-    const neutralScore = neutralScoreOf(r);
-    r.labels.forEach((label, i) => {
-      if (label === NEUTRAL_LABEL) return;
-      const score = r.scores[i];
-      if (!segmentQualifies(score, r.sequence, neutralScore)) return;
-      // `pooled` carried through so the badge caveat refers to the displayed segment. (P70)
-      qualifying.push({ label, score, sequence: r.sequence, pooled: !!r.pooled });
-    });
+    const g = gamblingReadingOf(r);
+    if (!g.label || !segmentQualifies(g.score, r.sequence, g.neutralScore)) continue;
+    // `pooled` carried through so the badge caveat refers to the displayed segment. (P70)
+    qualifying.push({ label: g.label, score: g.score, sequence: r.sequence, pooled: !!r.pooled });
   }
 
   const hasSoloConfidence = qualifying.some((s) => s.score >= HIGH_CONFIDENCE_THRESHOLD);
@@ -1049,8 +1084,10 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
     const displayScore = isFlagged ? textFlag.score : topScore;
     const translatedLabel = displayLabel(displayLabelInternal, lang);
     // Borderline (P35): a "no risk" reading where the top score lost to neutral by less than
-    // NEUTRAL_MARGIN. Display only.
-    const isBorderline = !isFlagged && topLabel !== null && topScore - topNeutralScore < NEUTRAL_MARGIN;
+    // NEUTRAL_MARGIN (or beat it without qualifying). Display only. Was `top - neutral < margin`,
+    // true whenever top LOST at all, so every clean page read "borderline" — hidden until P140
+    // gave clean pages scores (fixed R88, P144).
+    const isBorderline = !isFlagged && topLabel !== null && topNeutralScore - topScore < NEUTRAL_MARGIN;
 
     const contentBadge = makeBadgeElement(
       isFlagged
@@ -1383,6 +1420,68 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
     let dismissedBadgeKinds = new Set();
     removeAdElements(initialAds.elements); // P49 — see removeAdElements()'s own comment
 
+    // Flagged visible time (P142, Initiative 2 PR-1): accrues only while the page/route is flagged
+    // (raw flags — closing a badge does not stop it) AND the tab is visible, and is added to
+    // exposureLog[host][today].flaggedVisibleMs by flushes on visibilitychange->hidden, pagehide and
+    // every VISIBLE_TIME_FLUSH_INTERVAL_MS. Best effort: a hard tab close may not complete the
+    // pagehide write, so at most one interval is lost. A flush credits all its time to the flush's
+    // day, even across midnight. Top frame only (runMain), like every exposure count.
+    const VISIBLE_TIME_FLUSH_INTERVAL_MS = 15000; // placeholder
+    let pageFlagged = false; // from the latest render()
+    let flaggedVisibleSince = null; // Date.now() when the current accrual stretch began, or null
+    let unflushedFlaggedVisibleMs = 0;
+    // Shadow-mode risk score (P143, PR-2): logged after each exposure write for this origin, never
+    // shown or acted on. Deduped on tier + whole score, since visible time nudges the score each flush.
+    let lastShadowRiskLogKey = null;
+
+    function updateFlaggedVisibleAccrual() {
+      const accrue = pageFlagged && document.visibilityState === 'visible';
+      if (accrue && flaggedVisibleSince === null) {
+        flaggedVisibleSince = Date.now();
+      } else if (!accrue && flaggedVisibleSince !== null) {
+        unflushedFlaggedVisibleMs += Date.now() - flaggedVisibleSince;
+        flaggedVisibleSince = null;
+      }
+    }
+
+    function flushFlaggedVisibleMs() {
+      if (flaggedVisibleSince !== null) {
+        const now = Date.now();
+        unflushedFlaggedVisibleMs += now - flaggedVisibleSince;
+        flaggedVisibleSince = now;
+      }
+      const ms = Math.round(unflushedFlaggedVisibleMs);
+      unflushedFlaggedVisibleMs = 0;
+      if (ms > 0) recordExposure('flaggedVisibleMs', ms, logShadowRiskScore);
+    }
+
+    function logShadowRiskScore(originLog) {
+      if (typeof computeRiskScore !== 'function') return; // risk-score.js not loaded (e.g. synthetic tests)
+      const result = computeRiskScore(originLog, new Date());
+      const key = `${result.tier}|${Math.round(result.score)}`;
+      if (key === lastShadowRiskLogKey) return;
+      lastShadowRiskLogKey = key;
+      console.log(
+        `[risk-ext] risk score (shadow, P143): ${result.score.toFixed(1)} (tier ${result.tier}) for ${location.hostname}`,
+        { score: result.score, tier: result.tier, breakdown: result.breakdown }
+      );
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      updateFlaggedVisibleAccrual();
+      if (document.visibilityState === 'hidden') flushFlaggedVisibleMs();
+    });
+    // Flush, then stop the stretch: Date.now() keeps running while a page sits in the bfcache, and
+    // that time must not be credited on restore (pageshow restarts the accrual).
+    window.addEventListener('pagehide', () => {
+      flushFlaggedVisibleMs();
+      flaggedVisibleSince = null;
+    });
+    window.addEventListener('pageshow', (event) => {
+      if (event.persisted) updateFlaggedVisibleAccrual();
+    });
+    setInterval(flushFlaggedVisibleMs, VISIBLE_TIME_FLUSH_INTERVAL_MS);
+
     function render() {
       const adFlag = decideAdFlag(latestImageSignals);
       const textFlag = decideTextFlag(latestResults);
@@ -1392,8 +1491,10 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
       // finding). (P96)
       if ((adFlag || textFlag || canvasGameFlag) && !exposureLoggedForThisPage) {
         exposureLoggedForThisPage = true;
-        recordExposure('flagged', 1);
+        recordExposure('flagged', 1, logShadowRiskScore); // P143
       }
+      pageFlagged = !!(adFlag || textFlag || canvasGameFlag); // P142
+      updateFlaggedVisibleAccrual();
       renderBadges(
         aggregate(latestResults),
         adFlag,
@@ -1558,6 +1659,11 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
     function handleSoftNavigation() {
       if (location.href === lastKnownHref) return;
       lastKnownHref = location.href;
+      // Credit the OLD route's visible time before its flags are reset, then stop the stretch;
+      // render() below restarts it if the new route is flagged. (P142)
+      flushFlaggedVisibleMs();
+      pageFlagged = false;
+      flaggedVisibleSince = null;
       latestImageSignals = [];
       latestCanvasGameSignals = []; // P109: a new SPA route is a new page for this too
       latestResults = [];

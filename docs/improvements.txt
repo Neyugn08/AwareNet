@@ -7,7 +7,8 @@ the chronological log. Condensed 2026-09-20 from a ~2,400-line log: every root c
 revert survived; investigation narrative did not.
 
 Standing caveats (apply to everything below):
-- No threshold, weight or cap has been tuned on a labeled dataset; all are reasoned placeholders.
+- The text classifier's FLAG/HIGH/MARGIN thresholds were checked on labeled data at SEGMENT level
+  and kept (P147). Every other threshold, weight and cap is a reasoned placeholder.
 - Most shipped fixes were verified on the reporter's evidence or synthetic pages (Playwright), not
   re-verified live (live ad networks/redirects cannot be reproduced on demand). "CONFIRMED live"
   is stated where the user confirmed it.
@@ -36,11 +37,10 @@ Standing caveats (apply to everything below):
   scored ~0.35 and recall collapsed (B) — kept here because it's why softmax needed re-justifying
   for the new model, not because it still applies.
 - Qualification = confidence path (>= 0.75 and beats neutral by 0.15) OR keyword path (score >
-  0.45 + GAMBLING_KEYWORDS, no margin) (P8). Page flags on >= 2 qualifying segments across BOTH
-  gambling labels, or one >= 0.75 (P4, P41). (Current values, hand-tuned for the fine-tuned model;
-  0.85/0.75 before R84.) Threshold 0.5 -> 0.65 -> 0.75 (P3). The current values
-  were hand-tuned by eye on real sites for the fine-tuned softmax scores — NOT validated on a
-  labeled set (P134 caveat, classifier_training_pipeline.txt section 9).
+  0.45 + GAMBLING_KEYWORDS, no margin) (P8), where score = 1 - P(non_gambling) since R88 (P141;
+  before, each gambling label alone). Page flags on >= 2 qualifying segments, or one >= 0.75 (P4,
+  P41). Values 0.45/0.75/0.15: hand-tuned by eye after R84 (0.75/0.85 for the zero-shot model; P3
+  history 0.5 -> 0.65 -> 0.75), then checked on labeled data and kept (P147, below).
 - Short text scores unreliably (A): segments < 4 words are dropped (P1); a heading is chunked with
   ALL following paragraphs up to 300 words and the <title> is folded into the first unit (P10,
   P12, P109/ZZ); post-translation short segments are pooled to 40 words (P31, P32; L). The 300-word
@@ -57,29 +57,44 @@ Standing caveats (apply to everything below):
   every round — less pressing now that the fine-tuned model costs one forward pass total (P134),
   not one per label (I, VV).
 - Text flags never touch the page (badge only) — root cause UU's constraint.
-- OPEN, P140 (found 2026-09-26 reading the vendored library, not observed live): the worker's
-  pipeline('text-classification', id, {top_k: null, ...}) does NOT return the full softmax.
-  pipeline() only reads loading options (dtype, progress_callback, ...) and silently drops top_k,
-  so every call runs with the pipeline's default top_k=1 and returns ONLY the winning label. The
-  live effects, which the eye-tuned thresholds were set under:
-    - gambling label wins -> neutralScoreOf() reads 0, so NEUTRAL_MARGIN never applies and the
-      "borderline" badge cannot appear;
-    - non_gambling wins -> no gambling scores at all for that segment, so a clean page gets no
-      "no risk detected" badge, and the losing gambling label can never qualify via keywords.
-  Fix when picked up: pass {top_k: null} at CALL time (classifier(text, {top_k: null})); then
-  re-check the thresholds on real sites, since flagging/badges will change. Deferred by the user
-  (2026-09-26). Check live: each "[risk-ext] per-segment results" entry shows one label.
-- DEFERRED, P139: batch the worker's inference (one classifier(texts) call instead of a per-text
-  loop; P20). The user judged the current ~1.5-2 s/page fast enough (2026-09-26). The library
-  pads the batch and returns one entry per text; with top_k=1 the result is flat, with
-  {top_k: null} it is an array per text — pick the shape together with P140.
-- DEFERRED, P141 (problem found 2026-09-24): decide on P(gambling) = 1 - P(non_gambling) instead
-  of each gambling label alone. The two gambling labels split probability mass on the same content
-  (C, P11), so a clearly gambling segment at operator 0.50 / social 0.40 / neutral 0.10 (90%
-  gambling) never reaches HIGH_CONFIDENCE_THRESHOLD and needs a keyword to qualify. Consistent with
-  "trust only gambling-related" (1.1 above). Blocked by P140: with winner-only output the losing
-  gambling label's score is not available. Evaluate with a threshold harness on seed.jsonl/val
-  before shipping; it changes what flags.
+- P140 (FIXED R88): the worker passed top_k:null to pipeline(), which only reads loading options
+  and silently dropped it, so every call ran with top_k=1 and returned ONLY the winning label:
+  neutral read 0 when a gambling label won, a segment won by non_gambling carried no gambling
+  score, and the margin / borderline / clean badges were inert. Now classifier(text,
+  CLASSIFY_OPTIONS = {top_k: null}) at call time. R86 measured that it changed no segment's
+  qualification at the current thresholds; its effect is on badges (and it enables P141).
+- P141 (SHIPPED R88, user-approved after R86): a segment is judged ONCE on P(gambling) =
+  1 - P(non_gambling) (content.js gamblingReadingOf()), not per gambling label. The two labels
+  split probability mass on the same content (C, P11): operator 0.50 / social 0.40 / neutral 0.10
+  is 90% gambling but reached no threshold alone. The displayed label is the higher gambling label
+  (display only). If neutral is missing, the gambling scores are summed (never read neutral as 0).
+  Thresholds unchanged (0.45/0.75/0.15). Measured (R86 preview, reproduced exactly by the R88
+  evaluator on the shipped code): val solo P 0.824 -> 0.811, R 0.513 -> 0.747.
+- P144 (FIXED R88): the borderline badge test was `top - neutral < MARGIN`, true whenever the top
+  gambling score LOST to neutral at all, so every clean page would read "borderline". Now
+  `neutral - top < MARGIN` (P35's documented intent). Latent until P140 gave clean pages scores;
+  caught by tests/text-decision.test.js. With P141: clean when P(gambling) <= 0.425.
+- DEFERRED, P139: batch the worker's inference (one classifier(texts, CLASSIFY_OPTIONS) call
+  instead of a per-text loop; P20). The user judged ~1.5-2 s/page fast enough (2026-09-26). With
+  {top_k: null} the library returns one array per text.
+- Threshold check (R86, training/threshold_eval/): production int8 model + the real content.js
+  decision functions on seed.jsonl and run13's val split. Segment level only (no page-level flag,
+  pooling or Chrome translation). "Solo" = one segment flags the page. At 0.45/0.75/0.15 on run13's
+  val: winner-only output (pre-R88) solo P 0.824 / R 0.513; P141 (shipped R88) P 0.811 / R 0.747.
+  Findings: NEUTRAL_MARGIN cannot bind when HIGH >= 0.75 (neutral <= 0.25); P140 changed no
+  segment's qualification (badges only); 22 of 29 val solo false positives were gambling_news/
+  anti_gambling rows, which led to the label review (1.7e).
+- P147 (R92, user decision): KEEP 0.45/0.75/0.15. On run17_r90's int8 report (training/threshold_
+  eval/out/report.run17_r90_onnx.common_heldout.md) the current values are within ~0.01 F1 of each
+  set's best sweep point, and the best points disagree between sets, so they are set-specific, not
+  generally better:
+    held-out 255 rows  current solo P 0.918 R 0.788 F1 0.848 | best F1 0.860 (HIGH 0.45, MARGIN 0.3)
+                       current qualify F1 0.856              | best F1 0.865 (FLAG 0.3, HIGH 0.65)
+    seed 60 rows       current qualify F1 0.962              | best F1 0.963 (HIGH 0.65); current
+                       is the best setting at its precision (0.974)
+  FLAG and MARGIN do not change solo results at all in these sweeps; HIGH is the only live lever.
+  run13 (production) behaves the same way (held-out solo F1 0.804 = best at its precision). Page-
+  level behavior (2-segment agreement, pooling, Chrome translation) is still unmeasured.
 
 1.2 Translation (translate-then-classify; the classifier is English-only)
 - Chrome's built-in Translator/LanguageDetector ONLY. The local opus-mt fallback was removed
@@ -192,6 +207,24 @@ Standing caveats (apply to everything below):
   (P121; persisted, clears the toolbar "!", undo in Dismissed; first built per-language by
   mistake). Badges got an "x" (P103).
 
+1.6b Temporal risk scoring, Initiative 2 (P142 PR-1, P143 PR-2 — shadow mode only)
+- P142: exposureLog[host][localDate].flaggedVisibleMs. Accrues only while the page/route is
+  flagged (raw ad||text||canvas flags; closing a badge does not stop it) AND visible; flushed on
+  visibilitychange->hidden, pagehide and every 15 s (placeholder). A flush credits its day even
+  across midnight; a hard tab close may lose one interval; SPA route change flushes the old route;
+  bfcache time is not credited. Top frame only. This tab's exposure writes go through one promise
+  chain (flushes would otherwise drop each other's update); two tabs can still race (as before).
+  No total-visit counting.
+- P143: extension/risk-score.js computeRiskScore(originLog, now), pure (Node-testable), loaded
+  before content.js. Local calendar days, today = day 1: last7 = days 1-7, baseline = days 8-30.
+  Trend uses flagged LOADS (visible time only exists from P142 on; a time trend would read as a
+  spike for weeks). Weights/caps/tier bounds are the plan's placeholders. content.js only logs
+  "[risk-ext] risk score (shadow, P143)" with {score, tier, breakdown}, deduped on tier + whole
+  score. No tier behavior, popup toggle or GLOBAL_EXPOSURE_SUMMARY yet.
+- Known formula effect (as designed, not changed): the 0.01 baseline floor means ONE flagged load
+  with no history saturates trendScore, so a new install scores 38 (tier 1) after one flagged page.
+  Decide before building a visible tier (PR-3).
+
 1.7a Labeling scope (P122)
 - label_cli.js labels page.segments only, not page.adSignals[].sequence: ad-signal text is
   pattern-matched by extractAdSignals() and never reaches the NLI text classifier in production, and
@@ -250,7 +283,7 @@ docs/changes.txt R76, docs/classifier_training_pipeline.txt sections 1-2)
   changed the read on model quality — social_casino dropped from "looks fine" (3/4 on the old set)
   to the clearly weakest class (13/20, 65%), and 3 of 4 anti_gambling rows now fail, confirming
   that sub_tag needs training volume (still 0 in contributed.jsonl). Full breakdown:
-  docs/changes.txt R77.
+  docs/changes.txt R77. All 60 rows human-reviewed by the user 2026-09-27.
 - P130: the user found their own retraining unreliable (run5 scored 54/60 on seed.jsonl, run6
   couldn't reproduce it, 0.61 f1_macro, oscillating not improving). Root cause: babacasino.com
   (121 rows from R79, never capped per-host) was 23% of val with zero rows in train, making val
@@ -293,7 +326,7 @@ docs/changes.txt R76, docs/classifier_training_pipeline.txt sections 1-2)
   public HF Hub repo (training/publish_to_hub.py), and wired into extension/classifier-worker.js in
   place of zero-shot bart-large-mnli (R84) — Initiative 1 complete and live. int8 quantization costs
   ~5 points of seed.jsonl accuracy vs. the unquantized checkpoint (52/60 -> 49/60), concentrated in
-  gambling_operator; not investigated further. Thresholds (P3/P4/P8 above) were re-tuned by eye, not validated.
+  gambling_operator; not investigated further. Thresholds re-tuned by eye, later kept (P147).
 - P135: repo restructured — all extension files moved into extension/ (R84b). Cause: manifest.json
   had been at the repo root, so Chrome's "Load unpacked"/reload scanned the ENTIRE repo, which had
   grown to 12GB/~43,000 files (training/.venv + training/checkpoints, both gitignored but not
@@ -302,7 +335,44 @@ docs/changes.txt R76, docs/classifier_training_pipeline.txt sections 1-2)
   training/, docs/, tests/, test-pages/ stay at the repo root; only extension/ is loaded by Chrome
   now (36MB). See architecture.txt section 1, README.md.
 
-1.7 Training data pipeline
+1.7e Label policy and relabel (P145, R90)
+- P145: written labeling rules, docs/label_policy.txt (user decisions D1-D11, 2026-09-27), after R89
+  found none existed and the labels contradicted each other. All of contributed.jsonl and seed.jsonl
+  relabeled: 257 labels changed, 21 rows translated, 1 row dropped (D10). Largest moves: bare game
+  titles -> non_gambling (79), sweepstakes without explicit cash -> social_casino (56),
+  gambling_news limited to journalism (34 -> 7 rows).
+- Effect on the CURRENT model (run13_smooth, trained on the old labels), same frozen val rows:
+  solo P 0.811 / R 0.747 -> P 0.811 / R 0.728. Not a model change — run13 is now scored against a
+  policy it never learned: 26 of 46 val solo false positives are rows R90 moved to non_gambling
+  (slot titles, licence text), 20 of 74 misses are rows R90 moved to gambling (brand headings,
+  FAQs). The old news/FAQ false positives mostly became correct. Retrain to measure the policy.
+- The evaluator's val split is now a FROZEN membership list (training/data/run13_val_split.json):
+  recomputing train.py's split on relabeled data moved 79 rows, some of which run13 trained on.
+
+1.7f Split by sub_tag + retrain (P146, R91)
+- P146: train.py's split now balances label/sub_tag strata, and the greedy "fill" is capped at the
+  group's own rows and measured relative to each stratum's target (details:
+  classifier_training_pipeline.txt section 3). Fixes the R86 finding that run13 trained on only 11
+  of 65 gambling_news/anti_gambling rows. New `--exclude-synthetic` flag reproduces run13's data
+  without temp directories (dump_val.py uses it too).
+- run17_r90 (run13's config, R90 labels, P146 split) vs run13_smooth on the same held-out rows:
+  Same rows for both models — 255 held-out rows in both run13's and run17's val split, current
+  (R90) labels — plus seed.jsonl:
+                                    run13_smooth       run17_r90
+    fp32 held-out f1_macro          0.687              0.808   (social_casino F1 0.578 -> 0.776)
+    fp32 seed f1_macro              0.851              0.949
+    int8 + thresholds, held-out     solo P 0.867 R 0.750   solo P 0.918 R 0.788 (FP 18->11, FN 39->33)
+    int8 + thresholds, seed         solo P 0.943 R 0.825   solo P 0.974 R 0.925
+  run17's own val (its new split): f1_macro 0.804 — NOT comparable to run13's 0.689 (different rows).
+  Caveats: one training run (GPU runs vary); run13 is scored on labels it never learned, so part of
+  the gain is policy alignment, which is the goal but not purely model quality; the held-out set
+  has no gambling_news rows. seed.jsonl was fully human-reviewed afterwards (2026-09-27, all 60
+  reviewed:true). Remaining run17 false positives
+  are mostly licence/legality FAQs, brand intros and generic headings (rows R90 moved to non).
+- Not deployed: ship with publish_to_hub.py (user's HF login, a NEW repo id) + CLASSIFIER_MODEL_ID
+  (classifier_training_pipeline.txt section 8). Thresholds kept for it too (P147).
+
+1.7g Collector and translation (training data pipeline)
 - Collector shares extraction code via EXTRACTION_CORE markers; walks every frame (Playwright
   page.evaluate only touches the top frame); interactive profile moved out of the repo after
   reaching 677MB; translate step keeps originals in a separate file (P93/P94 direction:
@@ -365,15 +435,19 @@ Training pipeline (train.py — docs/classifier_training_pipeline.txt) and class
   synthetic social_casino data (trimmed to 86 rows after a split-interaction false start); P133
   label smoothing adopted (best f1_macro of any run); P134 ONNX export + HF Hub publish +
   classifier-worker.js swap — Initiative 1 (P6/P93) is DONE and LIVE, superseding zero-shot; P135
-  repo restructured into extension/ (fixed a severe dev-reload regression, see 1.1/1.7 and
-  changes.txt R84b).
+  repo restructured into extension/ (fixed a severe dev-reload regression, changes.txt R84b).
 Fixes (R85): P136 hijack revert target persisted in chrome.storage.session; P137 dismiss button on
   a canvas-game-only flag; P138 exposure log keyed by local date.
-OPEN / DEFERRED: P139 batched inference (speed OK for now); P140 top_k ignored -> winner-only
-  classifier output; P141 combined P(gambling) decision (blocked by P140); P9 headings
-  corroborate but not solo-flag; P11 label-gap trust; P13b/c, P14b/c (garbled translation, wording of hypotheses); P20-P23 speed; P26 detector ranked list; P34/P36
-  hypotheses; P99 declarativeNetRequest pre-commit block for hijacks; P18 canvas OCR (superseded by
-  section 1.5).
+Initiative 2 (R87): P142 flagged visible time (PR-1); P143 shadow-mode risk score (PR-2).
+Data (R90): P145 label policy + full relabel (docs/label_policy.txt).
+Training (R91): P146 split balances label/sub_tag strata; run17_r90 candidate (not deployed).
+Thresholds (R92): P147 keep 0.45/0.75/0.15 after the run17 sweep.
+Classifier output (R88): P140 call-time top_k:null (full softmax); P141 segment score =
+  1 - P(non_gambling); P144 borderline-badge comparison fixed.
+OPEN / DEFERRED: P139 batched inference (speed OK for now); P9 headings
+  corroborate but not solo-flag; P11 label-gap trust; P13b/c, P14b/c (garbled translation,
+  wording of hypotheses); P20-P23 speed; P26 detector ranked list; P34/P36 hypotheses; P99
+  declarativeNetRequest pre-commit block for hijacks; P18 canvas OCR (superseded by section 1.5).
 ANSWERED / NOT A FIX: P33, P44 (size growth = Chrome's model cache, not the package), P63 (a
   persisting ad was a shorter duplicate element, FF: not this extension), P65 (a non-gambling
   hijack is left alone by design).
@@ -425,12 +499,11 @@ redirect escaped detection | KK stale text-only badge over removed ads | LL imag
 MM overlay removal crashed React; hidden overlay resurfaced | NN display language + English logs |
 OO third-party analytics error (not this extension; unfixed) | PP general hijack detection
 (reverted) | QQ bfcache / SPA ad-removal failure | RR stale results after route change | SS
-slow-booting shell | TT unrelated short segment can solo-flag (addressed by the fine-tuned classifier, P134 —
-acceptance anchors pass; thresholds still unvalidated, see 1.1) | UU labels described flavor not
+slow-booting shell | TT unrelated short segment can solo-flag (addressed by the fine-tuned
+classifier, P134; thresholds checked, P147) | UU labels described flavor not
 ownership (addressed: gambling_operator/social_casino/non_gambling replaced the old ad/social-
 casino/neutral taxonomy, P134) | VV heavy model, 3x forward passes (fixed, P134: one pass total) |
-WW "awareness" gap -> exposure log,
-dismiss, popup UX | XX no test protocol -> docs/testing.md | YY overlapping classify requests
+WW "awareness" gap -> exposure log, dismiss, popup UX | XX no test protocol -> docs/testing.md | YY overlapping classify requests
 starve offscreen (fixed by Worker; "no popup" report still open) | ZZ small chunks lose context.
 TT detail (historical, zero-shot model): "MySydney Entry and Scholarship Scheme" scored ad 0.878 /
 neutral 0.541 and cleared the confidence path alone; the real gambling example ("LUCKY88 - ...
@@ -439,16 +512,21 @@ fine-tuned classifier (P134) — this exact pair is now train.py's automated acc
 (run_acceptance_test), and both anchors PASS on checkpoints/run13_smooth.
 
 
-5. KNOWN OPEN RISKS (as of 2026-09-26, updated R85)
+5. KNOWN OPEN RISKS (as of 2026-09-27, updated R92)
 ----------------------------------------------------
-- The classifier returns only the winning label per segment (P140, 1.1): NEUTRAL_MARGIN, the
-  borderline badge and the clean badge are inert on live pages. Deferred.
-- TT and UU are fixed (P134, see root cause index). Residual risk: the confidence thresholds
-  (FLAG/HIGH/MARGIN below) were hand-tuned by eye for the new softmax scores, unvalidated
-  against the new model's softmax scores — see classifier_training_pipeline.txt section 9.
-- Thresholds (FLAG 0.45, HIGH 0.75, MARGIN 0.15, chunk 300, pool 40, poll 3 s/5 min, canvas 25% /
-  aspect 0.5-2 / 150px / depth 4, meta min 2) are untuned; chunking (P109) changed the score
-  distribution so the classifier thresholds also need re-validation.
+- run17_r90 (R91) is trained on the R90 labels and beats run13 on shared held-out rows (1.7f), but
+  is not deployed; production still runs run13.
+- The production model (run13_smooth) was trained on pre-R90 labels; until a retrain it disagrees
+  with docs/label_policy.txt on many of the 257 rows R90 changed (1.7e). Several R90 rules extend the user's
+  decisions (label_policy.txt section 3, "applied beyond the literal wording") — confirm them.
+- P140/P141/P144 (R88) were verified on seed/val segments and hand-made results only, not live:
+  clean and borderline badges now appear on ordinary pages, and more gambling segments flag
+  (val solo recall 0.513 -> 0.747) at slightly lower precision. Watch for false flags live.
+- Risk score (P143) is shadow-only and its weights are placeholders; the new-install trend
+  saturation (1.6b) must be resolved before any visible tier.
+- Classifier thresholds (0.45/0.75/0.15) are checked at segment level only (P147); page-level
+  flagging is unmeasured. Other numbers (chunk 300, pool 40, poll 3 s/5 min, canvas 25% / aspect
+  0.5-2 / 150px / depth 4, meta min 2) are untuned placeholders.
 - Ad removal is irreversible for leaf elements; cluster inference and overlay hiding are the
   biggest false-positive blast radius. The overlay-hide mechanism took four rounds on one popup;
   do not assume it generalizes to a new popup.
@@ -459,8 +537,7 @@ fine-tuned classifier (P134) — this exact pair is now train.py's automated acc
   of the extra about:blank frame instances on ad-heavy pages; DoubleDown's real game-frame layout
   (needs login); a parent-fullscreened iframe hides the top badge (reasoned).
 - Hijack protection: unverified against a repeat of bom88.fashion (the P136 service-worker fix is
-  verified in headless Chromium only); patterns are hand-synced with
-  content.js.
+  verified in headless Chromium only); patterns are hand-synced with content.js.
 - Popup "does not open" report (YY): the Worker is the current mitigation, not a confirmed fix.
 - The in-page "N segments need translation" note still counts segments of any language, including
   ones whose panel prompt the user hid.

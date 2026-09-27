@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Publishes checkpoints/run13_smooth_onnx to the Hugging Face Hub as
-Neyugn08/awarenet-gambling-classifier-first-version, so classifier-worker.js's CLASSIFIER_MODEL_ID
-can load it at runtime like the old Xenova/bart-large-mnli. See docs/classifier_training_pipeline.txt
-section 6/7 and docs/new_feature_plan.txt.
+"""Publishes an export_onnx.py output dir to the Hugging Face Hub, where classifier-worker.js's
+CLASSIFIER_MODEL_ID loads it at runtime. Defaults: checkpoints/run13_smooth_onnx ->
+Neyugn08/awarenet-gambling-classifier-first-version (the production model). Publish a new model to
+a NEW repo id and then change CLASSIFIER_MODEL_ID: rollback stays a one-line change, and the
+browser's cached copy of the old model cannot be served for the new one. See
+docs/classifier_training_pipeline.txt sections 6-8.
 
 Requires you to be logged in with YOUR HF account first (this script does not carry credentials):
-  training/.venv/bin/huggingface-cli login
+  training/.venv/bin/hf auth login
 or set the HF_TOKEN env var to a write-scoped token.
 
 Usage:
   training/.venv/bin/python training/publish_to_hub.py
-  training/.venv/bin/python training/publish_to_hub.py --repo-id someone-else/some-repo --private
+  training/.venv/bin/python training/publish_to_hub.py --local-dir training/checkpoints/run17_r90_onnx --repo-id <you>/<new-repo>
 """
 import argparse
 import sys
@@ -46,10 +48,10 @@ def main(argv=None):
         folder_path=str(args.local_dir),
         repo_id=args.repo_id,
         repo_type='model',
-        commit_message='Publish run13_smooth (ONNX, int8 quantized) — 3-way gambling_operator/non_gambling/social_casino classifier'
+        commit_message=f'Publish {args.local_dir.name} (ONNX, int8 quantized) — 3-way gambling_operator/non_gambling/social_casino classifier'
     )
     print(f'[publish] done. Model is live at https://huggingface.co/{args.repo_id}')
-    print('[publish] classifier-worker.js CLASSIFIER_MODEL_ID already points at this repo id.')
+    print(f"[publish] next: set CLASSIFIER_MODEL_ID in extension/classifier-worker.js to '{args.repo_id}' (if it isn't already).")
     return 0
 
 

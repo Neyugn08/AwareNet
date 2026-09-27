@@ -103,17 +103,19 @@ def load_jsonl(path: Path) -> list[dict]:
     return rows
 
 
-def load_training_rows(data_dir: Path) -> list[dict]:
+def load_training_rows(data_dir: Path, include_synthetic: bool = True) -> list[dict]:
     """contributed.jsonl + any public_corpus_*.jsonl + any hard_negative_*.jsonl + any
-    synthetic_*.jsonl, validated and de-duplicated by exact text. Excludes seed.jsonl on purpose
+    synthetic_*.jsonl (unless include_synthetic=False — run13_smooth, the production model, was
+    trained without them), validated and de-duplicated by exact text. Excludes seed.jsonl on purpose
     (see module docstring)."""
     rows = load_jsonl(data_dir / 'contributed.jsonl')
     for path in sorted(data_dir.glob(PUBLIC_CORPUS_GLOB)):
         rows.extend(load_jsonl(path))
     for path in sorted(data_dir.glob(HARD_NEGATIVE_GLOB)):
         rows.extend(load_jsonl(path))
-    for path in sorted(data_dir.glob(SYNTHETIC_GLOB)):
-        rows.extend(load_jsonl(path))
+    if include_synthetic:
+        for path in sorted(data_dir.glob(SYNTHETIC_GLOB)):
+            rows.extend(load_jsonl(path))
 
     seen_text: dict[str, dict] = {}
     conflicts = []
@@ -169,19 +171,29 @@ def group_key(row: dict) -> str:
 MAX_GROUP_VAL_SHARE = 0.10
 
 
+def split_stratum(row: dict) -> str:
+    """The unit stratified_group_split() balances: the label, refined by sub_tag for tagged
+    non_gambling rows (P146). Balancing on the label alone let gambling_news/anti_gambling land
+    wherever their few large source sites fell: for run13, 54 of 65 tagged rows (83%) went to val,
+    so the model trained on 11 examples of the text most of its false positives came from."""
+    sub_tags = row.get('sub_tags') or []
+    return f"{row['label']}/{sub_tags[0]}" if sub_tags else row['label']
+
+
 def stratified_group_split(rows: list[dict], val_fraction: float, seed: int) -> tuple[list[dict], list[dict]]:
-    """Assigns whole SITE GROUPS (see group_key) to train or val, greedily balancing per-label
-    counts. Not an exact stratified split — exact group-stratification is a bin-packing problem —
-    this is a reasoned greedy heuristic: groups are shuffled, then each whole group goes to
-    whichever split is currently further below its per-label target share. Reasoned, not validated
-    against a held-out ground truth; revisit if per-class val counts end up too small to trust.
+    """Assigns whole SITE GROUPS (see group_key) to train or val, greedily balancing per-STRATUM
+    counts (split_stratum: the label, or label/sub_tag for tagged rows, P146). Not an exact
+    stratified split — exact group-stratification is a bin-packing problem — but a greedy heuristic:
+    groups are shuffled, sorted largest-first, and each whole group goes to val if it fills more of
+    the strata's remaining val gaps than it overshoots (both relative to each stratum's target).
+    Revisit if per-stratum val counts end up too small to trust.
     Groups larger than MAX_GROUP_VAL_SHARE of the overall val target always go to train (R80) —
     otherwise a single oversized group can dominate val and make its metrics unrepresentative."""
     groups: dict[str, list[dict]] = defaultdict(list)
     for row in rows:
         groups[group_key(row)].append(row)
 
-    total_by_label = Counter(row['label'] for row in rows)
+    total_by_label = Counter(split_stratum(row) for row in rows)
     target_val_by_label = {label: count * val_fraction for label, count in total_by_label.items()}
     val_count_by_label = Counter()
     max_group_size = MAX_GROUP_VAL_SHARE * sum(target_val_by_label.values())
@@ -199,14 +211,23 @@ def stratified_group_split(rows: list[dict], val_fraction: float, seed: int) -> 
             train_rows.extend(group_rows)
             oversized_groups.append((_group_key, len(group_rows)))
             continue
-        group_labels = Counter(r['label'] for r in group_rows)
-        # How much this group would overshoot each label's val target if assigned to val.
+        group_labels = Counter(split_stratum(r) for r in group_rows)
+        # How much of each stratum's remaining val gap THIS group would fill, and how far it would
+        # overshoot. The fill is capped at the group's own rows (P146): summing each stratum's whole
+        # remaining target instead made any group with one row of an under-filled stratum look like
+        # a perfect fit, so large sites landed in val (run13: 83% of tagged rows; social_casino 103
+        # val vs 79 train on the R90 data).
+        # Both are measured relative to each stratum's target (P146), so overshooting a small stratum
+        # (anti_gambling: target ~6) by 9 rows outweighs filling 3 rows of a large one (non_gambling:
+        # target ~200). In absolute rows, responsiblegambling.org's 15 anti_gambling rows still went
+        # to val whole.
+        scale = lambda label: max(1.0, target_val_by_label.get(label, 0))
         deficit = sum(
-            max(0.0, target_val_by_label.get(label, 0) - val_count_by_label[label])
-            for label in group_labels
+            min(n, max(0.0, target_val_by_label.get(label, 0) - val_count_by_label[label])) / scale(label)
+            for label, n in group_labels.items()
         )
         overshoot = sum(
-            max(0.0, val_count_by_label[label] + n - target_val_by_label.get(label, 0))
+            max(0.0, val_count_by_label[label] + n - target_val_by_label.get(label, 0)) / scale(label)
             for label, n in group_labels.items()
         )
         send_to_val = deficit >= overshoot and any(
@@ -266,11 +287,11 @@ def run_dry_run(args: argparse.Namespace) -> int:
     without importing torch/transformers/datasets, so it runs anywhere Python 3 does."""
     print('[train] --dry-run: data checks only, no model will be loaded or trained.\n')
 
-    rows = load_training_rows(args.data_dir)
+    rows = load_training_rows(args.data_dir, include_synthetic=not args.exclude_synthetic)
     if not rows:
         print(f'[train] no usable rows in {args.data_dir} — label some data first (training/label_cli.js).', file=sys.stderr)
         return 1
-    summarize('all training rows (contributed.jsonl + public_corpus_*.jsonl + hard_negative_*.jsonl + synthetic_*.jsonl)', rows)
+    summarize('all training rows (contributed.jsonl + public_corpus_*.jsonl + hard_negative_*.jsonl' + ('' if args.exclude_synthetic else ' + synthetic_*.jsonl') + ')', rows)
 
     train_rows, val_rows = stratified_group_split(rows, args.val_fraction, args.seed)
     summarize('train split', train_rows)
@@ -287,7 +308,7 @@ def run_dry_run(args: argparse.Namespace) -> int:
     print(f'\n[train] acceptance-test set (seed.jsonl, held out from training): {len(seed_rows)} row(s)')
     unreviewed = [r for r in seed_rows if not r.get('reviewed')]
     if unreviewed:
-        print(f'[train] {len(unreviewed)} of {len(seed_rows)} seed row(s) are labeled_by:"llm", reviewed:false — a human should spot-check these before trusting acceptance-test results.')
+        print(f'[train] {len(unreviewed)} of {len(seed_rows)} seed row(s) are reviewed:false — a human should spot-check these before trusting acceptance-test results.')
     anchors_ok = check_acceptance_anchors_present(seed_rows)
     print(f'[train] acceptance-test anchor rows present with the expected label: {anchors_ok}')
 
@@ -341,7 +362,7 @@ def run_training(args: argparse.Namespace) -> int:
         )
         return 1
 
-    rows = load_training_rows(args.data_dir)
+    rows = load_training_rows(args.data_dir, include_synthetic=not args.exclude_synthetic)
     if not rows:
         print(f'[train] no usable rows in {args.data_dir}.', file=sys.stderr)
         return 1
@@ -461,7 +482,7 @@ def run_training(args: argparse.Namespace) -> int:
     run_acceptance_test(trainer.model, tokenizer, args.seed_path)
 
     print(f'\n[train] done. Model saved to {args.output_dir}.')
-    print('[train] next step (not built yet): export_onnx.py — see docs/classifier_training_pipeline.txt.')
+    print(f'[train] next step: export_onnx.py --checkpoint {args.output_dir} — see docs/classifier_training_pipeline.txt section 8.')
     return 0
 
 
@@ -555,6 +576,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument('--label-smoothing', type=float, default=0.0, help='label smoothing factor, 0 disables (default: %(default)s)')
     p.add_argument('--lr-scheduler-type', default='linear', help='HF lr_scheduler_type, e.g. linear/cosine (default: %(default)s)')
     p.add_argument('--seed', type=int, default=DEFAULT_SEED)
+    p.add_argument('--exclude-synthetic', action='store_true', help='skip synthetic_*.jsonl (run13_smooth was trained without them)')
     p.add_argument('--resume-from-checkpoint', default=None)
     p.add_argument('--push-to-hub', action='store_true', help='upload the result to a public HF Hub repo (new_feature_plan.txt: weights are fetched by classifier-worker.js like the current model)')
     p.add_argument('--hub-model-id', default=None)

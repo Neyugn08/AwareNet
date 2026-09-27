@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Exports a train.py checkpoint to ONNX + int8-quantizes it, producing the same directory layout
-Transformers.js expects (config.json, tokenizer files, onnx/model_quantized.onnx) — the same shape
-as the current Xenova/bart-large-mnli, so classifier-worker.js's pipeline() call keeps working with
-only the model id and output-shaping code changed. See docs/new_feature_plan.txt "Export" and
-docs/classifier_training_pipeline.txt section 6.
+Transformers.js expects (config.json, tokenizer files, onnx/model_quantized.onnx), which
+classifier-worker.js loads by Hub id. See docs/classifier_training_pipeline.txt sections 6 and 8.
 
 Usage:
   training/.venv/bin/python training/export_onnx.py --checkpoint checkpoints/run13_smooth --output-dir checkpoints/run13_smooth_onnx

@@ -9,7 +9,8 @@ P107 reverts, translate-then-classify stays).
 
 STATUS
   1 Fine-tuned English classifier  — DONE and LIVE (R84): replaced zero-shot in production.
-  2 Temporal risk scoring          — designed only, NOT built.
+                                     run17_r90 retrained on the R90 labels (R91): better, not deployed.
+  2 Temporal risk scoring          — PR-1 + PR-2 (shadow mode) DONE (R87, P142/P143); tiers not built.
   3 Canvas-rendered social casino  — Layer 1 DONE (P109-P120); Layer 2 dropped; Layer 3 deferred.
 Full design/history for Initiative 1: docs/classifier_training_pipeline.txt (training pipeline,
 export, integration) and docs/changes.txt (round-by-round: R73-R83 condensed, R84/R84b current).
@@ -19,23 +20,24 @@ INITIATIVE 1 — Fine-tuned English classifier (DONE — replaced zero-shot)
 --------------------------------------------------------------------------
 Why: the zero-shot model couldn't separate gambling from unrelated text on confidence alone (root
 cause TT) and cost one forward pass per label (VV). Replaced with distilbert-base-uncased fine-tuned
-on training/data/*.jsonl (~1,850 rows after dedup, see classifier_training_pipeline.txt section 1-2
-for the full data pipeline and section 9 for open gaps), 3-way softmax
-(gambling_operator/non_gambling/social_casino), exported to ONNX + int8 quantized, published to a
-public HF Hub repo (Neyugn08/awarenet-gambling-classifier-first-version), and wired into
-extension/classifier-worker.js. Best checkpoint: run13_smooth — val f1_macro 0.689, seed.jsonl
-52/60 (49/60 after int8 quantization), both TT acceptance anchors PASS.
-Live-tested by the user on real sites: ~1.5-2s per page even with ~20 segments. Thresholds
-hand-tuned by eye afterward — NOT validated against a labeled set (see classifier_training_pipeline.
-txt section 9 for this and every other open item: social_casino data volume, quantization accuracy
-cost, an unresolved dev-reload caching question, train/serve translation skew).
+on training/data/*.jsonl, 3-way softmax (gambling_operator/non_gambling/social_casino), ONNX + int8,
+published to the HF Hub (Neyugn08/awarenet-gambling-classifier-first-version) and wired into
+extension/classifier-worker.js. Live model: run13_smooth (~1.5-2 s per page). Since then: written
+label policy + relabel (R90), split fix + retrained run17_r90 (R91, better on held-out rows, not
+deployed), thresholds checked on labeled data and kept (P147). Status, numbers and open items:
+classifier_training_pipeline.txt sections 1 and 9.
 Environment note: `npm install` in training/collector downloads Chromium; on minimal Linux/WSL run
 `npx playwright install-deps` (needs sudo) or supply libnspr4/libnss3/libasound2 via
 LD_LIBRARY_PATH.
 
 
-INITIATIVE 2 — Temporal risk scoring + graduated intervention (NOT BUILT)
+INITIATIVE 2 — Temporal risk scoring + graduated intervention (PR-1/PR-2 BUILT, R87)
 -------------------------------------------------------------------------
+Built: PR-1 (flaggedVisibleMs, P142) and PR-2 (extension/risk-score.js, console-only shadow score,
+P143) — details in improvements.txt 1.6b. Next: check the shadow logs against the user's real
+browsing. Open design point before PR-3: with no baseline history the 0.01 floor saturates
+trendScore, so one flagged page on a new install already scores 38 (tier 1).
+Original design (kept for PR-3..PR-5):
 Gap: detection is stateless per page; the vision calls for frequency/duration/trend and gradual
 response. Only the counts-only exposure log exists.
 Scope: PER-ORIGIN gates behavior (extends the exposure log). A cross-site aggregate would be a
@@ -43,8 +45,7 @@ sensitive-site history dump, so at most one coarse global daily scalar
 (GLOBAL_EXPOSURE_SUMMARY {date:{flaggedLoads,flaggedVisibleMs}}, no per-origin breakdown), shown
 in the popup only, gating nothing.
 Storage: exposureLog[host][date] (local-time date since R85, P138) gains flaggedVisibleMs (old
-entries read as 0). No total-visit
-counting (broader collection than anything today).
+entries read as 0). No total-visit counting (broader collection than anything today).
 Duration: Page Visibility — accumulate visible ms only while the page is flagged (adFlag||textFlag||
 canvasGameFlag); flush on visibilitychange->hidden, pagehide and a ~15 s periodic flush (a hard tab
 close may not fire pagehide; best effort).

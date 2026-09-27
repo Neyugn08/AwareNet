@@ -14,7 +14,8 @@ browser (the model weights are downloaded once from the Hugging Face Hub and cac
 - **Redirect hijacks** (a click anywhere sends the tab to a gambling site) are reverted or closed.
 - A badge stack (bottom-right) reports what was found; each badge can be closed, and a site can be
   dismissed ("Not gambling? Don't check this site again"). A counts-only exposure log per site is
-  shown in the toolbar popup. There is no risk *score* yet.
+  shown in the toolbar popup. A per-site risk *score* is computed in shadow mode (console log
+  only; no UI yet).
 
 First audience is Vietnamese speakers; the UI is bilingual (a first-run page picks Vietnamese or
 English; console logs stay English).
@@ -28,6 +29,7 @@ English; console logs stay English).
 - `docs/new_feature_plan.txt` — unbuilt work (risk scoring, canvas layers) and the classifier's status.
 - `docs/classifier_training_pipeline.txt` — the fine-tuned classifier's data/training/export/
   integration design, and its known limitations.
+- `docs/label_policy.txt` — the rules training rows are labeled by (decided 2026-09-27).
 - `docs/testing.md` — automated suites and the manual protocol.
 
 ## Install (load unpacked)
@@ -72,13 +74,13 @@ wasm (patched, see `offscreen.html`).
 
 Everything else lives outside `extension/` deliberately, so it never bloats what Chrome has to scan
 on every reload: `test-pages/` fixtures · `tests/` automated suites · `training/` data-collection,
-labeling and fine-tuning tools (can grow to multiple GB — a Python venv, model checkpoints — which
-is exactly why it's not inside `extension/`).
+labeling, fine-tuning and threshold-evaluation tools (can grow to multiple GB — a Python venv,
+model checkpoints — which is exactly why it's not inside `extension/`).
 
 ## Known limitations
 
-- Confidence thresholds were tuned by eye for the current fine-tuned classifier's softmax scores,
-  not validated against a labeled set.
+- Classifier thresholds were checked on labeled text segments and kept, but whole-page flagging
+  has not been measured against labeled pages.
 - Ad removal is irreversible for leaf elements; cluster inference (one ad implies its neighbours)
   and overlay hiding are the biggest false-positive risks.
 - Canvas-game detection can flag a casino-titled page that has a game-shaped non-game canvas, and

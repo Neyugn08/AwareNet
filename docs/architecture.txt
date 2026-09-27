@@ -8,7 +8,8 @@ scam/phishing/dark patterns are not a focus).
 
 Companion docs: improvements.txt (why it is this way, reverted ideas, open risks — READ BEFORE
 re-trying something), changes.txt (chronological log), new_feature_plan.txt (unbuilt work),
-testing.md (automated + manual tests). Code comments cite "P<n>" (a decision) and "root cause
+testing.md (automated + manual tests), classifier_training_pipeline.txt (the model), label_policy.txt
+(the rules training rows are labeled by). Code comments cite "P<n>" (a decision) and "root cause
 <letters>" (a diagnosed failure); both are indexed in improvements.txt.
 
 
@@ -19,14 +20,16 @@ it on purpose, so training/'s multi-GB venv and checkpoints never sit inside the
 scans on every reload — that was silently making dev reloads take ~30s+ before the split.
 
 extension/manifest.json   permissions: storage, offscreen, webNavigation; host <all_urls>. One
-                      content script (i18n.js + content.js, document_idle, all_frames,
+                      content script (i18n.js + risk-score.js + content.js, document_idle, all_frames,
                       match_about_blank, match_origin_as_fallback). CSP allows wasm.
 extension/content.js      page logic (top frame: full pipeline; iframes: canvas-game only).
+extension/risk-score.js   pure computeRiskScore() for one origin's exposure log (P143, shadow only).
 extension/background.js   service worker: offscreen lifecycle, storage relay, toolbar "!", welcome
                       page, hijack revert, iframe->top messaging.
 extension/offscreen.html/js  hidden document: translation + orchestration of classification.
 extension/classifier-worker.js  Worker spawned by offscreen.js; runs the fine-tuned run13_smooth
-                      classifier (Transformers.js) — see section 9(ish)/changes.txt R84.
+                      classifier (Transformers.js) — see section 3 and
+                      classifier_training_pipeline.txt.
 extension/popup.html/js   toolbar popup (translation downloads, exposure log, dismissed list).
 extension/welcome.html/js first-run language picker.  extension/i18n.js  shared string table.
 extension/libs/            vendored Transformers.js + ONNX wasm (MV3 forbids remote code). NOTE:
@@ -75,8 +78,8 @@ Message contracts (all runtime messages carry {target, type, ...}):
 chrome.storage.local keys:
   uiLanguage ('vi'|'en'; default 'vi')      pendingTranslationDownloads {languageDetector,
   sourceLanguages[]}                        translationPanelDismissed (bool)
-  exposureLog {host:{YYYY-MM-DD:{flagged,adsRemoved}}}, LOCAL-time date (P138; entries before R85
-  are UTC-keyed), 30-day retention, counts only
+  exposureLog {host:{YYYY-MM-DD:{flagged,adsRemoved,flaggedVisibleMs}}}, LOCAL-time date (P138;
+  entries before R85 are UTC-keyed), 30-day retention, counts only; flaggedVisibleMs from P142
   whitelistedOrigins {hostname: timestamp}  (per-origin dismiss; exact hostname match)
 chrome.storage.session keys (background.js only): lastSafeUrl:<tabId> -> URL, the hijack revert
   target, so it survives the service worker being shut down when idle (P136).
@@ -108,22 +111,24 @@ under 4 words is dropped. Pooled results carry pooled:true (badge caveat).
 Classifier (R84): fine-tuned distilbert-base-uncased (checkpoints/run13_smooth, ONNX/int8, HF Hub),
   3-way softmax, labels: "gambling_operator", "social_casino", NEUTRAL "non_gambling". Replaced
   zero-shot bart-large-mnli — see docs/classifier_training_pipeline.txt for training/export detail.
-  CAVEAT (P140, open): the worker's top_k:null is passed to pipeline(), which ignores it, so each
-  segment returns ONLY its winning label/score. Neutral then reads 0 when a gambling label wins,
-  and a segment won by non_gambling contributes nothing — the margin, borderline and clean-badge
-  logic below is inert live. Texts are classified one per call (batching deferred, P139).
-content.js decisions:
+  The worker calls classifier(text, CLASSIFY_OPTIONS = {top_k: null}) so every segment carries all
+  3 scores (P140; top_k given to pipeline() is silently ignored — it returned the winner only until
+  R88). Texts are classified one per call (batching deferred, P139).
+content.js decisions (per segment, score = gamblingReadingOf(): 1 - P(non_gambling), both gambling
+labels combined, P141; label shown = the higher gambling label, display only):
   segmentQualifies(score, text, neutral): score > FLAG_THRESHOLD (0.45) AND either
     (a) score >= HIGH_CONFIDENCE_THRESHOLD (0.75) and beats neutral by NEUTRAL_MARGIN (0.15), or
     (b) GAMBLING_KEYWORDS matches the text (no margin needed).
-    Values were 0.75/0.85/0.15 for the old zero-shot model; the user hand-tuned them by eye for the
-    new softmax scores (not validated on a labeled set; classifier_training_pipeline.txt sec. 9).
-  decideTextFlag(): page flags if >= 2 segments qualify (counted across both gambling labels) or
-    one is >= 0.75; displayed label = highest-scoring qualifying one. Do not trust the
+    Hand-tuned by eye after R84 (0.75/0.85/0.15 for the zero-shot model), then checked on labeled
+    data at segment level and kept (P147). Only HIGH changes solo results in practice.
+  decideTextFlag(): page flags if >= 2 segments qualify or one is >= 0.75; displayed label and
+    score = the highest-scoring qualifying segment's. Do not trust the
     gambling_operator-vs-social_casino label beyond "gambling-related" (the two swap on the same
     content).
-  aggregate(): max score per label across segments + that segment's neutral score, used for the
-    "clean" vs "borderline" (top score lost to neutral by < 0.15) states.
+  aggregate(): max gambling score per displayed label + that segment's neutral score, used for the
+    "clean" vs "borderline" (top score lost to neutral by < 0.15, or beat it without qualifying;
+    fixed R88, P144) states. With P141: clean when P(gambling) <= 0.425.
+  Segment-level check against labeled data: training/threshold_eval/ (section 9).
 Re-classification: the debounced rescan re-extracts text and reclassifies if it changed (max 5
 times per page/route; late-booting SPAs); every classify request has an id and stale responses
 are discarded.
@@ -200,14 +205,19 @@ something was flagged (ad, text or canvas game, P137; top frame only), a "Not ga
 check this site again" button writes the hostname to whitelistedOrigins; main() then skips ALL
 scanning on that origin from the next load (top-origin dismissal also silences iframe badges). Undo: popup "Dismissed" list. Exposure log: recordExposure
 ('flagged' once per page/route from any of the three flags, 'adsRemoved' per removal) — a plain
-count, NOT a risk score; popup shows per-origin totals (top 10).
+count; popup shows per-origin totals (top 10). Also (P142) flaggedVisibleMs: visible time while
+the page is flagged, flushed on hidden/pagehide/every 15 s; this tab's writes are serialized.
+Shadow risk score (P143): after each exposure write, risk-score.js computeRiskScore() over this
+origin's log (freq 0.4 / duration 0.3 / trend 0.3, tiers 25/60/85, placeholders) is LOGGED only —
+"[risk-ext] risk score (shadow, P143)". No UI, gates nothing (new_feature_plan.txt Initiative 2).
 Hijack protection (background.js): webNavigation.onCommitted main-frame navigations that are
 client_redirect or server_redirect AND whose URL matches the gambling patterns are reverted to the
 tab's last safe URL, or the tab is closed when there is none (new tab). The last safe URL is kept
 in memory AND chrome.storage.session, since MV3 shuts the worker down when idle (P136). New tabs
 are also watched briefly via onCreatedNavigationTarget + a scoped tabs.onUpdated (Chromium can
-miss a brand-new tab's first commit). Produces a "flash then revert". Gambling-specific by design; a deliberate
-click on a sponsored link that redirects to a gambling-pattern domain is also reverted (accepted).
+miss a brand-new tab's first commit). Produces a "flash then revert". Gambling-specific by design;
+a deliberate click on a sponsored link that redirects to a gambling-pattern domain is also
+reverted (accepted).
 
 
 7. UI LANGUAGE AND POPUP
@@ -231,9 +241,9 @@ Dismissed origins skip everything; the top frame's relay listener is registered 
 
 9. TRAINING PIPELINE (dev-only; produced the classifier now in production — see section 3)
 ------------------------------------------------------------------------------------------
-DONE (R84): fine-tuned English classifier replaced zero-shot. This section's code (training/) never
-ships in the extension package itself — extension/classifier-worker.js fetches the trained model
-from the HF Hub at runtime instead. Full design: docs/classifier_training_pipeline.txt.
+Dev-only; never shipped — classifier-worker.js fetches the trained model from the HF Hub. Full
+design, data and commands: docs/classifier_training_pipeline.txt; labeling rules: label_policy.txt.
+Production model run13_smooth; retrained candidate run17_r90 (R91) not deployed.
 training/collector/ (Node + Playwright; `npm install` there):
   extract.js  slices the EXTRACTION_CORE region of content.js (between the START/END markers) and
               injects it into every frame of a page, so training data uses production extraction.
@@ -262,14 +272,18 @@ training/collector/ (Node + Playwright; `npm install` there):
 training/label_cli.js  terminal labeler: shows translated candidates, appends labels to
               training/data/contributed.jsonl. Only translated text is shown (English-only model).
 Never modify or delete training/data/collected_raw.jsonl during tests (real user data).
-Also (all built, see classifier_training_pipeline.txt): train.py, export_onnx.py, publish_to_hub.py,
-seed.jsonl, the bootstrap data builders. Not built: training/label.py (LLM pre-label).
+training/train.py (+ --exclude-synthetic), export_onnx.py, publish_to_hub.py, the bootstrap data
+              builders. Not built: training/label.py (LLM pre-label).
+training/threshold_eval/  evaluate.js scores seed.jsonl + a val set with any exported int8 model
+              (--model-dir) through the real content.js decision functions, and sweeps
+              FLAG/HIGH/MARGIN. Output in out/ (gitignored). See its README.md.
 
 
 10. CONVENTIONS AND HOW-TO
 --------------------------
-- Thresholds are reasoned placeholders, NOT tuned on a labeled set. Most fixes were verified on
-  synthetic pages or the reporter's page, not re-verified live. Say so when reporting results.
+- Only the classifier's FLAG/HIGH/MARGIN were checked on labeled data (segment level, P147); every
+  other threshold is a reasoned placeholder. Most fixes were verified on synthetic pages or the
+  reporter's page, not re-verified live. Say so when reporting results.
 - Every code change is logged in docs/changes.txt; decisions/root causes in improvements.txt.
   Keep write-ups short (facts, numbers, bullets).
 - A false positive has real cost only where the extension acts: ad removal/hiding is the only
