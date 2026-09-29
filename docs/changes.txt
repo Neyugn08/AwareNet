@@ -2,10 +2,10 @@ CHANGE LOG
 ==========
 
 Chronological, WHAT changed (why: improvements.txt; how it works now: architecture.txt).
-APPEND a round here for every code change, without being asked. Condensed 2026-09-20 from a
-~1,500-line log; every round and its P-numbers / root causes survive, narrative did not.
-Unless a line says CONFIRMED, results were verified on the reporter's evidence or synthetic pages
-only, never against a labeled dataset (thresholds are untuned placeholders).
+APPEND a round here for every code change, without being asked. Condensed 2026-09-20 and
+2026-09-29; every round and its P-numbers / root causes survive, narrative did not (full text in git
+history). Unless a line says CONFIRMED, extension behavior was verified on the reporter's evidence or
+synthetic pages only; classifier numbers come from labeled data (training/threshold_eval).
 
 ROUNDS 1-13 (P1-P44; root causes A-T)
 R1  P1-P5,P7: UI-chrome exclusion + min words; threshold 0.5->0.65; GAMBLING_KEYWORDS; 2-segment
@@ -86,335 +86,143 @@ R61 (09-20) cleanup, no behavior change: comments across all source files conden
     addAdSignals / fast-path consider()); duplicate popup CSS rule merged; tests moved into tests/
     (synthetic, extension, popup suites + run-all.js); docs rewritten (architecture.txt new;
     improvements.txt, changes.txt, new_feature_plan.txt, testing.md, README condensed).
-R62 (09-20) collector + manifest fixes found in a full read of the repo; no detection change:
-    - automated.js: bare-domain entries in training/urls.txt ("yabet.com") are prefixed with
-      https:// (normalizeUrl). Before, Playwright goto() threw "Cannot navigate to invalid URL"
-      and every entry of a scheme-less list was skipped. Entries with a scheme are unchanged.
-      Exports normalizeUrl; main() runs only when the file is executed directly.
-    - translate.js used training/collector/.chrome-profile while interactive.js had moved its
-      profile to ~/.risk-ext-collector/chrome-profile (R52), so translate.js started with no
-      downloaded translation model and recreated an in-repo profile. USER_DATA_DIR and
-      migrateProfileIfNeeded() now live in extract.js and both scripts use them.
-    - manifest.json: name "Digital Risk Awareness — MVP Shell" -> "Digital Risk Awareness";
-      description no longer says "multilingual zero-shot classifier" (translate-then-classify
-      with an English-only model).
-    Verified: syntax check, 6 normalizeUrl cases, goto() on a normalized URL (route-intercepted),
-    manifest JSON, node tests/run-all.js (all pass). NOT run: a real automated.js/translate.js
-    session (would append to the real training/data files).
-R63 (09-20) automated.js problems from the user's first real run (no detection change):
-    - "Navigation to https://724sports.com/ is interrupted by another navigation to
-      https://www.666casino.com/": one shared page was reused for every URL, so the PREVIOUS
-      site's late redirect fired during the next goto(). Now visitUrl() gives each URL its own
-      browser context and closes it (kills pending redirects/timers/popups). Reproduced first with
-      the old loop against local servers (next visit aborted), then confirmed fixed.
-    - NAV_TIMEOUT_MS 30000 -> 5000 (dead sites dominated the run time on a ~1,000-site list).
-      Trade-off: a site slower than 5 s to domcontentloaded is skipped, not retried.
-    - New suite tests/collector.test.js (in run-all.js): normalizeUrl, isolation between visits,
-      5 s timeout. Local HTTP server only; never touches training/data.
-    Verified: node tests/collector.test.js (7 checks pass). NOT run against the real url list.
-R64 (09-21) Vietnamese wording in i18n.js rewritten by the user for more natural phrasing (vi table
-    only; en unchanged; same keys and placeholders). Review fix: badge_dismiss "Đừng cảnh báo trang
-    này nữa" (don't WARN) -> "Đừng kiểm tra trang này nữa" (don't CHECK), because the per-origin
-    dismiss skips all scanning incl. ad removal, matching the English "Don't check this site
-    again". Exposure log heading "Nhật ký cảnh báo" -> "Lịch sử cảnh báo" at the user's request.
-    Dismissed-list row for the hidden translation panel "Lời nhắc bật dịch trên thiết bị" -> "Nhắc
-    bật tính năng dịch trên thiết bị" (drops the stiff "Lời", reuses "tính năng dịch trên thiết
-    bị" as everywhere else in the table).
-R65 (09-21) popup.html: body width 300px -> 420px (Chrome allows up to 800). At 300 the hostnames in
-    the exposure log broke mid-word ("anime/vietsu/b.li") and the Dismissed row wrapped. Measured in
-    the real extension with the user's data shape, scrollbar visible (a 15px classic scrollbar ate
-    the width; 400 still wrapped the "5 flagged + 40 ads removed" row): at 420 the user's three
-    rows and the Dismissed row are single-line. Still wraps: a long host with BOTH pills
-    (www.bigfishcasino.com, 1 flagged + 3 ads) and very long hostnames; a possible follow-up is
-    letting the pills drop under the hostname (flex-wrap) instead of breaking the hostname.
-    Measured in headless Chromium with a wider font than Windows' Segoe UI, i.e. conservative;
-    not viewed in the user's own browser. Popup test suite passes.
-R66 (09-21) DATA, at the user's request: pruned anti-bot pages from training/data/collected_raw.jsonl
-    (870 -> 639 rows; 231 removed, all source=automated, 0 interactive). After the first big
-    automated run 26% of captures were block pages, not sites. Removed = bot checks (Cloudflare
-    "Just a moment", Vercel checkpoint, anti-robot/captcha gates, Google "sorry", FDJ) and WAF block
-    pages that give no regional reason (Cloudflare "you have been blocked", Akamai "Access Denied",
-    CloudFront 403, Imperva "Error 15/16", site firewall, generic 403). Rules were checked against
-    the segment text, not titles alone. The 229 unique URLs (final URL after redirects) are in
-    training/antibot_urls.txt, in two sections (explicit bot check / WAF block of unstated cause) for
-    retrying with the interactive collector. Backup of the original:
-    ~/.risk-ext-collector/backups/collected_raw.<timestamp>.jsonl (the file is gitignored). Kept
-    lines are byte-identical and in order.
-    NOT removed (also mostly useless, not anti-bot; ~128 rows left): geo/regulatory blocks ~67,
-    parked/for-sale ~27, blank 0-segment pages ~27, 404/maintenance ~7. Many block pages print the
-    collector's public IP and say the site is region-blocked (Vietnam), so those fail manually too.
-    20 remaining rows contain that public IP in their text: scrub before sharing the dataset.
-R67 (09-21) DATA, at the user's request: pruned the rest of the unusable pages R66 left, and scrubbed
-    the collector's public IP. 639 -> 403 rows (236 removed, 0 interactive; 25 interactive kept).
-    R66's "~128 leftover rows" was an undercount from loose regexes; the review found 236:
-      geo/regulatory blocks 89, parked/for-sale 65, closed/error/404/maintenance/stub pages 55,
-      blank pages (0 segments, no ad/canvas signals) 27.
-    Rows carrying ad signals or >5-6 segments were protected from phrase rules (fastbet.com: real
-    homepage + restricted-access popup, kept). 13 of the removed pages turned out to be more
-    anti-bot variants (Cloudflare "used Cloudflare to restrict access", "triggered our Firewall",
-    NetBet "WAF Block", topsport.lt "One quick check"): removed AND added to antibot_urls.txt, which
-    is now 242 URLs (70 bot check + 172 WAF block). Found only because the IP scrub exposed them.
-    IP scrub: every row containing the collector IP was itself a block page and was removed, so
-    none is left (0 rows, 0 placeholders); the only other IPv4-like string is 1.1.1.1 (Cloudflare
-    DNS in ad URLs). Kept lines are byte-identical and in order. Backups (each pre-step) in
-    ~/.risk-ext-collector/backups/; the earliest holds the original 870 rows.
-    Left in place on purpose: 72 short (0-2 segment) automated rows that are real operator pages
-    (login portals, minimal landing pages); 378 automated rows from ~347 distinct sites remain.
-    The 27 blank pages are JS-rendered or silently blocked sites (e.g. slots.com, thrills.com,
-    unionbet.com); they may be collectable with the interactive collector.
-R68 (09-21) collector fixes for two user-reported failures; the first was MY regression from R62:
-    - interactive.js: "ReferenceError: chromium is not defined". R62 replaced an import block and
-      dropped `const { chromium } = require('playwright')`. R62 was only verified with `node
-      --check` (cannot see a missing identifier) and interactive.js was never actually run. Restored.
-    - translate.js: "Translator/LanguageDetector not available in this browser". Root cause: the
-      script ran on about:blank, which is NOT a secure context, and both APIs are [SecureContext]-only
-      (undefined there; both are functions on an https page, same Chromium). It now opens an offline
-      https origin via a route (openSecurePage). Also: a preflight (20 s) that stops with a reason if
-      the APIs do not answer or the detector is 'unavailable'; the run stops after 5 failures in a row
-      (a stuck API used to cost 45 s x every remaining text, ~56 h for 4,482 texts); the detector and
-      one translator per language are cached in the page instead of recreated for every text.
-      Playwright's page.evaluate() already carries a user gesture (a CDP evaluator I first added for
-      that was unnecessary and removed).
-    - tests/collector.test.js (+7 checks): a lint that flags a script using chromium/fs/os/path/
-      readline without importing it (proven to catch the R62 bug), the about:blank-vs-https control,
-      openSecurePage, user activation, and translateInPage's error message. Also ran interactive.js
-      itself with playwright stubbed: reproduces the ReferenceError before, reaches launch after.
-    NOT verified: an actual translation. In this sandbox's headless Chromium (153) the APIs exist on
-    https but availability() never answers (matches the old "hung in headless" note). Whether
-    Playwright's Chromium can provide the on-device models in the user's headed run is unknown;
-    the preflight will say. If it cannot, translate.js needs a real Google Chrome (channel: "chrome").
-R69 (09-21) translate.js redesign after the user's preflight: {"secure":true,"hasApi":true,
-    "detector":"unavailable","viToEn":"downloadable"} (reproduced here; removing Playwright's
-    --disable-component-update does not change it). Playwright's Chromium has the Translator models
-    but NOT Chrome's language-detection one, so LanguageDetector is no longer used.
-    - Source language is detected locally (detectSourceLanguage): Vietnamese-specific letters/phrase
-      -> Sinhala -> Cyrillic share >=30% (judged on the Cyrillic part only) -> `tinyld` (new dev
-      dependency in training/collector/package.json; run `npm install` there). franc-min was tried
-      first and REJECTED: on this data it labelled Finnish ilo/hau/qug/ita, Estonian swh/fuv/ind,
-      Slovak hrv/srp/bos and short Vietnamese swe/lin/deu (a wrong source language stores a garbage
-      translation as if real). tinyld: Finnish/Estonian/Slovak/Czech/Hungarian right.
-    - Mirrors production (offscreen.js skips ASCII), refined: only a non-ASCII LETTER triggers
-      translation (English with ₹ € £ ⭐ is no longer misdetected as hu/da/tl): of 4,482 texts, 3,358 are
-      kept as-is (written without opening a browser), 1,124 are translated (vi 327, fi 175, sv 124,
-      de 68, th 54 ...). Ad-signal markup (`<img> alt=... src=...`) is judged/translated on its alt/title
-      only. New `--plan` (classify only, no browser/writes), `--channel=chrome`, `--headless`.
-    - Model readiness is separate from the 45 s per-item timeout (a download takes minutes), with
-      progress lines, and a stall watchdog: 2 min with no download progress -> clear diagnosis, exit 1
-      (RISK_EXT_STALL_MS overrides, tests only). Languages Chrome has no translator for are skipped
-      and listed at the end (not written, so they stay "remaining").
-    - Test seams: RISK_EXT_DATA_DIR (extract.js) redirects the data dir. tests/collector.test.js
-      +7 (detection cases, needsTranslation, and translate.js main() end to end in a temp dir/profile).
-    NOT verified: an actual translation. In this sandbox the vi->en model never starts downloading in
-    Playwright's Chromium (240 s, network to Google reachable, with and without
-    --disable-component-update), so it may be unable to download Chrome's on-device models at all.
-    Unknown whether the user's headed WSL run differs; the watchdog says. Fallback: real Google Chrome
-    (`npx playwright install chrome`, needs sudo on Linux, then `node translate.js --channel=chrome`).
-R70 (09-21) DATA, at the user's request: the Chrome translator still stalled on the user's machine (even
-    with real Chrome), so Claude translated the remaining 1,124 texts directly. training/data/
-    translated.jsonl is now COMPLETE: 4,482 rows = every unique text in collected_raw.jsonl (3,358
-    kept-as-is by translate.js + 1,124 translated by Claude). `translate.js --plan`: 0 remaining;
-    label_cli.js reads it (4,482 candidates, 0 untranslated).
-    - Rows translated by Claude carry translatedBy:"claude"; the 308 cut at ~500 chars carry
-      truncated:true (mirrors production's slice(0,500) in offscreen.js; cut at a word boundary).
-      Ad-signal markup (<img> alt=...) rows hold the translation of the alt/title text only.
-    - Source language was decided by reading the text, not by tinyld: 83 of 1,124 rows (7.4%) had a
-      wrong detected `lang` (e.g. Bosnian tagged vi/sr, Swedish tagged hi/is/eo, Slovenian tagged
-      sr/et/lt, Azerbaijani tagged tr) and were re-tagged. Consistent glossary for Vietnamese gambling
-      terms (nổ hũ -> jackpot slots, xóc đĩa -> Xoc Dia, tài xỉu -> Tai Xiu (over/under), lô đề ->
-      lottery numbers, nhà cái -> bookmaker, xanh chín -> guaranteed fair).
-    - Checks (scratchpad merge.js, not in the repo): all 1,124 ids covered exactly once, no empty
-      output, no source-script letters left, no meta-commentary, output/input length ratio median
-      0.99 (p5-p95 0.85-1.14). It caught one bookkeeping slip of mine (7 lines filed in the wrong
-      batch; fixed). NOT done: a second-pass human review of the translations.
-    - CAVEAT (train/serve skew): production translates with Chrome's on-device Translator (rougher
-      machine translation); these are LLM translations, cleaner and more fluent. A classifier
-      trained on them may meet noisier English in production. Re-check on Chrome-translated text
-      before trusting thresholds (new_feature_plan.txt, Initiative 1).
-    Backup of translated.jsonl before the append: ~/.risk-ext-collector/backups/translated.<ts>.jsonl
-    (3,358 rows). training/data/translated.jsonl is untracked (only collected_raw.jsonl is gitignored).
-R71 (09-22) P122: label_cli.js no longer offers page.adSignals[].sequence as a labeling candidate —
-    only page.segments (found reviewing the user's first 202 labeled rows in contributed.jsonl).
-    Root cause: adSignals text is pattern-matched by extractAdSignals() and never reaches the NLI
-    text classifier in production (a separate, non-NLI path); some of it (bare image alt text like
-    "Tài Xỉu", 2 Vietnamese words) is also short enough that MIN_SEGMENT_WORDS would have dropped it
-    from extractSegments() too. Labeling it taught the classifier inputs it will never see as input.
-    collectCandidates() now reads only page.segments; the `kind`/`hint` (ad-signal pattern-match
-    label) fields are gone from the tool's console output since there is only one kind left.
-    DATA: removed the 15 already-labeled rows (of 202) whose text traced back through
-    translated.jsonl to ad-signal-only markup (verified: every translated.jsonl row producing that
-    English text had non-segment originalText) — "Tai Xiu", "Xoc Dia", "Bau Cua", "MD5 Tai Xiu",
-    "Genuine Go88" x2, 4 more UK88 bare-feature-name rows, "Go88 supports fast Coin12...", "PLAY
-    HAYWIN TO WIN FOR REAL", "Download the HAYWIN App", 2 BOM88 rows. contributed.jsonl: 202 -> 187
-    (gambling_operator 122->113, non_gambling 80->74). Backup:
-    ~/.risk-ext-collector/backups/contributed.<ts>.jsonl (202 rows). Verified: label_cli.js now
-    offers 4,034 segment candidates (was 4,482 incl. adSignals), 179 already labeled (187 rows minus
-    8 exact-duplicate texts, expected — matches pre-existing duplicate-capture behavior, not new).
-R72 (09-22) At the user's request: added hard-negative/seed data and a first design for the
-    fine-tuned-classifier training pipeline. Full design: docs/classifier_training_pipeline.txt.
-    - training/data/seed.jsonl (18 rows, P123): hand-written, held out from training entirely, used
-      only as a post-training acceptance test. 5 rows reused already-shipped test-pages/ fixtures
-      (test-spammy-short-headings.html, test-ambiguous-metaphor-no-flag.html,
-      test-single-news-mention.html, test-explicit-solo-flag.html) with the text shaped the way
-      extractSegments() would actually merge it (traced the heading+paragraph merge logic by hand;
-      two of the six candidate test-pages, test-short-ui-labels.html and
-      test-benign-adjacent-chrome.html, turned out to never reach the classifier with any gambling-
-      adjacent wording once merged, so were left out — they test extraction exclusion, not
-      classifier confusion). The other 13 rows are hand-written by Claude reconstructing the TT
-      root-cause examples named in new_feature_plan.txt (MySydney, "Deals around the world",
-      LUCKY88, the two "Ty Phu Quy" rows — original captured text did not survive doc condensation)
-      plus new game-type diversity (poker, horse racing, bingo) and the project's first
-      anti_gambling-tagged and gambling_news-tagged rows (contributed.jsonl had 0 anti_gambling
-      rows). These 13 are labeled_by:"llm", reviewed:false — flagged for a human pass, not
-      presented as verified ground truth. 0 overlap with contributed.jsonl, 0 internal duplicates.
-    - training/train.py (new): loads contributed.jsonl (+ future public_corpus_*.jsonl), excludes
-      seed.jsonl from training (P123), dedupes by exact text with a conflict warning, splits
-      train/val by SITE hostname rather than by row (P124 — contributed.jsonl has 10-20 rows per
-      host that are close paraphrases of one page; a row-level split would leak near-duplicates
-      across the split and overstate validation accuracy), computes balanced class weights for a
-      custom Trainer.compute_loss (P125), fine-tunes distilbert-base-uncased
-      (AutoModelForSequenceClassification, 3-way softmax), and runs the MySydney/LUCKY88 acceptance
-      test from new_feature_plan.txt against the held-out seed.jsonl after training.
-      training/requirements-train.txt lists the needed packages (transformers>=4.46, torch,
-      datasets, scikit-learn, accelerate, optimum[exporters]) — NOT installed in this dev sandbox.
-    - export_onnx.py, the Kaggle notebook, and classifier-worker.js integration remain NOT BUILT.
-    Verified: `python3 -m py_compile train.py`; `python train.py --dry-run` against the real data —
-    499 unique rows (gambling_operator 223 raw -> 215 after collapsing 8 exact-duplicate texts, all
-    8 within gambling_operator; non_gambling 181,
-    social_casino 103), group split 387/112 with 0 leaked site groups between train and val (though
-    only 5 distinct val-side groups — thin, from a few very large single-site groups), class weights
-    0.754/0.963/1.573, both acceptance-test anchor rows present with the expected label.
-    NOT verified: an actual training run (no GPU-backed torch/transformers install in this sandbox;
-    the project's own plan targets a Kaggle notebook, not yet built) — everything past data-loading
-    and the split/weighting logic is designed, not measured.
-R73-R83 (09-22 to 09-24) CONDENSED (09-24) — the local training pipeline was built, debugged,
-    and iterated on across eleven rounds; the round-by-round investigation narrative is cut here,
-    decisions/numbers/bugs kept (full detail recoverable from git history if ever needed again).
 
-    Pipeline: training/train.py trains distilbert-base-uncased locally on the user's RTX 5060
-    Laptop GPU (venv + plain `pip install torch`, no Kaggle needed). Group-by-site train/val split
-    (P124), balanced weighted loss (P125), load_best_model_at_end on f1_macro, save_total_limit=1.
+ROUNDS 62-83 (2026-09-20 to 09-24; collector, data, training pipeline) — condensed 09-29
+R62 collector/manifest fixes: automated.js prefixes bare domains with https:// (normalizeUrl);
+    translate.js and interactive.js share one profile path (USER_DATA_DIR in extract.js — translate.js
+    had kept a stale in-repo profile without the translation model); manifest name/description updated.
+R63 automated.js: one browser context per URL (a previous site's late redirect cancelled the next
+    goto()); NAV_TIMEOUT 30 -> 5 s; new tests/collector.test.js.
+R64 Vietnamese i18n wording rewritten by the user (vi only); badge_dismiss = "Đừng kiểm tra trang này
+    nữa" (dismiss skips ALL scanning, not just warnings).   R65 popup width 300 -> 420px.
+R66-R67 DATA: pruned bot-check, WAF, geo-block, parked and blank pages from collected_raw.jsonl
+    (870 -> 403 rows); blocked URLs -> training/antibot_urls.txt (242, for interactive retry); the
+    collector's public IP scrubbed. Backups ~/.risk-ext-collector/backups/.
+R68 interactive.js lost its chromium import in R62 (my regression; `node --check` cannot see it) —
+    restored, and tests/collector.test.js now lints for missing imports. translate.js runs on an
+    https origin (about:blank is not a secure context, so the Translator API was missing).
+R69 translate.js: source language detected locally (tinyld + Vietnamese/script rules; franc-min
+    rejected: mislabels Finnish/Estonian/short Vietnamese); only text with a non-ASCII letter is
+    translated; model-download stall watchdog; --plan / --channel=chrome / --headless.
+R70 DATA: Chrome's translator stalled on the user's machine, so Claude translated the remaining
+    1,124 texts (translatedBy:"claude"; 308 cut at 500 chars; 83 wrong `lang` tags fixed; glossary for
+    Vietnamese gambling terms). translated.jsonl complete (4,482 rows). Open risk: train/serve skew
+    (production uses Chrome's rougher MT).
+R71 P122: label_cli.js offers page.segments only (ad-signal text never reaches the classifier); 15
+    ad-signal rows removed from contributed.jsonl (202 -> 187).
+R72 seed.jsonl (18 rows, P123: held out, acceptance test incl. the MySydney/LUCKY88 anchors) and the
+    first train.py (site-level split P124, weighted loss P125).
+R73-R83 local training pipeline built and iterated (details: improvements.txt 1.7, pipeline doc):
+    distilbert-base-uncased on the user's RTX 5060. Bugs fixed: acceptance-test device mismatch; no
+    save_total_limit (3.3GB/run); transformers 5.17 has no warmup_ratio (converted to steps); the
+    custom compute_loss bypassed label smoothing (threaded in by hand); babacasino.com (121 rows) filled
+    23% of val -> MAX_GROUP_VAL_SHARE + downsampled to 25 rows. Data: contributed 1,244 rows, AG News
+    400, promotional 100, chunk-dilution 31, synthetic social 86, seed 60, anti_gambling 0 -> 31.
+    Experiments: lr 1e-5 adopted; bert-base worse (data, not capacity, limits); label smoothing 0.1
+    best; cosine / batch 32 / smoothing + synthetic worse. Best: run13_smooth (val F1 0.689, seed 52/60).
 
-    Bugs found and fixed along the way:
-    - run_acceptance_test() device mismatch (tokenizer inputs stayed on CPU while the model was on
-      CUDA) — fixed.
-    - No save_total_limit — Trainer kept a full checkpoint per epoch forever (3.3GB/run) — fixed.
-    - transformers 5.17.0 has no TrainingArguments.warmup_ratio (only warmup_steps, an absolute
-      count) — train.py now computes warmup_steps from a ratio by hand.
-    - WeightedTrainer's custom compute_loss bypasses Trainer's built-in LabelSmoother —
-      label_smoothing has to be threaded into the F.cross_entropy call directly or it silently
-      no-ops.
-    - stratified_group_split(): a single oversized site group (babacasino.com, 121 rows captured
-      all at once) landed entirely in val (23% of it) with zero rows in train — this, not epoch
-      count, was why an early good result (54/60 on seed.jsonl) couldn't be reproduced. Fixed with
-      MAX_GROUP_VAL_SHARE=0.10 (any group over 10% of the val target is barred from val) plus
-      downsampling babacasino.com to 25 diverse rows.
-    - Adding a large batch of synthetic (no-host) rows to one class also enlarges that class's val
-      TARGET before any synthetic row is even considered for placement, pulling MORE real
-      diversity into val than before — a real, non-obvious split-algorithm side effect, not
-      evidence synthetic data itself is bad.
-
-    Data grown from the R72 baseline (507 rows, 18-row seed.jsonl) to the current state:
-    - contributed.jsonl: 1,244 rows (gambling_operator 643, non_gambling 421 [34 gambling_news, 31
-      anti_gambling], social_casino 180), 177 hosts.
-    - Three bootstrap files (non_gambling-only): public_corpus_agnews.jsonl (400, AG News),
-      hard_negative_promotional.jsonl (100, root cause D), hard_negative_chunk_dilution.jsonl (31,
-      root cause ZZ).
-    - training/data/synthetic_social_casino.jsonl (86 rows, hand-written, zero overlap with
-      seed.jsonl, checked explicitly) — boosts social_casino, the persistently weakest/smallest
-      class.
-    - seed.jsonl: 60 rows (20/class, was 18) — grown at the user's explicit request (18 felt too
-      few for a reliable signal). 18 rows reviewed:true (the original human-authored set), 42
-      LLM-authored rows reviewed:false pending a human pass.
-    - anti_gambling sub_tag: 0 -> 31 rows, sourced by running the collector directly against
-      advocacy/research/regulator orgs (Gambling With Lives, GamCare, Responsible Gambling
-      Council, GREO, iGaming Ontario, GambleAware) since real gambling-site data structurally
-      cannot supply this class at all.
-
-    Training-config experiments (each isolating one change from a common baseline: lr=1e-5,
-    epochs=8, seed=42, warmup_ratio=0.1, weight_decay=0.01, batch=16, no synthetic data):
-    - Lower LR (1e-5 vs. 2e-5 default): same ~0.68 val f1_macro ceiling, healthier loss curve,
-      better seed.jsonl — adopted.
-    - Larger base model (bert-base-uncased): WORSE (f1_macro 0.661) — dataset size, not model
-      capacity, is the binding constraint.
-    - Label smoothing (0.1): WORKED — val f1_macro 0.689 (best of any run), social_casino recall
-      0.58 -> 0.71. Directly fixes the "eval_loss climbs while accuracy plateaus" overconfidence
-      pattern seen since R73.
-    - Cosine LR schedule, batch_size=32: both worse than the baseline, no compensating strength.
-    - Combining label smoothing + the synthetic data: worse than smoothing alone — the two
-      interventions do not stack additively.
-
-    Best checkpoint: checkpoints/run13_smooth (distilbert-base-uncased, lr=1e-5,
-    label_smoothing=0.1, no synthetic data). val: accuracy 0.693, f1_macro 0.689
-    (gambling_operator F1 0.715, non_gambling 0.680, social_casino 0.670). seed.jsonl: 52/60
-    (87%), both TT anchors PASS (LUCKY88, MySydney).
-
-ROUNDS 84-92 (2026-09-24 to 09-27; P134-P147) — condensed 09-27; decisions and numbers live in
-improvements.txt, the model in classifier_training_pipeline.txt, labeling in label_policy.txt.
+ROUNDS 84-92 (2026-09-24 to 09-27; P134-P147) — condensed 09-27
 R84 (09-24) P134: run13_smooth replaced zero-shot bart-large-mnli. New export_onnx.py (ONNX lossless;
     int8 67.4MB, seed 52 -> 49/60) and publish_to_hub.py (user ran it: Hub repo
     Neyugn08/awarenet-gambling-classifier-first-version). classifier-worker.js -> text-classification
-    + toZeroShotShape(); dead candidateLabels removed from offscreen.js/worker protocol; content.js
-    label constants = the model's IDs (GAMBLING_AD_LABEL -> GAMBLING_OPERATOR_LABEL); i18n
-    label_gambling_operator; requirements-train.txt (optimum downgraded transformers to 4.57.6). User
-    live-tested (~1.5-2 s/page) and hand-tuned thresholds to 0.45/0.75/0.15.
-R84b P135: slow dev reloads (~30 s + ~30 s) were Chrome walking a 12GB repo (training/.venv +
-    checkpoints; .gitignore doesn't apply). Extension files moved into extension/ (Load unpacked now
-    points there, 36MB); tests, collector extract.js path updated (a silent 0-segment collector
-    regression found and fixed). A separate "model re-downloaded on every reload" trace (Cache
-    Storage proven working) was left unresolved. CONFIRMED by the user: reloads fast again.
-R84c docs brought current with R84/R84b; thresholds corrected to the live values everywhere.
-R85 (09-26) fixes from a full repo read: P136 hijack revert target mirrored to chrome.storage.session
-    (an idle service-worker restart used to CLOSE the tab instead of reverting); P137 per-origin
-    dismiss button on canvas-game-only flags (top frame only); P138 exposure-log days in local time.
-    Deferred then: P139 batching, P140 (found: top_k ignored), P141. New tests/hijack.test.js (control
-    run on the old code fails as expected), tests/exposure-dismiss.test.js. Stale doc passages fixed.
-R86 new training/threshold_eval/ (subagent-built, reviewed): evaluate.js scores rows with the
-    production int8 model through the extension's own Transformers.js in headless Chromium and the
-    real content.js decision functions, and sweeps the thresholds; dump_val.py rebuilt run13's exact
-    val split (confirmed run13 used no synthetic data). Gotcha: localModelPath must be RELATIVE (an
-    http URL silently loads no tokenizer). Findings: improvements.txt 1.1.
-R87 Initiative 2 PR-1/PR-2 (subagent-built, reviewed): P142 flaggedVisibleMs (flushes on hidden/
-    pagehide/15 s, serialized writes), P143 extension/risk-score.js + console-only shadow score. New
-    tests/risk-score.test.js, visible-time.test.js. Not verified live.
-R88 (09-27) P140 call-time CLASSIFY_OPTIONS = {top_k: null}; P141 content.js gamblingReadingOf(): one
-    score per segment = 1 - P(non_gambling); P144 borderline test fixed (every clean page would have
-    read "borderline"; found by the new tests/text-decision.test.js). Evaluator now measures only the
-    shipped path; it reproduced the R86 P141 preview exactly (val solo P 0.811 / R 0.747).
-R89 docs/label_policy.txt reconstructed the implicit labeling rules and 11 contradictions (sweepstakes,
-    game titles, gambling_news on operator FAQs, untranslated rows, ...). Docs only.
-R90 P145: the user decided the contradictions; label_policy.txt became the written policy. Audited all
-    1,304 rows: 257 labels changed, 21 translated, 1 dropped; rule and old label in each row's notes;
-    translated.jsonl synced; every touched contributed row set reviewed:false (439 reviewed / 804
-    not). Backups ~/.risk-ext-collector/backups/*.20260927-161631.jsonl and -162950. run13's val
-    membership frozen in training/data/run13_val_split.json (recomputing moved 79 rows); dump_val.py
-    and evaluate.js gained --resplit. run13 on the new labels: val solo R 0.747 -> 0.728 (it learned
-    the old policy).
-R91 P146: train.py split balances label/sub_tag strata with a capped, target-relative fill (details:
-    classifier_training_pipeline.txt section 3); anti_gambling 5/26 -> 24/7 train/val. New
-    train.py --exclude-synthetic; evaluate.js --model-dir/--val-file. Trained checkpoints/run17_r90
-    (run13's config, R90 labels; 99 s) + _onnx: better on every shared held-out measure
-    (improvements.txt 1.7f). Not deployed.
-R92 (09-27) P147: kept thresholds 0.45/0.75/0.15 (user decision after the run17 sweep: within ~0.01 F1
-    of each set's best point, best points differ between sets; improvements.txt 1.1). The user
-    reviewed all 60 seed.jsonl rows (reviewed:true). Docs checked for staleness and condensed:
-    classifier_training_pipeline.txt rewritten (317 -> 140 lines), improvements.txt 1.1/1.7/5
-    (sections 1.7e/f back in order), rounds R84-R91 here condensed, architecture/README/new_feature_
-    plan/label_policy threshold and seed notes. Code notes: content.js threshold comment (P147),
-    train.py split docstring + "next step" message + seed-review message, export_onnx.py docstring,
-    publish_to_hub.py (docstring, commit message uses the exported folder's name, "next" hint),
-    label_cli.js header (points to label_policy.txt).
+    + toZeroShotShape(); content.js label constants = the model's IDs. User live-tested (~1.5-2 s/page)
+    and hand-tuned thresholds to 0.45/0.75/0.15.
+R84b P135: slow dev reloads were Chrome walking a 12GB repo; extension files moved into extension/
+    (Load unpacked points there, 36MB). CONFIRMED by the user: reloads fast again.
+R85 (09-26) P136 hijack revert target in chrome.storage.session; P137 dismiss on canvas-game-only
+    flags; P138 exposure log in local days. New tests hijack / exposure-dismiss.
+R86 training/threshold_eval/ (evaluate.js: production int8 model via the extension's own
+    Transformers.js + real content.js decisions, threshold sweep; dump_val.py). localModelPath must be
+    RELATIVE (an http URL silently loads no tokenizer).
+R87 Initiative 2 PR-1/PR-2: P142 flaggedVisibleMs, P143 risk-score.js shadow score. Not verified live.
+R88 (09-27) P140 call-time CLASSIFY_OPTIONS {top_k: null}; P141 segment score = 1 - P(non_gambling);
+    P144 borderline test fixed (tests/text-decision.test.js). Val solo P 0.811 / R 0.747.
+R89 docs/label_policy.txt: implicit rules + 11 contradictions written down (docs only).
+R90 P145: user decided the contradictions (D1-D11); all 1,304 rows audited: 257 labels changed, 21
+    translated, 1 dropped; run13's val membership frozen (run13_val_split.json).
+R91 P146: split balances label/sub_tag strata; --exclude-synthetic; evaluate.js --model-dir/--val-file;
+    run17_r90 trained (better on shared held-out rows).
+R92 P147: thresholds 0.45/0.75/0.15 kept after the run17 sweep; the user reviewed all 60 seed rows;
+    docs condensed.
+
+ROUNDS 93-111 (2026-09-27 to 09-29; real-site FPs, validation redesign, label policy D12-D14) —
+condensed 09-29; numbers in improvements.txt 1.7, rules in label_policy.txt
+R93 Real-site false positives (media titles, dice games, dictionary/search pages) -> held-out
+    training/data/regression_realsite_fp.jsonl (27 rows, non_gambling). run13 flagged 10/27 alone,
+    run17 15/27. Causes + proposed fixes P148 (improvements.txt 1.7). label_policy N9.
+R94 P148 fix 1 data: automated.js --urls; training/urls_short_text.txt; 221 short non_gambling rows ->
+    hard_negative_short_titles.jsonl (blocked pages pruned; 17 URLs -> antibot_urls.txt).
+R95 run18_short (+ short-text corpus): regression solo 15 -> 4/27. Held-out set common_heldout3.
+R96 evaluate.js reports 3-label metrics first (`threeClass` in results*.json) — the primary comparison.
+R97 interactive.js vs Cloudflare checks: extraction core injected only at capture time, challenge
+    frames untouched, --enable-automation dropped, opt-in --channel=chrome. Still blocked for the user.
+R98 244 more short-text rows from the user's interactive captures (465 total); run19_short2:
+    regression 2/27. Held-out set common_heldout4 (248 rows).
+R99 train.py --split-seed; tuning sweep around run19 (12 runs): nothing beat run19's config;
+    training-seed noise ~0.02 seed / ~0.006 held-out macro F1. Sweep checkpoints deleted.
+R100 Validation redesign (user decisions): frozen site-level test set (training/build_test_set.py ->
+    data/test_set.jsonl, 281 rows / 41 sites, never trained on); near-duplicate guard vs seed /
+    regression / test; 500-char cut in train.py + evaluate.js (= offscreen.js); split in random site
+    order with a per-label val cap; seed.jsonl = acceptance test only. run20_s1: test macro F1 0.735.
+R101 390 operator/social rows from top100bookmakers.com's top 100 (urls_operators_top100.txt) and
+    social casinos (urls_social_casino.txt); 54 unusable captures pruned; Spanish/Vietnamese
+    translated by Claude. run21 (R102): test 0.800 — later shown to be mostly split luck (R105).
+R103 Leak: about.olg.ca trained on while www.olg.ca was a test site -> site_domain() (registrable
+    domain) for test exclusion and the split; WARNING if a domain spans train and val.
+R104 training/data_checks.py (pre-training checks; any failure blocks training, no bypass) +
+    training/tests/test_data_checks.py. run22: test 0.764.
+R105 5 split seeds x with/without R101: 0.776 +- 0.014 vs 0.770 +- 0.014 — single-run gaps of
+    0.03-0.04 are split luck. Checkpoints run17-run21 + splits deleted (~9.6 GB).
+R106 evaluate.js reads CLASSIFIER_MODEL_ID from classifier-worker.js and scores the live Hub model
+    by default (it was hardcoded to run13 while run17 was live); run13 reports renamed.
+R107 Label policy D12 (G8 gambling games + the user's operator indicator, G9 bingo, G3 FAQ, G5 brand
+    name = option C, readings I1-I6) and a full re-audit of all 3,083 rows: rule code at the start of
+    every row's notes; 63 LLM rows relabeled; human conflicts / ambiguous rows set aside. Bug fixed:
+    the rule-code prefix broke train.group_key (every row became its own site; checks still passed)
+    -> URL taken from anywhere in notes + new check site_keys_resolve. Backup data/backup_pre_d12/.
+R108 D13 (user answers): G8 adds solitaire, mahjong, arcade/fish-shooting, claw, rummy/Phom (tile
+    mahjong/solitaire only when presented as casino games); excludes e-commerce discount wheels and
+    utility tools; lottery results = operator; S3 (casino-related, no financial risk = social); G10
+    (sports-prediction sites = operator). New data/reference_ambiguous.jsonl (never trained or tested
+    on; guarded like seed/test). Backup data/backup_pre_d13/.
+R109 D14: N3 keyword exception (boilerplate with gambling keywords = operator); remaining human
+    conflicts resolved by the rules (101 human labels overridden -> labeled_by "llm"); review files
+    emptied and removed. Data: training 2,199 (operator 644 / non 1,447 / social 108), test 279, seed
+    59, reference 45. Backup data/backup_pre_d14/.
+R110 5-split retrain on the D12-D14 data: test macro F1 0.838 +- 0.028 (social 0.763 +- 0.058).
+R111 train.py --full-train (train + val, fixed epochs, last epoch kept). checkpoints/run24_final:
+    test macro F1 0.861 (op 0.834 / non 0.928 / social 0.820), solo P 0.873 R 0.889, regression 2/27.
+    checkpoints/run23 deleted.
+
+R112 (09-29) run24 LIVE and docs reorganized.
+    - The user published run24_final (Neyugn08/awarenet-gambling-classifier-run24, CLASSIFIER_MODEL_ID
+      in extension/classifier-worker.js) and tested it live: ~1-2 s per page; results in
+      improvements.txt 1.8 (correct on reference/search/media/tool pages, Midnite, a Facebook casino-
+      games list; wrong on "make money online" pages, Faker's esports prize money, a Yu-Gi-Oh! event).
+    - 4 of the reported false positives added to regression_realsite_fp.jsonl (27 -> 31 rows,
+      non_gambling, human). Two others are gambling_operator under the CURRENT operator indicator
+      (money + playing games / tournament winning) and wait for a policy decision (improvements 1.8).
+    - Docs condensed and brought current (run24 live everywhere); code comments updated.
+
+R113 (09-29) Thresholds FLAG 0.45 / HIGH 0.55 / MARGIN 0.15 (HIGH was 0.75), user decision from run24's sweep
+    (improvements.txt 1.1). run24 int8, solo (one segment flags the page): test 279 P 0.873 R 0.889
+    F1 0.881 -> P 0.862 R 0.926 F1 0.893 (+4 caught, +2 false flags); seed F1 0.933 -> 0.935;
+    regression (31) 6 flag either way. With MARGIN 0.15 the confidence path effectively starts at
+    0.575. content.js constant + comment; tests/text-decision.test.js: the "below HIGH, no keyword"
+    case moved from 0.55/0.60 to 0.50/0.52 (its premise, not the logic, changed). run23 reports
+    deleted from threshold_eval/out.
 
 NOT IMPLEMENTED (see improvements.txt sections 2-3 and new_feature_plan.txt)
-P9, P11, P14b/c, P20-P23 speed, P26, P99, P139; risk-scoring tiers 1-3 (PR-3..PR-5); run17 deployment.
+P9, P11, P14b/c, P20-P23 speed, P26, P99, P139; risk-scoring tiers 1-3 (PR-3..PR-5); P148 items 2-3.
 Reverted and to be redesigned, not resurrected: PP (general hijack), P92, P95/P100/P104/P107, P116
 text half, P71.
 
 NOT VERIFIED
-Labeled-data checks cover the text classifier at SEGMENT level only (threshold_eval, R86-R92); no
-page-level labeled evaluation. Confirmed live by the user: built-in translator, gambling redirect
-blocking (P58c/P62), overlay hide-not-delete on the film site (P77), the build after the Round 41-42
-reverts (Round 43), canvas-game attribute detection on real Facebook card games (Round 55), the
-run13 classifier (R84), fast reloads (R84b). Everything from P117 on (identity path, iframe identity,
-blank frames, badge relay, panel dismissal) and R85-R91's extension changes were verified on
+Labeled-data checks cover the text classifier at SEGMENT level only (threshold_eval); no page-level
+labeled evaluation. Confirmed live by the user: built-in translator, gambling redirect blocking
+(P58c/P62), overlay hide-not-delete on the film site (P77), the build after the Round 41-42 reverts
+(Round 43), canvas-game attribute detection on real Facebook card games (Round 55), the run13 (R84)
+and run24 (R112) classifiers, fast reloads (R84b). Everything from P117 on (identity path, iframe
+identity, blank frames, badge relay, panel dismissal) and R85-R91's extension changes were verified on
 synthetic pages / the real extension in headless Chromium only. Memory cost of extra blank-frame
 instances, DoubleDown's real layout and fullscreen-iframe badge behavior are unmeasured.

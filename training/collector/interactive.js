@@ -1,12 +1,12 @@
 // Interactive collection: browse normally in a real Chromium window and press Alt+C on any page,
 // tab/popup or iframe to capture its segments/ad/canvas-game signals into
 // training/data/collected_raw.jsonl. The fallback for sites that resist headless automation.
-// Usage: npm run collect:interactive
+// Usage: npm run collect:interactive [-- --channel=chrome]   (--channel=chrome: your installed Google
+// Chrome instead of Playwright's Chromium; try it if a Cloudflare check still loops)
 'use strict';
 
 const { chromium } = require('playwright');
 const {
-  injectExtractionCore,
   capturePage,
   appendJsonlLine,
   migrateProfileIfNeeded,
@@ -24,20 +24,34 @@ const {
 // so it applies no matter which frame/tab triggers the capture.
 const CAPTURE_COOLDOWN_MS = 1500;
 
+// Cloudflare challenges (R97, probed on kitsu.app / novelupdates.com without human input): with the
+// extraction core injected into every frame on every navigation, "Just a moment..." never cleared,
+// in Playwright's Chromium or in real Chrome; without it, real Chrome got past the check, while
+// Playwright's Chromium mostly stayed on it anyway (hence --channel=chrome). Challenge frames and
+// challenged documents are therefore never touched; the page is armed when the real document loads
+// after the challenge passes.
+function isCloudflareChallengeFrame(frame) {
+  const url = frame.url();
+  return /^https?:\/\/challenges\.cloudflare\.com\//.test(url) || url.includes('/cdn-cgi/challenge-platform/');
+}
+
+// Pages whose current main document is a Cloudflare challenge, read from the navigation response's
+// `cf-mitigated: challenge` header (no page script needed). Updated on every main-frame navigation.
+const challengedPages = new WeakSet();
+
 // Arms the hotkey inside ONE frame (Page or Frame): keyboard focus is often inside a game iframe
 // and keydown does not bubble across frames, so top-frame-only arming would never fire there.
 // Called for every frame of every page and re-called on frame navigation to re-arm after the JS
-// realm is replaced.
+// realm is replaced. Only a small keydown listener goes in; the extraction core is injected at
+// capture time by capturePage() (R97: eager injection broke Cloudflare challenges).
 async function wireFrame(frame) {
+  if (isCloudflareChallengeFrame(frame) || challengedPages.has(frame.page())) return;
   try {
-    // Idempotency guard, checked before injecting: framenavigated also fires for same-document
-    // navigations, and re-injecting into a realm that still has the core's consts throws. The flag is
-    // set only after a successful arm; a same-document navigation keeps `window` state, a real
-    // navigation destroys it.
+    // Idempotency guard: framenavigated also fires for same-document navigations, where `window`
+    // state (and the listener) survives; a real navigation destroys it.
     const alreadyArmed = await frame.evaluate(() => window.__collectorFrameArmed === true).catch(() => false);
     if (alreadyArmed) return;
 
-    await injectExtractionCore(frame);
     await frame.evaluate(() => {
       window.__collectorFrameArmed = true;
       window.addEventListener(
@@ -75,6 +89,18 @@ async function wireAllFrames(page) {
 // separate Playwright event needed for the latter; attaching a frame and
 // it loading its first document both funnel through this one event.
 function setupPage(page) {
+  // Fires before the navigation commits (before framenavigated), so a challenged document is known
+  // before wireFrame() would touch it. Cloudflare serves the challenge with `cf-mitigated: challenge`;
+  // the document that loads once it passes has no such header and gets armed as usual.
+  page.on('response', (response) => {
+    try {
+      if (!response.request().isNavigationRequest() || response.frame() !== page.mainFrame()) return;
+      if (response.headers()['cf-mitigated'] === 'challenge') challengedPages.add(page);
+      else challengedPages.delete(page);
+    } catch (err) {
+      // response.frame() throws for service-worker requests — never a main-frame navigation.
+    }
+  });
   page.on('framenavigated', (frame) => {
     wireFrame(frame).catch(() => {});
   });
@@ -83,22 +109,31 @@ function setupPage(page) {
 async function main() {
   migrateProfileIfNeeded();
 
+  // --channel=chrome: an installed Google Chrome (some bot checks distinguish Chromium's build). It
+  // gets its own profile directory: Chrome can upgrade a profile so that Playwright's older Chromium
+  // no longer opens it cleanly, so the two never share one.
+  const channelArg = process.argv.find((a) => a.startsWith('--channel='));
+  const channel = channelArg ? channelArg.slice('--channel='.length) : null;
+  const userDataDir = channel ? `${USER_DATA_DIR}-${channel}` : USER_DATA_DIR;
+
   // --start-maximized + viewport:null make the page fill the OS window. bypassCSP: addScriptTag
   // injects into the page's main world (unlike the extension's isolated world), so a strict
-  // script-src would block it. launchPersistentContext is what makes USER_DATA_DIR persist.
-  const context = await chromium.launchPersistentContext(USER_DATA_DIR, {
+  // script-src would block it at capture time. launchPersistentContext makes the profile persist.
+  const context = await chromium.launchPersistentContext(userDataDir, {
     headless: false,
     // --disable-blink-features=AutomationControlled: a standard flag that suppresses
     // navigator.webdriver. Added because Facebook's login accepted correct credentials + CAPTCHA and
     // then looped back — server-side rejection once automation was detected. A human still does the
     // typing and CAPTCHA.
     args: ['--start-maximized', '--disable-blink-features=AutomationControlled'],
+    // Playwright adds --enable-automation by default: the "controlled by automated test software"
+    // bar and one more automation signal for bot checks (R97).
+    ignoreDefaultArgs: ['--enable-automation'],
     bypassCSP: true,
-    viewport: null
-    // If a login loop persists and real Google Chrome is installed, also try (some bot detection
-    // distinguishes Chromium's build):
-    // channel: 'chrome'
+    viewport: null,
+    ...(channel ? { channel } : {})
   });
+  if (channel) console.log(`[collector] using channel "${channel}", profile ${userDataDir}`);
 
   let captureCount = 0;
   let lastCaptureAt = 0;

@@ -9,11 +9,11 @@ P107 reverts, translate-then-classify stays).
 
 STATUS
   1 Fine-tuned English classifier  — DONE and LIVE (R84): replaced zero-shot in production.
-                                     run17_r90 retrained on the R90 labels (R91): better, not deployed.
+                                     Current model run24_final (R112); open: improvements.txt 1.8.
   2 Temporal risk scoring          — PR-1 + PR-2 (shadow mode) DONE (R87, P142/P143); tiers not built.
   3 Canvas-rendered social casino  — Layer 1 DONE (P109-P120); Layer 2 dropped; Layer 3 deferred.
 Full design/history for Initiative 1: docs/classifier_training_pipeline.txt (training pipeline,
-export, integration) and docs/changes.txt (round-by-round: R73-R83 condensed, R84/R84b current).
+export, integration), label_policy.txt (labeling rules) and changes.txt (rounds).
 
 
 INITIATIVE 1 — Fine-tuned English classifier (DONE — replaced zero-shot)
@@ -21,11 +21,10 @@ INITIATIVE 1 — Fine-tuned English classifier (DONE — replaced zero-shot)
 Why: the zero-shot model couldn't separate gambling from unrelated text on confidence alone (root
 cause TT) and cost one forward pass per label (VV). Replaced with distilbert-base-uncased fine-tuned
 on training/data/*.jsonl, 3-way softmax (gambling_operator/non_gambling/social_casino), ONNX + int8,
-published to the HF Hub (Neyugn08/awarenet-gambling-classifier-first-version) and wired into
-extension/classifier-worker.js. Live model: run13_smooth (~1.5-2 s per page). Since then: written
-label policy + relabel (R90), split fix + retrained run17_r90 (R91, better on held-out rows, not
-deployed), thresholds checked on labeled data and kept (P147). Status, numbers and open items:
-classifier_training_pipeline.txt sections 1 and 9.
+published to the HF Hub and wired into extension/classifier-worker.js (~1-2 s per page). Live
+models: run13_smooth (R84), run17_r90 (commit 14d849b), run24_final (R112: label policy D12-D14,
+frozen site-level test set, pre-training data checks, --full-train; test macro F1 0.861). Status,
+numbers and open items: classifier_training_pipeline.txt sections 1 and 9.
 Environment note: `npm install` in training/collector downloads Chromium; on minimal Linux/WSL run
 `npx playwright install-deps` (needs sudo) or supply libnspr4/libnss3/libasound2 via
 LD_LIBRARY_PATH.

@@ -1,5 +1,5 @@
-// classifier-worker.js — runs the fine-tuned 3-way classifier (checkpoints/run13_smooth, exported
-// to ONNX + int8 quantized; see docs/classifier_training_pipeline.txt) in a dedicated Worker
+// classifier-worker.js — runs the fine-tuned 3-way classifier (ONNX + int8 from the HF Hub, see
+// CLASSIFIER_MODEL_ID and docs/classifier_training_pipeline.txt) in a dedicated Worker
 // spawned by offscreen.js (P108, root cause YY). The forward pass is CPU-bound WASM without
 // SharedArrayBuffer threading (no COOP/COEP), so it blocked whichever thread ran it, and a "popup
 // intermittently doesn't open" report tracked page loads. Scoped to the classifier only:
@@ -12,10 +12,11 @@ import { pipeline, env } from './libs/transformers.web.min.js';
 env.allowLocalModels = false;
 env.backends.onnx.wasm.wasmPaths = new URL('libs/ort-wasm/', self.location.href).href;
 
-// Was Xenova/bart-large-mnli (zero-shot NLI). Now the fine-tuned run13_smooth checkpoint,
-// exported to ONNX + int8 quantized (~67MB) and published to the HF Hub — see
-// training/publish_to_hub.py and docs/classifier_training_pipeline.txt section 6/7.
-const CLASSIFIER_MODEL_ID = 'Neyugn08/awarenet-gambling-classifier-run17';
+// The live model (~67MB int8): run24_final since R112 (before: run17_r90, run13_smooth; originally
+// the zero-shot Xenova/bart-large-mnli). A new model goes to a NEW Hub repo and only this id changes
+// (rollback = one line). training/threshold_eval/evaluate.js reads this constant to score the live
+// model. See training/publish_to_hub.py and docs/classifier_training_pipeline.txt sections 6-8.
+const CLASSIFIER_MODEL_ID = 'Neyugn08/awarenet-gambling-classifier-run24';
 
 // Model-download progress logger; output appears in this worker's console (chrome://extensions
 // > Inspect views, or the DevTools Workers panel).

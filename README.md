@@ -29,7 +29,7 @@ English; console logs stay English).
 - `docs/new_feature_plan.txt` — unbuilt work (risk scoring, canvas layers) and the classifier's status.
 - `docs/classifier_training_pipeline.txt` — the fine-tuned classifier's data/training/export/
   integration design, and its known limitations.
-- `docs/label_policy.txt` — the rules training rows are labeled by (decided 2026-09-27).
+- `docs/label_policy.txt` — the rules training rows are labeled by (decided 2026-09-27, revised 2026-09-29).
 - `docs/testing.md` — automated suites and the manual protocol.
 
 ## Install (load unpacked)
@@ -79,8 +79,8 @@ model checkpoints — which is exactly why it's not inside `extension/`).
 
 ## Known limitations
 
-- Classifier thresholds were checked on labeled text segments and kept, but whole-page flagging
-  has not been measured against labeled pages.
+- The classifier is measured on labeled text segments (a frozen test set of sites it never saw),
+  but whole-page flagging is not: one short money- or game-flavored segment can still flag a page.
 - Ad removal is irreversible for leaf elements; cluster inference (one ad implies its neighbours)
   and overlay hiding are the biggest false-positive risks.
 - Canvas-game detection can flag a casino-titled page that has a game-shaped non-game canvas, and

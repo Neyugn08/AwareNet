@@ -21,6 +21,33 @@ sudo); without sudo, extract the missing `.deb`s and point `LD_LIBRARY_PATH` at 
 | `text-decision.test.js` | real `content.js` + `i18n.js`, stubbed `chrome`, hand-made classifier results (no model) | P141 combined score (a 0.50/0.40/0.10 split flags alone), segment counting for the 2-segment rule, keyword path, missing-neutral fallback (sum, never neutral = 0), clean / borderline / flagged badges (P144) |
 | `collector.test.js` | `training/collector/` scripts against a local HTTP server and headless Chromium | bare-domain URL normalization, one visit's late redirect not cancelling the next visit, 5 s navigation timeout, no script uses an unimported `chromium`/`fs`/`os`/`path`/`readline` (`node --check` cannot see that), `translate.js`'s language detection, secure-context page, user activation, and `translate.js` `main()` end to end in a temp data dir/profile (asserts what holds whether or not models can download: no-translation rows written, no hang, a stalled download reported with exit 1). Does NOT verify an actual translation or run `interactive.js` |
 
+## Training data checks (`training/`, R104)
+
+- `training/data_checks.py` runs **before every `train.py` run and `--dry-run`**, on the exact data
+  and split that run would use. If any check fails, nothing is trained and the terminal lists each
+  failed check and its problems. There is no bypass flag. Standalone:
+  `python3 training/data_checks.py --exclude-synthetic --split-seed 42`.
+- The 15 checks:
+  - schema;
+  - every row with a URL in its notes has a site key (R107);
+  - no text carrying two labels;
+  - evaluation sets present, and the MySydney / LUCKY88 anchors;
+  - no test-set site in training (by registrable domain);
+  - no seed / test / regression / reference text or near-duplicate in training;
+  - evaluation sets disjoint;
+  - test-set integrity (at most 10 rows per site, no duplicates);
+  - train/val: no shared site, no shared text, at least 15 rows and 3 sites per label in val,
+    per-site val cap, split deterministic;
+  - the 500-character cut is the same in `offscreen.js`, `evaluate.js` and training.
+- Warnings are printed but never block: unreviewed evaluation labels, cross-site template
+  near-duplicates between train and val, and seed sites shared with training or test.
+- Unit tests: `python3 -m unittest discover -s training/tests` (no torch needed). A clean
+  synthetic dataset must pass, and each planted problem must fail the right check. The planted
+  problems include this project's real ones: a seed row in training, a test site under another
+  subdomain, a 2-site val class, a changed production cut, a rule-code prefix hiding the site URL,
+  a reference row in training. The tests also confirm that `train.py` trains nothing when a check
+  fails (26 tests).
+
 Notes:
 - They test synthetic pages, not live sites, and are not a labeled-set evaluation.
 - The suites never touch `training/data/*.jsonl` (real collected data).

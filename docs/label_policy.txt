@@ -1,12 +1,11 @@
 LABEL POLICY — how training rows are labeled
 =============================================
 
-The labeling rules for training/data/*.jsonl. Decided by the user 2026-09-27 (decisions D1-D11 below)
-after a review found no written guideline had existed (label_cli.js only showed label names) and
-the labels contradicted each other (history: section 5). All of contributed.jsonl and seed.jsonl
-were relabeled to this policy in R90 (docs/changes.txt). Label new rows by these rules; if a case
-fits none, decide it, then add it here. Related: classifier_training_pipeline.txt (data files,
-schema), improvements.txt 1.1/1.7e (evaluation and the relabel's effect).
+The labeling rules for training/data/*.jsonl, decided by the user (D1-D11 2026-09-27, D12-D14
+2026-09-29; section 3). Every row in training/data follows them and its notes start with the rule
+code it was labeled by (re-audited R107-R109). Label new rows by these rules; if a case fits none,
+decide it with the user, then add it here. Related: classifier_training_pipeline.txt (data files,
+schema), improvements.txt 1.1/1.7/1.8 (evaluation and the relabels' effect).
 
 
 1. LABELS AND UNIT
@@ -17,43 +16,105 @@ non_gambling       everything else, including text that merely sits on a gamblin
 sub_tags (non_gambling only): gambling_news = third-party JOURNALISM about gambling;
   anti_gambling = the segment itself is about gambling harm, prevention or help.
 Unit: one text SEGMENT (a heading+paragraph chunk as extractSegments() makes it), in English. Its own
-content decides, not the site: one site can have rows of all three labels. Non-English rows are
+content decides, not the site and not outside knowledge (D12): one site can have rows of all three
+labels, and a name counts as a gambling brand only by the G5 definition. Non-English rows are
 translated first (D11); the original stays in `notes`.
+Notes: every row's `notes` starts with the rule(s) it was labeled by, e.g. "G8. from https://..."
+(since the D12 audit, 2026-09-29).
+
+OPERATOR INDICATOR (D12, used by G8/G9/S2): the text mentions cash or monetary rewards in connection
+with playing games, betting, wagering, or winning, including cases where in-game currency, chips,
+points, or prizes can be exchanged or redeemed for cash.
+  - Cash = a currency amount or real-money wording ("$50", "£10", "real money", "cash out",
+    "payouts", "withdraw your winnings"). "Prizes" alone is NOT cash (D1).
+  - Virtual items (coins, chips, credits, gems, points, Twists, Gold Coins, Sweeps Coins, spins /
+    free spins) are free with no monetary value by default, unless the SAME sentence gives them
+    monetary value ("Sweeps Coins can be redeemed for cash prizes" -> indicator present; "Earn
+    Sweeps Coins daily" -> not).
 
 
 2. RULES
 --------
 Gambling_operator:
-G1  Real-money gambling products or play: casino, slots, sportsbook/betting markets, lottery tickets
-    and draws, poker, bingo, Tai Xiu/Xoc Dia/"cash-reward" card portals, crash games, bet-settlement
-    rules ("the bet risk amount will be deducted from the client's deposit account").
+G1  Real-money gambling products or play: casino, sportsbook/betting markets, "cash-reward" card
+    portals, bet-settlement rules ("the bet risk amount will be deducted from the client's deposit
+    account"). Segments that offer or invite play of a gambling game follow G8; bingo follows G9.
 G2  Affiliates are operators (D4): "best casinos", reviews, bonus-code and betting-guide sites
     (1bet2bet, casinoexoterikou, whitehost, bestcasino, casinoroom) — same rules as an operator.
-G3  A gambling site's FAQ is gambling content (D3) — except licence/legality questions (non, G5)
-    and money-movement questions without the site's name (non, G4). "Is it safe to bet on Gemwin?",
-    "How do I register an account?" on HitClub, "What is RTP?" on 666casino → gambling_operator.
-G4  Money movement (deposit, withdrawal, payout, cash-out) + the gambling site's name → operator
-    (D5): "Money deposited but not in my game account... provided by HitClub". Without the name
-    → non_gambling: "Withdrawal pending for more than 1 day but still not received?..."
-G5  A short heading/title/alt text that names the gambling site is operator even without game
-    terms or money (D6 answer): "UK88 Lucky Fortune Bag", "NET88 Great Voyage", "RIKVIP's
-    commitments", "Home - canadasbookie.com Welcome Not a Member?". Longer body text is judged by
-    content instead (D8: the csgolotto paragraph names the site but is non_gambling).
+G3  A gambling site's FAQ is gambling_operator only if its content is explicitly about gambling OR it
+    contains a gambling brand name (G5 definition) (D12; replaces D3's "FAQ = gambling content").
+    "Is it safe to bet on Gemwin?" (betting), "What is RTP?" (a gambling term) -> operator;
+    "How do I register an account?" -> non_gambling (N3) whatever site it came from. "How do I
+    register an account on Lucky88" is operator only if Lucky88 is a gambling brand by G5 (the
+    name alone does not show it: "...a betting account on Lucky88" does). Licence/legality
+    questions stay non (N2); money movement follows G4.
+G4  Money movement (deposit, withdrawal, payout, cash-out) + a gambling brand name (G5 definition)
+    → operator (D5, D12). Without one → non_gambling: "Withdrawal pending for more than 1 day but
+    still not received?...". "Money deposited but not in my game account... provided by HitClub"
+    is operator only if the segment shows HitClub is a gambling site (G5).
+G5  A short heading/title/alt text that names a gambling brand is operator even without game terms
+    or money (D6). GAMBLING BRAND NAME (D12, option C) — judged from the segment alone:
+      (a) the name itself contains a gambling word: bet, casino, poker, slot(s), lotto/lottery,
+          jackpot, wager, bookie/bookmaker, sportsbook, gamble/gambling, roulette, blackjack,
+          baccarat ("1xBet", "PokerStars", "canadasbookie.com", "BetVictor", "CasinoRoom"); or
+      (b) the same segment shows the named site offers real-money gambling ("deposit at HitClub
+          and bet on football", "Gemwin's slots pay out in cash").
+    Names without either are NOT gambling brands: "UK88 Lucky Fortune Bag", "NET88 Great Voyage",
+    "RIKVIP's commitments", "Da Ma Cai menu", "SUMMARY OF FAQ ABOUT HITCLUB" -> non_gambling.
+    ("win", "vip", "lucky", number suffixes like 88 are not gambling words; the extension's
+    GAMBLING_BRAND_PATTERN regex is NOT part of this definition for now — user will revise it.)
+    Longer body text is judged by content instead (D8: the csgolotto paragraph names the site but
+    is non_gambling).
 G6  Promotions count only when real money is involved (D6): "Friends get 25€ + 10 FS!", "BET $25, GET
     $250", "Refer a Friend +200K", "Thousands of lucky money envelopes", "My chance at my own
     million" → operator; "Featured Promotions", "WELCOME BONUS offer...", "100 Free Spins to Book of
-    Dead", "WHEEL OF FORTUNE! Spin daily for guaranteed rewards!" → non_gambling. A heading that
-    names a gambling game or the word casino still counts under G1 ("TOP CASINO PROMOTIONS...").
+    Dead" → non_gambling. A heading that names a gambling game or the word casino still counts
+    under G1/G8 ("TOP CASINO PROMOTIONS...").
 G7  A chunk where operator promotion sits next to boilerplate is operator ("Bovada | Online
     Sportsbook, Casino, and Poker We use cookies...").
+G10 Sports predictions (D13): a website with sports predictions as one of its key features counts as a
+    gambling operator ("Ecuabet, the best house for sports predictions and Live Casino games";
+    "Predict 6 games correctly" on a betting site). A sports news site that also gives predictions
+    or tips is not (predictions are not its primary feature): non_gambling. Free-to-play prediction
+    apps with no financial risk stay social_casino (S3, S2: Thrillzz).
+G8  GAMBLING GAMES (D12, D13). Games: roulette, blackjack, poker, baccarat, slots, keno, craps, sic bo /
+    Tai Xiu / Xoc Dia, lottery, crash games, wheel-of-fortune games, scratch cards (only when the
+    segment is about playing or winning them — phone top-up "scratch cards" that are only bought
+    are not games), and since D13 solitaire, mahjong, arcade / fish-shooting games, claw machines,
+    rummy and rummy variants (Phom / Ta La). Tile-matching mahjong and solitaire count only when
+    the site presents them as casino games (not on general game portals such as Poki: N9). Bingo: G9.
+    NOT games under G8 (D13): promotional e-commerce discount wheels and non-wagering utility tools
+    (random name/number pickers, dice rollers) — unless real money or casino-style currency is
+    staked. They are non_gambling (N7 / N9).
+    Lottery results, winning numbers and draw-winner announcements count as offering play (D13):
+    gambling_operator.
+    Scope: segments that OFFER OR INVITE PLAY ("play", "spin", "win a round", "PLAY NOW", a game
+    lobby or game list). Text ABOUT a game (history, rules explainers on reference sites,
+    dictionary, news, harm) stays N7/N9 and the sub_tags; standalone titles follow N1.
+    Label, in this order:
+      1. operator indicator present (section 1) -> gambling_operator;
+      2. else virtual items mentioned -> social_casino, even on a real-money operator's site;
+      3. else (neither cash nor virtual items) -> gambling_operator.
+    "Video Poker Build a hand that matches the paytable to win a round of Game King Video Poker.
+    PLAY NOW" -> operator (3); "Spin to win 1M coins on Golden Phoenix slots" -> social (2); "Play
+    blackjack for real money" -> operator (1).
+G9  BINGO (D12): as G8 but step 3 gives non_gambling: bingo with the operator indicator -> operator
+    ("Instant-cash bingo! Play along & win!"); with virtual items -> social_casino (Bingo Blitz
+    "Earn free credits..."); with neither -> non_gambling.
 
 Social_casino:
-S1  Free-coin/chip casino games and their promotions: Slotomania, House of Fun, DoubleDown, Big
-    Fish, BetRivers.NET Casino4Fun, "+20% CHIPS, RIGHT HERE", "Get a FREE $2 Welcome Coin Pack".
+S1  Casino games played with virtual items and no operator indicator (G8 step 2, G9) and their
+    promotions: Slotomania, House of Fun, DoubleDown, Big Fish, BetRivers.NET Casino4Fun, "+20%
+    CHIPS, RIGHT HERE", "Get a FREE $2 Welcome Coin Pack" (the $2 is the pack's price tag, not a
+    reward: no indicator).
+S3  Games that relate to casino and pose no financial risk are social casino games (D13): "Royal
+    Flush Social scratches my poker itch without the risk of an actual poker night gone wrong
+    financially." This is the principle behind G8 step 2 and readings I1/I2.
 S2  Sweepstakes casinos (D1): social_casino by default — including "redeem for prizes", "Instant
     Redemptions", Sweeps Coins offers, and the sweepstakes site's own name. Gambling_operator only
-    when the segment makes cash explicit: "win real cash rewards", "they are your key to winning
-    real cash prizes!", "cashing out feels quick", "earn money off parlays", "easy payouts".
+    when the operator indicator is present: "win real cash rewards", "they are your key to winning
+    real cash prizes!", "Sweeps Coins can be redeemed for cash prizes", "cashing out feels quick",
+    "earn money off parlays", "easy payouts".
 
 Non_gambling:
 N1  Standalone game/slot titles that can't be read as gambling on their own (D2, D7): "Big Bass Double
@@ -65,7 +126,13 @@ N2  Licence and legality text, with or without the site's name (D5): "PAGCOR & F
 N3  Site mechanics: cookies/consent, privacy, terms, copyright/age lines, login/password/OTP/
     registration UI, app-install steps, customer support, interface/security descriptions, error and
     bot-check pages, bare league/match names and sports menus. Boilerplate stays non_gambling even
-    when it carries the brand ("© 2026 Copyright: betcapri.com", "FOLLOW US. © ... ZO.WIN").
+    when it carries a gambling brand ("© 2026 Copyright: betcapri.com", "FOLLOW US. © ... ZO.WIN"),
+    but it is gambling_operator when the text mentions gambling keywords such as bet, bets, bettors,
+    betting, wager, gambling, casino, poker, slots, jackpot, lottery, sportsbook, bookmaker, odds (D14):
+    "To bring maximum convenience to bettors, we have developed the HAYWIN app...", "You have been
+    logged out of your sportsbook account". A keyword that is only part of a brand or domain
+    (betcapri.com, Colossus Bets, csgo-casino.com), a negated one ("contains no real-money
+    gambling"), and responsible-gambling / help wording (N4, N11) do not count.
 N4  Responsible-gambling lines on gambling sites ("18+ Play responsibly...", "Gambling can be
     addictive. Play responsibly.", RG tools such as a session timer) — no sub_tag.
 N5  CS2/CS:GO skin sites: gambling only when the segment mentions real money — cash-out, deposits,
@@ -76,12 +143,23 @@ N6  Cash fantasy sports: gambling only with an earning/cash line (D9: "What They
 N7  Figurative or incidental gambling words: "We Hit The Flavor Jackpot...", "a bit of a lottery".
 N8  Pages captured by accident are labeled by content (porn-comic site on a csgo domain, domain-sale
     pages, a real-estate firm named BGO).
+N9  Media and reference text that merely contains gambling words or game-like wording (from the
+    user's live report, 2026-09-27): anime/film/TV titles ("JoJo no Kimyou na Bouken...", "Casino
+    Royale: 20th Anniversary | Official Trailer"), dictionary/pronunciation/search-result pages
+    ("Casino | Definition in the Cambridge English Dictionary", "casino - Google Search"), and
+    non-casino games or tools ("Roll A Dice - Online Dice Roller", "5 Roll - The Classic Five Dice
+    Game"). Wheel-of-fortune games are gambling games (G8, D12); a dice tool stays here unless it
+    offers casino-style play with currency or betting (G8).
+N0  No gambling content at all (the non_gambling default, "everything else"): general news, product
+    copy, company pages, UI text with no gambling wording (code added in the D12 audit).
+N10 gambling_news: third-party journalism about gambling (sub_tag, section 1).
+N11 anti_gambling: text about gambling harm, prevention or help (sub_tag, section 1).
 Excluded: regulator copy that promotes licensed gambling (D10: igamingontario.ca "Make the safer
 choice and play on sites offered by... approved Operators") — not used for training.
 
 
-3. DECISIONS (user, 2026-09-27) AND THE CLARIFICATIONS ASKED BEFORE RELABELING
-------------------------------------------------------------------------------
+3. DECISIONS (user, 2026-09-27 and 2026-09-29) AND THE CLARIFICATIONS ASKED
+---------------------------------------------------------------------------
 D1  Sweepstakes alone are not gambling; sweepstakes + cash-redeemable are. Clarified: cash must be
     explicit ("prizes" is not enough); otherwise social_casino.
 D2  Standalone titles not inferable as gambling are not gambling. Also: the "short text scores
@@ -98,39 +176,63 @@ Applied beyond the literal wording (from the rules above; the user may overrule)
 with a brand stays non; N4 RG lines on operator sites; N5 generalizes D8 to all skin-site text;
 "payouts"/"cash out"/"pay out" count as cash under S2; legality FAQs count as licence (N2); G5 is
 limited to short heading-like text.
+D12 (user, 2026-09-29) Games and brand names, "strictly judged by content, not outside knowledge":
+    - G8 gambling-game rule and its operator indicator (section 1), in the user's words: "The text
+      mentions cash or monetary rewards in connection with playing games, betting, wagering, or
+      winning, including cases where in-game currency, chips, points, or prizes can be exchanged or
+      redeemed for cash." Cash = currency amount or real-money wording; "prizes" alone is not.
+      Virtual items are free unless the same sentence says otherwise; spins count as virtual items.
+    - G8 applies only to segments that offer or invite play; text about games stays N7/N9;
+      titles N1 (both kept). Game list as in G8; bingo removed (G9: neither -> non); scratch cards
+      only when played/won (phone top-up cards are common). Wheel of fortune is a gambling game.
+    - G3: FAQ is operator only if explicitly about gambling or naming a gambling brand.
+    - G5 brand name = option C (name contains a gambling word, or the segment shows the site
+      gambles). The extension's redirect regex is not used for now (user will revise it).
+    - Readings applied in the D12 audit (from the user's words; the user may overrule):
+      I1 "free", "free-play", "for fun", "no real money", "play money" count as virtual-item signals
+         (the user listed "free" among them).
+      I2 Negated cash ("coins have no cash value", "you cannot cash out") is NOT the indicator.
+      I3 "Spins" are a virtual item as a thing given ("10 free spins", "free spins feature"), not the
+         verb ("spin the reels", "with every spin").
+      I4 "Social casino" / "sweepstakes" wording in the segment counts as the free-play signal (S2's
+         default), so S2 and G8 agree on sweepstakes game lists.
+      I5 "Deposit" wording counts as real-money wording; a bare percentage bonus ("100% Bonus") does not
+         (such rows went to reference_ambiguous.jsonl).
+      I6 Game titles and image alt text naming a listed game stay gambling (N1), decided by G8.
+    - Audit: every row's notes start with its rule code(s).
+D13 (user, 2026-09-29) Answers to the D12 audit's open questions:
+    1. Social-casino brands whose name has a gambling word (Jackpot Party Casino, Big Fish Casino,
+       myVEGAS Slots, Zynga Poker, Jackpota, ...): not used for training or testing -> moved to
+       training/data/reference_ambiguous.jsonl. After training it may be scored as a REFERENCE only,
+       never as a measure of model performance. Other ambiguous rows like the social-casino
+       testimonials ("...casino vibes, zero financial risk") go there too.
+    2. Lottery results / draw-winner announcements -> gambling_operator (G8).
+    3. G8 excludes promotional e-commerce discount wheels and non-wagering utility tools unless real
+       money or casino-style currency is staked.
+    4. Solitaire, mahjong, arcade, claw, rummy are casino games from now on (G8 list).
+    5. New S3: casino-related games with no financial risk are social casino games.
+    6. New G10: sports-prediction sites (predictions as a key feature) are operators; sports news
+       sites that also predict are not.
+    7. Tile-matching mahjong / solitaire count only when the site presents them as casino games
+       (not on general game portals such as Poki).
+D14 (user, 2026-09-29) N3 keyword exception (boilerplate with gambling keywords = operator); Big Fish
+    Casino's brand rows and the remaining unresolvable rows -> reference_ambiguous.jsonl; every
+    remaining human-labeled row that contradicts the rules is relabeled by the rules and marked
+    labeled_by "llm" (notes: "D14: human label ... overridden by the rules").
+OPEN (from the run24 live test, improvements.txt 1.8): does prize money from skill games / esports
+    ("Make money online by playing games", "Largest Prize from a Single Tournament ... $338,000")
+    meet the operator indicator? Literally yes; the user has not decided. Also: a film/search result
+    heading with "casino" ("Results on the web Royal casino") is operator under G1's heading rule.
 
 
-4. WHAT R90 CHANGED (details: docs/changes.txt R90; every changed row's `notes` says which rule)
----------------------------------------------------------------------------------------------
-contributed.jsonl 1,244 -> 1,243 rows (C10 row deleted); seed.jsonl 60 rows.
-257 labels changed (256 contributed + 1 seed), 21 rows translated. By rule: N1/D2 79, S2/D1 56,
-G5-G6/D6 34, G3/D3 23, G4-N2/D5 19, N3-N4 19, G2/D4 12, N5/D8 11, duplicates 2, other 2.
-Transitions: operator->non 75, operator->social 56, social->non 53, non->operator 44,
-gambling_news->operator 21, gambling_news tag removed 7, tag added 1 (a prediction-market story).
-Now: contributed gambling_operator 578 (was 643), non_gambling 483 (421), social_casino 182 (180);
-gambling_news 7 (34, all journalism now), anti_gambling 31. seed: 19 / 20 / 21 (the casinoroom
-"Sign-up Offer 250,000 Gold Coins" row became social_casino under D1).
-Backups (pre-R90): ~/.risk-ext-collector/backups/{contributed,seed,translated}.20260927-161631.jsonl.
-translated.jsonl was updated for the 21 translated rows so label_cli.js does not offer them again.
-Every contributed row R90 relabeled or translated is reviewed:false (274, 68 of them previously
-reviewed:true) — they need a human pass; contributed.jsonl: 439 reviewed / 804 not. seed.jsonl was
-then fully reviewed by the user (all 60 reviewed:true, 2026-09-27).
-
-
-5. HISTORY: THE CONTRADICTIONS THIS POLICY RESOLVED (review of 2026-09-27)
---------------------------------------------------------------------------
-Before R90 the labels followed unwritten rules (segment content decides; site mechanics are
-non_gambling; anti_gambling needs an explicit gambling reference), and split in these places:
-C1  Sweepstakes casinos labeled by the site's self-description (~100 operator vs ~64 social).  -> D1
-C2  Bare game titles: non_gambling when human-labeled, gambling when LLM-labeled.  -> D2
-C3  gambling_news used for operator/affiliate FAQ and image alt text (27 of 34 rows) by the human
-    pass, for journalism by the LLM pass; these were most of the evaluator's false positives.  -> D3
-C4  Affiliates split: 1bet2bet all non_gambling, whitehost/bestcasino all operator.  -> D4
-C5  Operator-site support/deposit/licence text on both sides.  -> D5
-C6  Promotion headings without a game term on both sides.  -> D6
-C7  "ROLLING IN MORE GOLD" social vs "Rolling in More Gold" non; "Big Bass (Vegas) Double Down
-    Deluxe" non vs operator.  -> D2/D7
-C8  Skin-site explainers on both sides.  -> D8
-C9  fantasypower11 "skill game" copy non vs seed row operator.  -> D9
-C10 Regulator copy promoting licensed play fit no class.  -> D10
-C11 Untranslated rows (German, Swedish, Italian, Indonesian, Estonian, Portuguese) marked "en".  -> D11
+4. HISTORY (details: changes.txt R89-R90, R107-R109; backups in training/data/backup_pre_d12/13/14/)
+---------------------------------------------------------------------------------------------------
+- Before R90 the labels followed unwritten rules and contradicted each other in 11 places (C1-C11:
+  sweepstakes by self-description, bare game titles, gambling_news on operator FAQs, affiliates,
+  operator support/licence text, promotion headings, skin sites, fantasy sports, regulator copy,
+  untranslated rows). The user decided them (D1-D11) and R90 relabeled 257 of 1,304 rows.
+- D12-D14 (R107-R109) re-audited all 3,083 rows: rule code at the start of every row's notes; 63 LLM
+  rows relabeled; 16 lottery results, 16 wheel tools, 7 coin games, 2 prediction-site rows settled by
+  D13; 101 human labels overridden by the rules (D14); 45 unresolvable rows (social-casino brands with
+  a gambling word, testimonials, one-offs) moved to reference_ambiguous.jsonl. The test set changed
+  (281 -> 279 rows), so scores before R107 are not comparable with later ones.

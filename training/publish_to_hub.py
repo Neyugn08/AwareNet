@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Publishes an export_onnx.py output dir to the Hugging Face Hub, where classifier-worker.js's
-CLASSIFIER_MODEL_ID loads it at runtime. Defaults: checkpoints/run13_smooth_onnx ->
-Neyugn08/awarenet-gambling-classifier-first-version (the production model). Publish a new model to
-a NEW repo id and then change CLASSIFIER_MODEL_ID: rollback stays a one-line change, and the
+CLASSIFIER_MODEL_ID loads it at runtime. The defaults re-publish the FIRST live model
+(checkpoints/run13_smooth_onnx -> ...-first-version); always pass --local-dir and a NEW --repo-id
+for a new model (run24_final went to ...-run24, R112), then change CLASSIFIER_MODEL_ID: rollback stays a one-line change, and the
 browser's cached copy of the old model cannot be served for the new one. See
 docs/classifier_training_pipeline.txt sections 6-8.
 
@@ -11,8 +11,7 @@ Requires you to be logged in with YOUR HF account first (this script does not ca
 or set the HF_TOKEN env var to a write-scoped token.
 
 Usage:
-  training/.venv/bin/python training/publish_to_hub.py
-  training/.venv/bin/python training/publish_to_hub.py --local-dir training/checkpoints/run17_r90_onnx --repo-id <you>/<new-repo>
+  training/.venv/bin/python training/publish_to_hub.py --local-dir training/checkpoints/<run>_onnx --repo-id <you>/<new-repo>
 """
 import argparse
 import sys

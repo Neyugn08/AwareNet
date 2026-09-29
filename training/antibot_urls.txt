@@ -252,3 +252,45 @@ https://www.wildsultan.com/
 https://www.yakocasino.com/
 https://www.yeticasino.com/
 https://www.youwin.com/
+
+# R94 (2026-09-27) short-text hard-negative collection (urls_short_text.txt): blocked for the
+# headless collector (bot check, 403, CAPTCHA). Retry with interactive.js — the dictionary and
+# search-page category depends on these.
+https://kitsu.app/anime
+https://www.novelupdates.com/series-ranking/
+https://www.imdb.com/chart/top/
+https://www.imdb.com/chart/toptv/
+https://mydramalist.com/shows/top
+https://www.imdb.com/find/?q=jackpot
+https://www.imdb.com/find/?q=gambler
+https://boardgamegeek.com/browse/boardgame
+https://www.merriam-webster.com/dictionary/jackpot
+https://www.merriam-webster.com/dictionary/roulette
+https://www.merriam-webster.com/dictionary/gamble
+https://dictionary.cambridge.org/dictionary/english/wager
+https://dictionary.cambridge.org/dictionary/english/lottery
+https://www.collinsdictionary.com/dictionary/english/blackjack
+https://www.google.com/search?q=roulette+meaning
+https://www.google.com/search?q=poker+rules
+https://html.duckduckgo.com/html/?q=blackjack+history
+
+# R101 (2026-09-28) top100bookmakers.com operators (urls_operators_top100.txt): Cloudflare / security
+# check pages for the headless collector. Retry with interactive.js. Geo-blocked sites (not available
+# from Vietnam: Paddy Power, Sky Bet, Coral, Betfred, BetCity, 711, ZEturf, SuperSportBet, DraftKings,
+# FanDuel, sweepstakes casinos McLuck / Mega Bonanza / PlayFame) are NOT listed: a browser won't help.
+https://www.betfair.com/
+https://pm.by/ru/
+https://www.betbox1.zone/
+https://afun.mx/
+https://www.comeon.com/
+https://epicbet.com/
+https://mystake.bet/
+https://smarkets.com/
+https://rainbet.com/
+http://inbet.com/
+https://alphawin.bg/
+http://vincitu.it/
+http://mrbit.ro/
+https://betzillo8.com/
+http://casinoatlanticcity.com/
+https://www.meridianbet.com/

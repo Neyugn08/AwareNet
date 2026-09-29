@@ -3,138 +3,152 @@ CLASSIFIER TRAINING PIPELINE — training/train.py and friends
 
 Initiative 1 (new_feature_plan.txt): a fine-tuned, 1-pass, English-only 3-way softmax classifier
 replaced zero-shot bart-large-mnli. This doc is the design and how-to; decisions and numbers are in
-improvements.txt 1.1 and 1.7a-1.7f, the round history in changes.txt. Softmax is correct for a
-fine-tuned head; the multi_label:false revert (root cause B) was about zero-shot entailment logits.
+improvements.txt 1.1 / 1.7 / 1.8, labeling rules in label_policy.txt, rounds in changes.txt. Softmax
+is correct for a fine-tuned head; the multi_label:false revert (root cause B) was about zero-shot
+entailment logits.
 
 
-1. STATUS (2026-09-27)
+1. STATUS (2026-09-29)
 ----------------------
-Production: checkpoints/run13_smooth (ONNX/int8, Hub repo Neyugn08/awarenet-gambling-classifier-
-first-version), live since R84; ~1.5-2 s per page even with ~20 segments. Trained on PRE-R90 labels.
-  config: distilbert-base-uncased, 8 epochs, lr 1e-5, label smoothing 0.1, batch 16, warmup 0.1,
-  weight decay 0.01, no synthetic data. Own val f1_macro 0.689; fp32 seed 52/60 (int8 49/60, old
-  seed labels).
-Candidate (R91, NOT deployed): checkpoints/run17_r90 (+ _onnx) — same config on the R90-relabeled
-  data with the P146 split. On 255 rows held out from both models: fp32 f1_macro 0.687 -> 0.808;
-  int8 + thresholds solo P 0.867 -> 0.918, R 0.750 -> 0.788. Seed 57/60 fp32, 56/60 int8, both TT
-  anchors PASS. Full table and caveats: improvements.txt 1.7f. To ship: section 8.
-Thresholds 0.45/0.75/0.15 are kept for both after a labeled-data sweep (P147, improvements.txt 1.1).
-
+LIVE (R112): run24_final — Hub repo Neyugn08/awarenet-gambling-classifier-run24, set by
+  CLASSIFIER_MODEL_ID in extension/classifier-worker.js; local copy checkpoints/run24_final (+ _onnx).
+  Trained with --full-train on all 2,199 rows (D12-D14 labels, no synthetic): distilbert-base-uncased,
+  8 epochs, lr 1e-5, label smoothing 0.1, batch 16, warmup 0.1, weight decay 0.01, seed 1.
+  Test (279 rows) 3-label macro F1 0.861 (op 0.834 / non 0.928 / social 0.820), acc 0.889; binary
+  solo P 0.873 R 0.889; regression 2/27 of the original rows; seed 55/59, both anchors PASS. The
+  config's 5-split estimate is 0.838 +- 0.028 (R110). ~1-2 s per page live (user). Live test: 1.8.
+Rollback: run17 (Hub ...-run17, live 14d849b-R112, no local copy) or run13_smooth (Hub
+  ...-first-version, local checkpoints/run13_smooth + _onnx). checkpoints/run22 (+ _onnx) is a
+  superseded candidate (pre-D12 labels).
+Thresholds FLAG 0.45 / HIGH 0.55 / MARGIN 0.15 since R113 (P149: run24's test-set sweep; HIGH was
+  0.75, P147). Segment level only.
+Every train.py run and --dry-run first passes training/data_checks.py (testing.md).
 Environment: the user's RTX 5060 Laptop GPU (8GB). training/.venv (gitignored), plain
-`pip install torch` + requirements-train.txt. Installing optimum[onnxruntime] for export downgraded
-transformers 5.17.0 -> 4.57.6 / huggingface_hub -> 0.36.2 (pip resolver); train.py works under both.
+`pip install torch` + requirements-train.txt (optimum downgraded transformers 5.17.0 -> 4.57.6;
+train.py works under both).
 
 
-2. DATA
--------
-Labeling rules: docs/label_policy.txt (decided 2026-09-27; every row relabeled to them in R90).
-contributed.jsonl   1,243 real captures, 177 hosts (label_cli.js): gambling_operator 578,
-                    non_gambling 483 (gambling_news 7, anti_gambling 31), social_casino 182.
-                    R90-touched rows are reviewed:false pending a human pass (804 of 1,243 unreviewed).
-public_corpus_agnews.jsonl        400 AG News rows (100/category), filtered by
-                    gambling_keyword_filter.py (over-filters on purpose). non_gambling.
-hard_negative_promotional.jsonl   100 non_gambling: 75 Amazon product copy (root cause D) + 25
-                    hand-written figurative-gambling-word rows (not keyword-filtered on purpose).
-hard_negative_chunk_dilution.jsonl  31 hand-written neutral chunks with one gambling-sounding word
-                    (root cause ZZ).
-synthetic_social_casino.jsonl     86 hand-written social_casino rows. NOT used by run13/run17
-                    (with label smoothing it made results worse); skip with --exclude-synthetic.
-seed.jsonl          60 rows (operator 19 / non 20 / social 21), NEVER trained on: the acceptance
-                    test (section 5), figurative-word hard negatives, 4 gambling_news + 4
-                    anti_gambling rows, per-class game-type diversity. All 60 human-reviewed
-                    (reviewed:true, 2026-09-27).
-run13_val_split.json  frozen membership of run13's 456-row val split (relabeling changes the split,
-                    so it cannot be recomputed); used by threshold_eval/dump_val.py.
-train.py globs public_corpus_*, hard_negative_*, synthetic_* automatically. Combined + deduped:
-1,766 rows without synthetic, 1,852 with.
-Schema: {"text","label","sub_tags":[],"lang":"en","source","labeled_by":"human|llm","reviewed",
-"date_added","notes"}; train.py reads only text and label (and sub_tags for the split).
-Excluded on purpose: page.adSignals[].sequence (P122) — ad text never reaches the classifier.
+2. DATA (training/data/, gitignored)
+------------------------------------
+Every row: {"text","label","sub_tags":[],"lang":"en","source","labeled_by":"human|llm","reviewed",
+"date_added","notes"}; notes start with the label_policy rule code ("G8. from https://..."); train.py
+reads text, label, sub_tags and the source URL in notes (site grouping).
+  file                                rows  operator  non  social  notes
+  contributed.jsonl                   1600    758     685   157    real captures (label_cli.js, R101
+                                                                    collector batch); 38 tagged rows
+  public_corpus_agnews.jsonl           400      0     400     0    AG News behind the keyword filter
+  hard_negative_promotional.jsonl      100      0     100     0    Amazon copy (D) + figurative words
+  hard_negative_chunk_dilution.jsonl    31      0      31     0    one gambling-ish word (ZZ)
+  hard_negative_short_titles.jsonl     465      0     465     0    media titles, tools, reference and
+                                                                    search pages (P148 fix 1)
+  synthetic_social_casino.jsonl         77      0      11    66    hand-written; skipped with
+                                                                    --exclude-synthetic (every model
+                                                                    since run13)
+  -- never trained on --
+  seed.jsonl                            59     19      20    20    acceptance test (section 5)
+  test_set.jsonl                       279     81     171    27    frozen site-level TEST set (R100;
+                                                                    build_test_set.py); train.py drops
+                                                                    every row of its sites
+  regression_realsite_fp.jsonl          31      0      31     0    user-reported real-site false
+                                                                    positives (R93, R112)
+  reference_ambiguous.jsonl             45      1       1    43    rows no rule settles (D13/D14);
+                                                                    scored for reference only
+  run13_val_split.json   run13's frozen val membership (threshold_eval/dump_val.py only).
+Training after guards (no synthetic): 2,199 rows — operator 644 / non 1,447 / social 108.
+Most labels are LLM-written; 101 human labels were overridden by the rules in R109. Backups of each
+relabel step: data/backup_pre_d12/, _d13/, _d14/. collected_raw.jsonl + translated.jsonl hold the
+raw captures (label_cli.js reads them). Excluded on purpose: page.adSignals text (P122).
 
 
 3. PREPROCESSING AND SPLIT (train.py)
 -------------------------------------
-- Load, drop rows without text or a known label, dedupe by exact text (a conflicting-label duplicate
-  prints a warning; 0 in the current data).
-- Split by SITE (group_key: hostname from notes; rows without one are singleton groups), because a
-  site's rows are near-paraphrases (P124). Greedy, not exact: groups shuffled, largest first; a group
-  goes to val if it fills more of the strata's remaining val gaps than it overshoots, both relative
-  to each stratum's target. Strata = label, or label/sub_tag for tagged rows (split_stratum, P146).
-  Before R91 the split balanced labels only and summed each label's whole remaining target as the
-  "fill": run13's val got 54 of 65 tagged rows, and on R90 data social_casino split 79 / 103. Now
-  (R90 data, no synthetic): anti_gambling 24 train / 7 val, gambling_news 5 / 2, social 141 / 41,
-  every class ~20% val, 0 shared sites, stable across seeds.
-- MAX_GROUP_VAL_SHARE 0.10: a group over 10% of the val target goes to train (prints a warning).
-  Added after babacasino.com (121 rows, later cut to 25) was 23% of val and made results
-  irreproducible (P130).
+- Load; drop rows without text or a known label; dedupe by exact text (conflicting labels warn).
+- Leakage guards: drop every row of a test-set site, matched by registrable domain (site_domain:
+  about.olg.ca = www.olg.ca, R103); drop rows with token Jaccard >= 0.8 to any seed / regression /
+  test / reference row (EVAL_SET_PATHS).
+- group_key = the first URL's hostname in notes (rows without one are singleton groups); grouping
+  by registrable domain. Split by SITE (P124; a site's rows are near-paraphrases): greedy, groups in
+  random order, a group goes to val if it fills more of the strata's remaining val gaps than it
+  overshoots (relative to each stratum's target). Strata = label or label/sub_tag (P146). Per-label
+  val cap: a group with more than max(10, 10% of a label's val target) rows of that label goes to
+  train (P130, R100). --split-seed fixes the split while --seed varies. --full-train skips the split
+  (R111).
 - Class weights: balanced formula in a custom compute_loss (WeightedTrainer), not resampling (P125).
-- Tokenizer max_length 256 (~ production's 500-character cap); placeholder.
+- Texts cut to 500 characters (PRODUCTION_CHAR_CAP = offscreen.js) before tokenizing, in training
+  and the acceptance test; max_length 256 then never binds.
 
 
 4. MODEL AND TRAINING CONFIG
 ----------------------------
-- distilbert-base-uncased, AutoModelForSequenceClassification, 3 labels. LABELS order
-  [gambling_operator, non_gambling, social_casino] is saved as id2label; the extension reads labels
-  from the model config, never a second hardcoded list.
-- CLI defaults (4 epochs, lr 2e-5, no smoothing) do NOT reproduce run13/run17 — use the section 8
-  command. warmup_ratio is converted to warmup_steps by hand (transformers 5.17 has no warmup_ratio);
-  label smoothing is threaded into compute_loss by hand (the override bypasses Trainer's
-  LabelSmoother). load_best_model_at_end on f1_macro, save_total_limit=1 (else ~3.3GB per run).
-- Tried and rejected (R81-R83): bert-base-uncased (worse: data, not capacity, is the limit), cosine
-  schedule, batch 32, smoothing + synthetic together.
-- GPU runs vary slightly even with a fixed seed (cuDNN); exact reproduction is not expected.
+- distilbert-base-uncased, AutoModelForSequenceClassification, 3 labels; LABELS order
+  [gambling_operator, non_gambling, social_casino] saved as id2label (the extension reads labels from
+  the model config).
+- CLI defaults (4 epochs, lr 2e-5, no smoothing) are NOT the production config — use section 8.
+  warmup_ratio -> warmup_steps by hand (transformers 5.17 has no warmup_ratio); label smoothing
+  threaded into compute_loss by hand (the override bypasses Trainer's LabelSmoother). With a split:
+  load_best_model_at_end on val f1_macro, save_total_limit=1 (else ~3.3GB/run). With --full-train:
+  no eval, fixed epochs, last epoch kept.
+- Comparing settings: average over 5 split seeds (the split alone moves one run ~0.03-0.04, R105);
+  the final model is then trained with --full-train. GPU runs vary slightly even with a fixed seed.
+- Tried and rejected: bert-base-uncased, cosine schedule, batch 32/8, lr 2e-5/5e-6, 12 epochs,
+  smoothing 0.05/0.2, smoothing + synthetic.
 
 
 5. ACCEPTANCE TEST (run_acceptance_test)
 ----------------------------------------
-Runs on all of seed.jsonl after training; prints every row, a per-label breakdown (P128, P131), and
-the two TT anchors, found by a stable substring in `notes`: MySydney must be non_gambling, LUCKY88
-must be gambling_operator. A FAIL on either anchor blocks cutover. --dry-run only checks the anchors
-exist; --eval-only re-runs the test on a saved checkpoint.
+seed.jsonl is a fixed sanity check (R100): it never chooses a model; performance comes from
+test_set.jsonl. Runs after training; prints every row, a per-label breakdown and the two TT anchors
+(found by a substring in notes): MySydney must be non_gambling, LUCKY88 gambling_operator. --dry-run
+only checks the anchors exist; --eval-only re-runs the test on a saved checkpoint.
 
 
 6. EXPORT (training/export_onnx.py)
 -----------------------------------
 optimum ONNX export + int8 dynamic quantization -> config.json, tokenizer files, onnx/model.onnx
 (fp32, 268MB, unused at runtime) and onnx/model_quantized.onnx (67MB, what the extension loads).
-The ONNX conversion is lossless; int8 cost run13 ~5 seed points (52 -> 49/60) and run17 1 (57 -> 56).
+ONNX is lossless; int8 cost run13 ~5 seed points, run17 1.
 
 
 7. INTEGRATION (extension/classifier-worker.js)
 -----------------------------------------------
 pipeline('text-classification', CLASSIFIER_MODEL_ID, {dtype:'q8'}); each call passes CLASSIFY_OPTIONS
-= {top_k: null} for the full softmax (pipeline() ignores top_k given at load time — the R88 fix,
-P140). toZeroShotShape() turns [{label,score}] into {sequence, labels, scores}. content.js judges each
-segment on 1 - P(non_gambling) (P141) with FLAG 0.45 / HIGH 0.75 / MARGIN 0.15 (P147) plus the
-GAMBLING_KEYWORDS path (P8). The model is fetched from the Hub and kept in the browser's Cache
-Storage.
+= {top_k: null} for the full softmax (P140). toZeroShotShape() turns [{label,score}] into {sequence,
+labels, scores}. content.js judges each segment on 1 - P(non_gambling) (P141) with FLAG 0.45 / HIGH
+0.55 / MARGIN 0.15 (P149) plus the GAMBLING_KEYWORDS path (P8). The model is fetched from the Hub and
+kept in the browser's Cache Storage.
 
 
-8. HOW TO RUN
--------------
-  cd training
-  python3 train.py --dry-run --exclude-synthetic      # data + split checks, no ML deps
+8. HOW TO RUN (from training/)
+------------------------------
+  python3 train.py --dry-run --exclude-synthetic        # data checks + split, no ML deps
+  python3 data_checks.py --exclude-synthetic --split-seed 42
+  python3 -m unittest discover -s tests                 # data-check unit tests
+  # compare settings: one run per split seed (42 7 123 2026 1), same --seed
   .venv/bin/python train.py --exclude-synthetic --epochs 8 --lr 1e-5 --label-smoothing 0.1 \
-      --output-dir checkpoints/<run>                   # ~100 s on the RTX 5060
+      --seed 1 --split-seed <s> --output-dir checkpoints/<run>_s<s>      # ~2 min each
+  # final model
+  .venv/bin/python train.py --full-train --exclude-synthetic --epochs 8 --lr 1e-5 \
+      --label-smoothing 0.1 --seed 1 --output-dir checkpoints/<run>
   .venv/bin/python export_onnx.py --checkpoint checkpoints/<run> --output-dir checkpoints/<run>_onnx
-  node threshold_eval/evaluate.js --model-dir checkpoints/<run>_onnx [--val-file <jsonl>]
-Ship (user's HF login; use a NEW repo id so rollback is one line and the old cached model can't be
-served):
+  cd .. && node training/threshold_eval/evaluate.js --model-dir training/checkpoints/<run>_onnx \
+      --val-file training/data/test_set.jsonl                           # also regression / reference
+Ship (user's HF login; a NEW repo id so rollback is one line and a cached old model is never served):
   .venv/bin/hf auth login
   .venv/bin/python publish_to_hub.py --local-dir checkpoints/<run>_onnx --repo-id <you>/<new-repo>
-  then set CLASSIFIER_MODEL_ID in extension/classifier-worker.js and reload the extension.
-Threshold evaluator details: training/threshold_eval/README.md.
+  then set CLASSIFIER_MODEL_ID in extension/classifier-worker.js and reload the extension;
+  `node training/threshold_eval/evaluate.js --val-file training/data/test_set.jsonl` then scores the
+  live model and should reproduce the local numbers.
+Report 3-label metrics first (accuracy, macro F1, per-class P/R/F1), then the binary "flags a page"
+numbers: an operator <-> social swap is a real error (the badge shows the label).
 
 
 9. KNOWN LIMITATIONS
 --------------------
-- Thresholds are checked at SEGMENT level only (P147); page-level flagging (2-segment agreement,
-  pooling, Chrome translation) is unmeasured.
-- Train/serve translation skew (R70): most translated training text came from an LLM; production uses
-  Chrome's rougher on-device translation. Not measured.
-- social_casino has the least real data (182 rows); more real captures would help more than tuning.
-- 804 contributed rows are reviewed:false (mostly the LLM-labeled batches and every R90 change).
-- A dev-reload investigation (R84b) found the classifier re-fetching the 67MB model despite a
-  working Cache Storage; unresolved, re-check if users report repeat downloads. Never put large files
-  under extension/ (the 12GB-reload bug, P135).
-- No LLM pre-labeling pipeline (training/label.py): every real row went through label_cli.js.
+- One short money- or game-flavored segment can flag a whole page (improvements.txt 1.8).
+- Labels are mostly LLM-written by the same rules for train and test: scores may overstate real
+  pages. social_casino has 108 training / 27 test rows.
+- Thresholds chosen at segment level on run24's test set (P149 — the test set has now informed a
+  tuning decision); page-level flagging unmeasured.
+- Train/serve translation skew (R70): LLM-translated training text vs Chrome's on-device MT live.
+- A dev-reload investigation (R84b) saw the 67MB model re-fetched despite a working Cache Storage;
+  unresolved. Never put large files under extension/ (P135).

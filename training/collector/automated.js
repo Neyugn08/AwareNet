@@ -4,7 +4,7 @@
 // resist headless automation (anti-bot, heavy client-side rendering) — use
 // interactive.js for those. See docs/new_feature_plan.txt, Initiative 1.
 //
-// Usage: npm run collect:automated
+// Usage: npm run collect:automated [-- --urls <file>]   (default list: ../urls.txt)
 'use strict';
 
 const fs = require('fs');
@@ -12,7 +12,12 @@ const path = require('path');
 const { chromium } = require('playwright');
 const { capturePage, appendJsonlLine, RAW_OUTPUT_PATH } = require('./extract');
 
-const URLS_PATH = path.join(__dirname, '..', 'urls.txt');
+// --urls <file> picks another list (one per corpus), resolved from the current directory.
+const urlsArgIndex = process.argv.indexOf('--urls');
+const URLS_PATH =
+  urlsArgIndex !== -1 && process.argv[urlsArgIndex + 1]
+    ? path.resolve(process.argv[urlsArgIndex + 1])
+    : path.join(__dirname, '..', 'urls.txt');
 // A site that has not reached domcontentloaded in this long is skipped (30 s was too slow for a
 // list of ~1,000 sites; the dead ones dominated the run time). Placeholder.
 const NAV_TIMEOUT_MS = 5000;

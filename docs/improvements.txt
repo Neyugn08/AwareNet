@@ -3,12 +3,12 @@ DECISIONS, ROOT CAUSES, AND OPEN RISKS
 
 Why the code is the way it is. Read this before changing detection logic or re-trying an idea
 (section 3 lists what was tried and reverted). architecture.txt says HOW it works; changes.txt is
-the chronological log. Condensed 2026-09-20 from a ~2,400-line log: every root cause, P-number and
-revert survived; investigation narrative did not.
+the chronological log. Condensed 2026-09-20 and 2026-09-29: every root cause, P-number and revert
+survived; investigation narrative did not (full text in git history).
 
 Standing caveats (apply to everything below):
-- The text classifier's FLAG/HIGH/MARGIN thresholds were checked on labeled data at SEGMENT level
-  and kept (P147). Every other threshold, weight and cap is a reasoned placeholder.
+- The text classifier's FLAG/HIGH/MARGIN thresholds were chosen on labeled data at SEGMENT level
+  (P147, P149). Every other threshold, weight and cap is a reasoned placeholder.
 - Most shipped fixes were verified on the reporter's evidence or synthetic pages (Playwright), not
   re-verified live (live ad networks/redirects cannot be reproduced on demand). "CONFIRMED live"
   is stated where the user confirmed it.
@@ -23,9 +23,10 @@ Standing caveats (apply to everything below):
 ---------------------------------------------
 
 1.1 Text classification
-- CURRENT (P134, R84): a fine-tuned distilbert-base-uncased classifier (checkpoints/run13_smooth,
-  ONNX+int8, published to the HF Hub), 3-way softmax over gambling_operator/non_gambling/
-  social_casino — replaced zero-shot bart-large-mnli in production. Full training/export/
+- CURRENT (P134 R84; model run24_final since R112): a fine-tuned distilbert-base-uncased classifier
+  (ONNX+int8 on the HF Hub, repo named by CLASSIFIER_MODEL_ID in extension/classifier-worker.js),
+  3-way softmax over gambling_operator/non_gambling/social_casino — replaced zero-shot
+  bart-large-mnli in production (R84). Model history and numbers: 1.7. Full training/export/
   integration design: docs/classifier_training_pipeline.txt. Fixes root cause TT (couldn't separate
   gambling from unrelated text on confidence alone) and VV (one forward pass total instead of one
   per label). Softmax is safe here specifically because the model is fine-tuned end-to-end for this
@@ -36,11 +37,12 @@ Standing caveats (apply to everything below):
   entailment logits only, which sit close together for these hypotheses, so blatant gambling copy
   scored ~0.35 and recall collapsed (B) — kept here because it's why softmax needed re-justifying
   for the new model, not because it still applies.
-- Qualification = confidence path (>= 0.75 and beats neutral by 0.15) OR keyword path (score >
-  0.45 + GAMBLING_KEYWORDS, no margin) (P8), where score = 1 - P(non_gambling) since R88 (P141;
-  before, each gambling label alone). Page flags on >= 2 qualifying segments, or one >= 0.75 (P4,
-  P41). Values 0.45/0.75/0.15: hand-tuned by eye after R84 (0.75/0.85 for the zero-shot model; P3
-  history 0.5 -> 0.65 -> 0.75), then checked on labeled data and kept (P147, below).
+- Qualification = confidence path (>= HIGH 0.55 and beats neutral by 0.15, i.e. effectively >= 0.575)
+  OR keyword path (score > 0.45 + GAMBLING_KEYWORDS, no margin) (P8), where score = 1 -
+  P(non_gambling) since R88 (P141; before, each gambling label alone). Page flags on >= 2 qualifying
+  segments, or one >= HIGH (P4, P41). Values: 0.45/0.75/0.15 hand-tuned by eye after R84 (0.75/0.85
+  for the zero-shot model; P3 history 0.5 -> 0.65 -> 0.75), kept after a labeled sweep (P147); HIGH
+  lowered to 0.55 for run24 (P149, R113, below).
 - Short text scores unreliably (A): segments < 4 words are dropped (P1); a heading is chunked with
   ALL following paragraphs up to 300 words and the <title> is folded into the first unit (P10,
   P12, P109/ZZ); post-translation short segments are pooled to 40 words (P31, P32; L). The 300-word
@@ -83,9 +85,9 @@ Standing caveats (apply to everything below):
   val: winner-only output (pre-R88) solo P 0.824 / R 0.513; P141 (shipped R88) P 0.811 / R 0.747.
   Findings: NEUTRAL_MARGIN cannot bind when HIGH >= 0.75 (neutral <= 0.25); P140 changed no
   segment's qualification (badges only); 22 of 29 val solo false positives were gambling_news/
-  anti_gambling rows, which led to the label review (1.7e).
-- P147 (R92, user decision): KEEP 0.45/0.75/0.15. On run17_r90's int8 report (training/threshold_
-  eval/out/report.run17_r90_onnx.common_heldout.md) the current values are within ~0.01 F1 of each
+  anti_gambling rows, which led to the label review (1.7).
+- P147 (R92, user decision): KEEP 0.45/0.75/0.15. On run17_r90's int8 sweep (that report was deleted
+  with the old held-out sets in R105; numbers below) the current values are within ~0.01 F1 of each
   set's best sweep point, and the best points disagree between sets, so they are set-specific, not
   generally better:
     held-out 255 rows  current solo P 0.918 R 0.788 F1 0.848 | best F1 0.860 (HIGH 0.45, MARGIN 0.3)
@@ -93,8 +95,17 @@ Standing caveats (apply to everything below):
     seed 60 rows       current qualify F1 0.962              | best F1 0.963 (HIGH 0.65); current
                        is the best setting at its precision (0.974)
   FLAG and MARGIN do not change solo results at all in these sweeps; HIGH is the only live lever.
-  run13 (production) behaves the same way (held-out solo F1 0.804 = best at its precision). Page-
-  level behavior (2-segment agreement, pooling, Chrome translation) is still unmeasured.
+  run13 behaves the same way (held-out solo F1 0.804 = best at its precision).
+- P149 (R113, user decision): FLAG 0.45 / HIGH 0.55 / MARGIN 0.15 for run24 — the best point of its
+  test-set sweep, near the best for seed, no change on the regression set. run24 int8, solo:
+    test 279 rows   HIGH 0.75: P 0.873 R 0.889 F1 0.881 (fp 14 fn 12)
+                    HIGH 0.55: P 0.862 R 0.926 F1 0.893 (fp 16 fn 8)   qualify F1 0.893 -> 0.899
+    seed 59 rows    solo F1 0.933 -> 0.935 (+1 caught, +1 false flag)
+    regression 31   6 flag at both settings
+  Caveats: the gain is a few rows (within test-set noise) and was measured ON the test set, which
+  has now informed a tuning decision; MARGIN starts to bind below HIGH 0.75 (the confidence path
+  needs >= 0.575); more single segments can flag a page alone, which is the live failure mode seen
+  in 1.8. Page-level behavior (2-segment agreement, pooling, Chrome translation) is still unmeasured.
 
 1.2 Translation (translate-then-classify; the classifier is English-only)
 - Chrome's built-in Translator/LanguageDetector ONLY. The local opus-mt fallback was removed
@@ -225,154 +236,77 @@ Standing caveats (apply to everything below):
   with no history saturates trendScore, so a new install scores 38 (tier 1) after one flagged page.
   Decide before building a visible tier (PR-3).
 
-1.7a Labeling scope (P122)
-- label_cli.js labels page.segments only, not page.adSignals[].sequence: ad-signal text is
-  pattern-matched by extractAdSignals() and never reaches the NLI text classifier in production, and
-  some of it is shorter than MIN_SEGMENT_WORDS would allow through extractSegments() anyway.
-  Found reviewing the first human-labeled batch (202 rows, one page's popup/banner targets): 15
-  rows traced to ad-signal-only markup and were removed from contributed.jsonl (R71).
+1.7 Classifier data, training and evaluation (P122-P148, R71-R111; condensed 2026-09-29)
+How it works: classifier_training_pipeline.txt. Labeling rules: label_policy.txt. Rounds: changes.txt.
+- Data decisions: P122 label only page.segments (ad-signal text never reaches the classifier); P123
+  seed.jsonl held out (a fixed acceptance test, anchors MySydney/LUCKY88); P126 AG News for
+  non_gambling volume behind a keyword filter; P127 promotional + chunk-dilution hard negatives (D,
+  ZZ; the filter is NOT applied to the hand-written rows, which use gambling words figuratively);
+  P129 seed grown to 60 rows (now 59); P132 synthetic social rows (86) — only useful without label
+  smoothing, so unused since run13 (--exclude-synthetic).
+- Split and loss: P124 split by SITE (a site's rows are near-paraphrases); P125 weighted loss, not
+  resampling; P130 per-group val cap after babacasino.com (121 rows) filled 23% of val; P146 strata =
+  label/sub_tag; R100 random site order + per-label cap (val operator sites 7 -> 30); R103 grouping by
+  registrable domain (about.olg.ca = www.olg.ca); R111 --full-train for the final model.
+- Config (P131, P133, R99): distilbert-base-uncased, lr 1e-5, 8 epochs, label smoothing 0.1, batch 16,
+  warmup 0.1, weight decay 0.01. Rejected: bert-base (worse — data, not capacity, limits), cosine,
+  batch 32/8, lr 2e-5/5e-6, smoothing 0.05/0.2, smoothing + synthetic.
+- Labels: P145/R90 first written policy (D1-D11); D12-D14 (R107-R109) rewrote it around content-only
+  rules (G8 games + operator indicator, G5 brand = name contains a gambling word or the segment shows
+  gambling, N3 keyword exception) and re-audited all 3,083 rows; 101 human labels were overridden by
+  the rules at the user's request. Unresolvable rows live in reference_ambiguous.jsonl (45; never
+  trained on or counted as performance).
+- Validation lessons (R100-R105): (1) the old "held-out" sets were few sites and leaked -> a frozen
+  site-level test set (build_test_set.py) + near-duplicate guard + data_checks.py blocking training on
+  any leak/split problem; (2) production cuts text at 500 chars, so training and evaluation do too;
+  (3) the SPLIT alone moves a single run by 0.03-0.04 macro F1 (R105: run21's +0.065 "gain" was split
+  luck) -> compare settings on 5-split averages, ship a --full-train model; (4) a rule-code prefix in
+  notes silently broke site grouping (R107) -> check site_keys_resolve.
+- P148 short/unfamiliar-text false positives (R93, from the user's live report): media titles,
+  dice/wheel tools, dictionary/search pages flagged. Causes: P141 summing weak gambling labels (8 of
+  run17's 15), and almost no non_gambling training text of those shapes. Fix 1 BUILT (R94/R98):
+  hard_negative_short_titles.jsonl (465 rows) -> regression solo flags 15/27 (run17) -> 2/27
+  (run19); fix 2 (ablations of the brand-heading / sweepstakes rows) and fix 3 (top gambling label
+  >= 0.6 floor: 15 -> 9 flags on run17) not built; fix 5 = regression_realsite_fp.jsonl is a standing
+  check (31 rows since R112).
+- Model history (int8, 3-label macro F1 unless noted; "test" = test_set.jsonl, whose labels changed
+  in D12-D14, so R110+ numbers are not comparable with earlier ones):
+    run13_smooth (R84, live until 14d849b)  val 0.689; test 0.743 (trained on test sites); regr 10/27
+    run17_r90 (R91, live 14d849b-R112)      held-out 0.764; regr 15/27; on the D14 test 0.796
+                                            (trained on test sites), solo P 0.775 R 0.991
+    run19_short2 (R98)                      held-out 0.773; regr 2/27
+    run20-run22 (R100-R104)                 first clean test numbers 0.735-0.800 (single runs)
+    5 splits, R101 data (R105)              0.776 +- 0.014
+    5 splits, D12-D14 data (R110)           0.838 +- 0.028 (op 0.830, non 0.920, social 0.763 +- 0.058)
+    run24_final (R111, LIVE since R112)     0.861 (op 0.834, non 0.928, social 0.820, social P 0.735),
+                                            acc 0.889, solo P 0.873 R 0.889, regr 2/27, seed 55/59
+  The R110+ rise is partly cleaner labels, but train and test were relabeled by the same rules and
+  labeler, which can make them agree more than real pages would. Social casino stays the weak class:
+  108 training rows, 27 test rows (4-5 sites), precision ~0.7.
+- Open data gaps: social-casino pages with explicit free/coin wording; lottery and Asian card-game
+  portal text; sweepstakes FAQ pages (need a US connection); review of the LLM labels.
 
-1.7b Training pipeline design (train.py, R72; full detail: docs/classifier_training_pipeline.txt)
-- P123: training/data/seed.jsonl (hand-written hard negatives + positive anchors, including the
-  TT-root-cause MySydney/LUCKY88 pair) is held out from training entirely, used only as a fixed
-  post-training acceptance test. Reasoning: including it in training would let a run trivially
-  memorize the exact anchor phrases and pass the acceptance test for the wrong reason.
-- P124: train/val split is by SITE (hostname parsed from each row's `notes`), not by row. Reviewing
-  contributed.jsonl found 10-20 rows per host that are close paraphrases of the same page — a
-  row-level split would let near-duplicates sit on both sides and overstate validation accuracy.
-  It's a greedy heuristic (exact group-stratification is a bin-packing problem), not validated;
-  on the current data it produced only 5 distinct val-side site groups (thin), a symptom of a few
-  very large single-site groups (32 rows from one host) rather than a bug in the split logic.
-- P125: class imbalance handled by weighted loss (a custom Trainer.compute_loss), not resampling —
-  keeps every real example distinct instead of literally repeating minority-class rows.
+1.8 run24 live test (R112, user, 2026-09-29) — ~1-2 s per page
+- Correct: Google searches for gambling addiction, "casino meaning" (borderline 52%, social), gambling
+  history, IMO, coupons, randomized wheels; wheelofnames.com, imo-official.org, Wikipedia Yu-Gi-Oh!,
+  IMDb films with "Gamble" in the title (36-38%); midnite.com operator 98%; the Facebook Instant
+  Games casino category social 99%.
+- Unstable: "casino royale 2006" search flags or not (42% vs 97%) depending on whether the pooled
+  segment "Results on the web Royal casino" appears (operator 0.78). Under G1 ("a heading naming ...
+  the word casino") that segment is operator by the policy itself — a policy/film-title gap (N9).
+- Wrong (non_gambling pages flagged by ONE segment; added to regression_realsite_fp.jsonl, R112):
+  "Make money online: Paying sites and apps for making cash" (operator 0.81, 1 of 15 segments);
+  a Vietnamese "make money on TikTok" paragraph (0.43); "How high is Faker's salary in esports..."
+  (0.50); Yu-Gi-Oh! "Beyond the Brave Premiere! Event Collect cards..." (social 0.72, 1 of 15).
+- Hard, policy question (NOT added): "Make money online by playing games ... significant income"
+  (nguyenkim.com, operator 0.64; the user also read it as gambling at first) and Faker's "Largest Prize
+  from a Single Tournament ... cash prizes ... $338,000" (0.69). Both meet the operator indicator
+  literally (cash in connection with playing games / winning). Decide whether skill-game / esports
+  prize money counts before labeling such text.
+- Pattern: one short money- or game-flavored segment still flags a whole page (solo path). Fix 3 of
+  P148 (a single-label floor) or requiring agreement for short segments would target it; unmeasured.
 
-1.7c Public corpus bootstrap (train.py run for real R73/R74; full detail: docs/changes.txt R74,
-docs/classifier_training_pipeline.txt sections 1-2)
-- P126: training/data/public_corpus_agnews.jsonl (training/build_public_corpus.py) samples AG News
-  for non_gambling volume, filtered through a conservative word-boundary gambling-keyword list
-  (bet/casino/gambl*/wager/poker/jackpot/lottery/sportsbook/parlay/roulette/blackjack/slot machine/
-  free spins/odds) before sampling — chosen to over-filter (e.g. drops ordinary business-news
-  "placed its bets on the market" metaphors) rather than risk a mislabeled non_gambling row in bulk
-  data nobody reviews row-by-row. Result: MySydney anchor flipped PASS after retraining on the
-  combined dataset (R74) — the first time it has passed since the acceptance test was built (R72).
-
-1.7d Promotional/chunk-dilution hard-negative buckets (train.py run for real R76; full detail:
-docs/changes.txt R76, docs/classifier_training_pipeline.txt sections 1-2)
-- P127: training/data/hard_negative_promotional.jsonl (root cause D) and
-  training/data/hard_negative_chunk_dilution.jsonl (root cause ZZ) — 131 rows total, both loaded by
-  train.py's new HARD_NEGATIVE_GLOB. Sourced two ways per the user's explicit decision (asked
-  first, did not assume): 75 rows mined from real Amazon product copy (McAuley-Lab/Amazon-
-  Reviews-2023) for genuine promotional tone, plus 56 hand-written rows (25 promotional near-miss/
-  metaphor angles + 31 chunk-dilution/ZZ examples) for patterns a generic product-copy dataset
-  won't cover. The gambling-keyword filter (now shared via gambling_keyword_filter.py, P126) is
-  deliberately NOT applied to the hand-written rows — several intentionally contain literal
-  gambling words ("bet", "odds", "jackpot") used figuratively, which the filter would otherwise
-  wrongly strip. Result: one of the R74 acceptance-test failures (a gambling_news row over-
-  triggering gambling_operator) flipped to PASS; both TT anchors' confidence rose further.
-- P128: per the user's standing instruction (2026-09-23), run_acceptance_test() now prints every
-  seed.jsonl row's expected/predicted label, confidence, and text snippet — not just an aggregate
-  count or the two named anchors. Added --eval-only to re-check an existing checkpoint against an
-  updated seed.jsonl without paying for another training run.
-- P129: seed.jsonl grew from 18 rows (10/4/4) to 60 (20/20/20) at the user's explicit request (18
-  felt too few for a reliable signal), discussed sourcing first rather than assuming. 42 new rows:
-  10 real pulls from the still-unlabeled translated.jsonl remainder (same selection logic as
-  label_cli.js, so nothing collides with contributed.jsonl) + 32 hand-written, covering per-class
-  game-type diversity plus targeted anchors for known failures (a positive-class short-heading
-  row, two re-tests of the failing social_casino "big win" shape). Result (--eval-only against the
-  unchanged checkpoints/run3, no retrain): 48/60 (80%), both anchors still PASS, but the bigger set
-  changed the read on model quality — social_casino dropped from "looks fine" (3/4 on the old set)
-  to the clearly weakest class (13/20, 65%), and 3 of 4 anti_gambling rows now fail, confirming
-  that sub_tag needs training volume (still 0 in contributed.jsonl). Full breakdown:
-  docs/changes.txt R77. All 60 rows human-reviewed by the user 2026-09-27.
-- P130: the user found their own retraining unreliable (run5 scored 54/60 on seed.jsonl, run6
-  couldn't reproduce it, 0.61 f1_macro, oscillating not improving). Root cause: babacasino.com
-  (121 rows from R79, never capped per-host) was 23% of val with zero rows in train, making val
-  metrics hinge on generalizing to one never-trained-on, FAQ-heavy site. Fixed by downsampling it
-  to 25 diverse rows AND adding MAX_GROUP_VAL_SHARE=0.10 to stratified_group_split() so no future
-  single large capture can dominate val silently (it prints a warning naming any group it excludes
-  instead). Also added warmup_ratio=0.1/weight_decay=0.01 (previously unset) to stabilize the
-  class-weighted loss — hit and fixed a real bug applying this, transformers 5.17.0's
-  TrainingArguments has no warmup_ratio param, only warmup_steps (an absolute count); converted by
-  hand. Result: two retrains at different seeds (42, 123) now converge smoothly to the same
-  ceiling (f1_macro 0.683, 0.678) instead of oscillating — reproducible, though short of the
-  user's 0.7 target. docs/changes.txt R80.
-- P131: run_acceptance_test() now prints a per-label correct/total/rate breakdown (not just the
-  aggregate count) — surfaced that failures concentrate in social_casino specifically (13-16 of 20
-  correct across runs, vs. 17-20/20 for the other two classes). Two cheap headroom checks against
-  this same finding (docs/changes.txt R81): a lower learning rate (1e-5) matched the ~0.68 f1_macro
-  ceiling with a much healthier loss curve and the best seed.jsonl/social_casino result yet (51/60,
-  16/20) — a free improvement worth adopting. A larger base model (bert-base-uncased) did WORSE
-  (f1_macro 0.661, social_casino 10/20) — confirms the dataset's size, not model capacity, is the
-  binding constraint. Neither raised the ceiling; more social_casino data remains the real lever.
-- P132: training/data/synthetic_social_casino.jsonl (R82) — hand-written social_casino training
-  volume, seed.jsonl untouched/checked for zero overlap. First attempt (194 rows) made val WORSE
-  (f1_macro 0.594 vs. 0.678) via an unintended stratified_group_split() interaction: singleton
-  groups (no host, like every synthetic row) are processed last, but adding 194 rows still
-  enlarged social_casino's val TARGET up front, pulling more real diversity into val while every
-  synthetic row landed in train by construction — not evidence synthetic data itself hurts.
-  Trimmed to 86 rows (~1:1 with real data in train, not ~1:3): val f1_macro 0.664, seed.jsonl
-  54/60 (90%) — best result any run has produced. Val and seed.jsonl now point at different "best"
-  checkpoints (run9_lowlr vs. run12) — reported both, not resolved unilaterally.
-- P133: three cheap hyperparameter levers tried against run9_lowlr's config (R83) — verified each
-  TrainingArguments param actually existed in this transformers version first, after getting
-  burned assuming warmup_ratio did in R80. --label-smoothing 0.1 WORKED (val f1_macro 0.689, best
-  of any run; had to hand-thread it into WeightedTrainer.compute_loss since the custom override
-  bypasses Trainer's built-in LabelSmoother). Cosine LR schedule and batch_size=32 both did worse
-  (0.656, 0.655) and were pruned after evaluating. Combining label smoothing with run12's trimmed
-  synthetic data (checkpoints/run16_smooth_synth) was WORSE than smoothing alone (f1_macro 0.667,
-  seed.jsonl 50/60, gambling_operator down to 16/20) — the two do not stack additively; deleted.
-  checkpoints/run13_smooth (label smoothing alone) remains the best checkpoint produced to date.
-- P134: run13_smooth exported to ONNX + int8 quantized (training/export_onnx.py), published to a
-  public HF Hub repo (training/publish_to_hub.py), and wired into extension/classifier-worker.js in
-  place of zero-shot bart-large-mnli (R84) — Initiative 1 complete and live. int8 quantization costs
-  ~5 points of seed.jsonl accuracy vs. the unquantized checkpoint (52/60 -> 49/60), concentrated in
-  gambling_operator; not investigated further. Thresholds re-tuned by eye, later kept (P147).
-- P135: repo restructured — all extension files moved into extension/ (R84b). Cause: manifest.json
-  had been at the repo root, so Chrome's "Load unpacked"/reload scanned the ENTIRE repo, which had
-  grown to 12GB/~43,000 files (training/.venv + training/checkpoints, both gitignored but not
-  hidden from Chrome's filesystem walk) — a ~30s reload + ~30s-until-functional regression that
-  broke unrelated features (ad detection) too, since it blocked before any extension code ran.
-  training/, docs/, tests/, test-pages/ stay at the repo root; only extension/ is loaded by Chrome
-  now (36MB). See architecture.txt section 1, README.md.
-
-1.7e Label policy and relabel (P145, R90)
-- P145: written labeling rules, docs/label_policy.txt (user decisions D1-D11, 2026-09-27), after R89
-  found none existed and the labels contradicted each other. All of contributed.jsonl and seed.jsonl
-  relabeled: 257 labels changed, 21 rows translated, 1 row dropped (D10). Largest moves: bare game
-  titles -> non_gambling (79), sweepstakes without explicit cash -> social_casino (56),
-  gambling_news limited to journalism (34 -> 7 rows).
-- Effect on the CURRENT model (run13_smooth, trained on the old labels), same frozen val rows:
-  solo P 0.811 / R 0.747 -> P 0.811 / R 0.728. Not a model change — run13 is now scored against a
-  policy it never learned: 26 of 46 val solo false positives are rows R90 moved to non_gambling
-  (slot titles, licence text), 20 of 74 misses are rows R90 moved to gambling (brand headings,
-  FAQs). The old news/FAQ false positives mostly became correct. Retrain to measure the policy.
-- The evaluator's val split is now a FROZEN membership list (training/data/run13_val_split.json):
-  recomputing train.py's split on relabeled data moved 79 rows, some of which run13 trained on.
-
-1.7f Split by sub_tag + retrain (P146, R91)
-- P146: train.py's split now balances label/sub_tag strata, and the greedy "fill" is capped at the
-  group's own rows and measured relative to each stratum's target (details:
-  classifier_training_pipeline.txt section 3). Fixes the R86 finding that run13 trained on only 11
-  of 65 gambling_news/anti_gambling rows. New `--exclude-synthetic` flag reproduces run13's data
-  without temp directories (dump_val.py uses it too).
-- run17_r90 (run13's config, R90 labels, P146 split) vs run13_smooth on the same held-out rows:
-  Same rows for both models — 255 held-out rows in both run13's and run17's val split, current
-  (R90) labels — plus seed.jsonl:
-                                    run13_smooth       run17_r90
-    fp32 held-out f1_macro          0.687              0.808   (social_casino F1 0.578 -> 0.776)
-    fp32 seed f1_macro              0.851              0.949
-    int8 + thresholds, held-out     solo P 0.867 R 0.750   solo P 0.918 R 0.788 (FP 18->11, FN 39->33)
-    int8 + thresholds, seed         solo P 0.943 R 0.825   solo P 0.974 R 0.925
-  run17's own val (its new split): f1_macro 0.804 — NOT comparable to run13's 0.689 (different rows).
-  Caveats: one training run (GPU runs vary); run13 is scored on labels it never learned, so part of
-  the gain is policy alignment, which is the goal but not purely model quality; the held-out set
-  has no gambling_news rows. seed.jsonl was fully human-reviewed afterwards (2026-09-27, all 60
-  reviewed:true). Remaining run17 false positives
-  are mostly licence/legality FAQs, brand intros and generic headings (rows R90 moved to non).
-- Not deployed: ship with publish_to_hub.py (user's HF login, a NEW repo id) + CLASSIFIER_MODEL_ID
-  (classifier_training_pipeline.txt section 8). Thresholds kept for it too (P147).
-
-1.7g Collector and translation (training data pipeline)
+1.9 Collector and translation (training data pipeline)
 - Collector shares extraction code via EXTRACTION_CORE markers; walks every frame (Playwright
   page.evaluate only touches the top frame); interactive profile moved out of the repo after
   reaching 677MB; translate step keeps originals in a separate file (P93/P94 direction:
@@ -440,11 +374,16 @@ Fixes (R85): P136 hijack revert target persisted in chrome.storage.session; P137
   a canvas-game-only flag; P138 exposure log keyed by local date.
 Initiative 2 (R87): P142 flagged visible time (PR-1); P143 shadow-mode risk score (PR-2).
 Data (R90): P145 label policy + full relabel (docs/label_policy.txt).
-Training (R91): P146 split balances label/sub_tag strata; run17_r90 candidate (not deployed).
-Thresholds (R92): P147 keep 0.45/0.75/0.15 after the run17 sweep.
+Training (R91): P146 split balances label/sub_tag strata; run17_r90 (live 14d849b-R112).
+Thresholds (R92): P147 keep 0.45/0.75/0.15 after the run17 sweep. (R113): P149 HIGH 0.75 -> 0.55
+  for run24 (test-set sweep, user decision).
+Real-site false positives (R93): regression corpus + P148 (fix 1 built R94/R98; 1.7).
+Validation and labels (R100-R111): frozen test set, leakage guards + data_checks.py, 500-char cut,
+  split-averaged comparison, label policy D12-D14, --full-train; run24 live (R112) (1.7, 1.8).
 Classifier output (R88): P140 call-time top_k:null (full softmax); P141 segment score =
   1 - P(non_gambling); P144 borderline-badge comparison fixed.
-OPEN / DEFERRED: P139 batched inference (speed OK for now); P9 headings
+OPEN / DEFERRED: P148 fixes 2-3 (1.7) and the money/esports false positives (1.8); P139 batched inference (speed
+  OK for now); P9 headings
   corroborate but not solo-flag; P11 label-gap trust; P13b/c, P14b/c (garbled translation,
   wording of hypotheses); P20-P23 speed; P26 detector ranked list; P34/P36 hypotheses; P99
   declarativeNetRequest pre-commit block for hijacks; P18 canvas OCR (superseded by section 1.5).
@@ -509,24 +448,28 @@ TT detail (historical, zero-shot model): "MySydney Entry and Scholarship Scheme"
 neutral 0.541 and cleared the confidence path alone; the real gambling example ("LUCKY88 - ...
 football betting") scored 0.832 and only qualified through the keyword path. Fixed by the
 fine-tuned classifier (P134) — this exact pair is now train.py's automated acceptance test
-(run_acceptance_test), and both anchors PASS on checkpoints/run13_smooth.
+(run_acceptance_test); both anchors PASS on every model since run13, including run24.
 
 
-5. KNOWN OPEN RISKS (as of 2026-09-27, updated R92)
-----------------------------------------------------
-- run17_r90 (R91) is trained on the R90 labels and beats run13 on shared held-out rows (1.7f), but
-  is not deployed; production still runs run13.
-- The production model (run13_smooth) was trained on pre-R90 labels; until a retrain it disagrees
-  with docs/label_policy.txt on many of the 257 rows R90 changed (1.7e). Several R90 rules extend the user's
-  decisions (label_policy.txt section 3, "applied beyond the literal wording") — confirm them.
-- P140/P141/P144 (R88) were verified on seed/val segments and hand-made results only, not live:
-  clean and borderline badges now appear on ordinary pages, and more gambling segments flag
-  (val solo recall 0.513 -> 0.747) at slightly lower precision. Watch for false flags live.
+5. KNOWN OPEN RISKS (as of 2026-09-29, run24 live)
+--------------------------------------------------
+- One short money- or game-flavored segment can still flag a whole page (1.8: "make money online",
+  esports prize money, a trading-card event). The regression set (31 rows) tracks known cases; run24
+  flags 6 of 31 alone (the 4 added in R112 + 2), at both HIGH 0.75 and 0.55. HIGH 0.55 (P149) lets
+  more single segments flag a page alone — watch live for more of these.
+- Label policy gaps: esports / skill-game prize money meets the operator indicator literally (1.8);
+  film titles naming "casino" are operator under G1's heading rule. Decide before labeling more.
+- Evaluation labels are mostly LLM-written (and 101 human labels were overridden by the rules): the
+  same labeler wrote train and test, so scores may overstate real-page agreement. Social casino has
+  only 27 test / 108 training rows (scores swing +-0.06 across splits).
+- Classifier thresholds (0.45/0.55/0.15, P149) were chosen at segment level on run24's TEST set (a
+  few rows' gain, within noise; the test set is no longer untouched by tuning); page-level flagging
+  is unmeasured. Other numbers (chunk 300, pool 40, poll 3 s/5 min,
+  canvas 25% / aspect 0.5-2 / 150px / depth 4, meta min 2) are untuned placeholders.
+- Train/serve skew: training text was translated by Claude, production uses Chrome's rougher MT.
+- P140/P141/P144 (R88) were verified on labeled segments and hand-made results, not watched live.
 - Risk score (P143) is shadow-only and its weights are placeholders; the new-install trend
   saturation (1.6b) must be resolved before any visible tier.
-- Classifier thresholds (0.45/0.75/0.15) are checked at segment level only (P147); page-level
-  flagging is unmeasured. Other numbers (chunk 300, pool 40, poll 3 s/5 min, canvas 25% / aspect
-  0.5-2 / 150px / depth 4, meta min 2) are untuned placeholders.
 - Ad removal is irreversible for leaf elements; cluster inference and overlay hiding are the
   biggest false-positive blast radius. The overlay-hide mechanism took four rounds on one popup;
   do not assume it generalizes to a new popup.

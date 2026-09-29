@@ -1,0 +1,31 @@
+# R101: social casinos (user-given + search). Pure free-to-play social casinos -> social_casino;
+# sweepstakes casinos with cash redemption -> gambling_operator under label_policy C1.
+# User-given
+https://www.gametwist.com/en/
+# al.com "five top picks" (sweepstakes, cash redemption -> C1)
+https://www.crowncoinscasino.com/
+https://www.mcluck.com/
+https://www.megabonanza.com/
+https://www.playfame.com/
+https://www.wowvegas.com/
+# Pure social casinos (no cash prizes), from search
+https://www.myvegas.com/
+https://www.playwsop.com/
+https://www.zyngapoker.com/
+https://www.bingoblitz.com/
+https://www.caesarsgames.com/
+https://www.popslots.com/
+https://www.heartofvegas.com/
+https://www.cashmancasino.com/
+https://www.lightninglinkcasino.com/
+https://www.jackpotworld.com/
+https://www.cashfrenzy.com/
+https://www.billionairecasino.com/
+https://www.goldfishcasino.com/
+https://www.quickhitslots.com/
+https://www.scatterslots.com/
+https://www.clubvegasslots.com/
+https://www.governorofpoker.com/
+https://www.pokerist.com/
+https://www.jackpotmagicslots.com/
+https://www.hititrichslots.com/

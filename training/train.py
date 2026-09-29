@@ -3,24 +3,20 @@
 docs/new_feature_plan.txt). Full design: docs/classifier_training_pipeline.txt.
 
 Data flow:
-  training/data/contributed.jsonl  -> group-split by site -> train / val
-  training/data/seed.jsonl         -> NEVER trained on; held out as a fixed acceptance-test set
-                                       (docs/improvements.txt root cause TT: MySydney must not
-                                       qualify on confidence, LUCKY88 must)
+  contributed.jsonl + public_corpus_* + hard_negative_* (+ synthetic_* unless --exclude-synthetic)
+      -> drop test-set sites and near-duplicates of evaluation rows -> split by site -> train / val
+      (or everything with --full-train)
+  seed.jsonl                   -> NEVER trained on: the acceptance test (MySydney must not qualify
+                                  on confidence, LUCKY88 must; root cause TT)
+  test_set / regression / reference_ambiguous -> NEVER trained on (scored with threshold_eval)
+Every run first passes data_checks.py (leakage / split / evaluation-set checks); any failure stops it.
+Labels follow docs/label_policy.txt.
 
-Usage (see training/requirements-train.txt for a local venv setup that actually worked, RTX 5060):
-  python train.py --dry-run                 # data-only checks, no torch/transformers needed
-  python train.py                            # real training (~30s/4 epochs on an RTX 5060 laptop GPU)
-  python train.py --model-name distilbert-base-uncased --epochs 4 --output-dir checkpoints/run1
-
-RUN LOCALLY (R73, 2026-09-22, RTX 5060 Laptop GPU, 8GB VRAM): real training completed, checkpoint
-saved, acceptance test executed against the held-out seed.jsonl. Full results in
-docs/classifier_training_pipeline.txt section 1 and docs/changes.txt — short version: LUCKY88
-reliably passes with decent-to-high confidence; MySydney reliably still fails (the model leans
-gambling_operator on it, though the margin narrows with more training). At the current ~500-row
-data volume this is expected, not a bug in the pipeline — see the design doc's known limitations.
-The Kaggle notebook (training/kaggle_train.ipynb) path is no longer the only way to train; it
-remains unbuilt and is now optional.
+Usage (from training/; the production command is in classifier_training_pipeline.txt section 8):
+  python3 train.py --dry-run --exclude-synthetic          # data checks + split, no torch needed
+  .venv/bin/python train.py --exclude-synthetic --epochs 8 --lr 1e-5 --label-smoothing 0.1 \
+      --seed 1 --split-seed 42 --output-dir checkpoints/<run>      # one split (~2 min, RTX 5060)
+  .venv/bin/python train.py --full-train ...                        # final model: train + val
 """
 from __future__ import annotations
 
@@ -28,6 +24,7 @@ import argparse
 import json
 import math
 import random
+import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -49,6 +46,16 @@ HARD_NEGATIVE_GLOB = 'hard_negative_*.jsonl'
 SYNTHETIC_GLOB = 'synthetic_*.jsonl'
 # Never trained on — see the module docstring and run_acceptance_test().
 SEED_PATH = DATA_DIR / 'seed.jsonl'
+# Evaluation sets that must never leak into training (R100): any training row whose token-set Jaccard
+# similarity to one of their rows is >= EVAL_NEAR_DUP_JACCARD is dropped at load time, with a report.
+# Exact-text dedupe alone missed a seed row captured from the same page as a training row (0.88).
+EVAL_SET_PATHS = [SEED_PATH, DATA_DIR / 'regression_realsite_fp.jsonl', DATA_DIR / 'test_set.jsonl',
+                  DATA_DIR / 'reference_ambiguous.jsonl']  # D13: reference-only rows, never trained on
+EVAL_NEAR_DUP_JACCARD = 0.8
+TEST_SET_PATH = DATA_DIR / 'test_set.jsonl'
+# Production cuts every segment to 500 characters before classifying (offscreen.js, `.slice(0, 500)`);
+# training and the acceptance test see the same cut (R100, user decision 2026-09-28).
+PRODUCTION_CHAR_CAP = 500
 
 # Canonical label order: alphabetical, arbitrary but FIXED — this order becomes the model's
 # id2label/label2id in config.json. classifier-worker.js's integration diff (new_feature_plan.txt)
@@ -103,10 +110,10 @@ def load_jsonl(path: Path) -> list[dict]:
     return rows
 
 
-def load_training_rows(data_dir: Path, include_synthetic: bool = True) -> list[dict]:
+def load_training_rows(data_dir: Path, include_synthetic: bool = True, exclude_test: bool = True) -> list[dict]:
     """contributed.jsonl + any public_corpus_*.jsonl + any hard_negative_*.jsonl + any
-    synthetic_*.jsonl (unless include_synthetic=False — run13_smooth, the production model, was
-    trained without them), validated and de-duplicated by exact text. Excludes seed.jsonl on purpose
+    synthetic_*.jsonl (unless include_synthetic=False — every model since run13_smooth, incl. the
+    live run24_final, was trained without them), validated and de-duplicated by exact text. Excludes seed.jsonl on purpose
     (see module docstring)."""
     rows = load_jsonl(data_dir / 'contributed.jsonl')
     for path in sorted(data_dir.glob(PUBLIC_CORPUS_GLOB)):
@@ -139,7 +146,65 @@ def load_training_rows(data_dir: Path, include_synthetic: bool = True) -> list[d
         for text in conflicts[:10]:
             print(f'         {text[:70]!r}', file=sys.stderr)
 
-    return list(seen_text.values())
+    kept = list(seen_text.values())
+    if exclude_test:
+        kept = drop_test_sites(kept)
+    return drop_eval_near_duplicates(kept)
+
+
+# Second-level labels under which the registrable domain is 3 labels long (about.olg.ca -> olg.ca,
+# sports.10bet.co.uk -> 10bet.co.uk). A heuristic, not the Public Suffix List; enough for our hosts.
+_SECOND_LEVEL_SUFFIXES = {'co', 'com', 'org', 'net', 'gov', 'ac', 'edu'}
+
+
+def site_domain(group: str) -> str:
+    """The registrable domain of a group_key hostname (text: groups unchanged). group_key keeps the
+    full hostname, so www.x.com / promo.x.com / x.com are separate groups; leakage checks compare
+    this instead (R103: about.olg.ca was trained on while www.olg.ca is a test site)."""
+    if group.startswith('text:'):
+        return group
+    parts = group.split('.')
+    n = 3 if len(parts) >= 3 and parts[-2] in _SECOND_LEVEL_SUFFIXES else 2
+    return '.'.join(parts[-n:])
+
+
+def drop_test_sites(rows: list[dict]) -> list[dict]:
+    """Removes EVERY row of every site in the frozen test set (build_test_set.py) — also the rows
+    above its per-site cap, and rows from other subdomains of a test site's domain (R103) — so no
+    test site is ever trained on (R100)."""
+    if not TEST_SET_PATH.exists():
+        return rows
+    test_sites = {site_domain(group_key(r)) for r in load_jsonl(TEST_SET_PATH)}
+    kept = [r for r in rows if site_domain(group_key(r)) not in test_sites]
+    print(f'[train] excluded {len(rows) - len(kept)} row(s) from the {len(test_sites)} test-set sites', file=sys.stderr)
+    return kept
+
+
+def _token_set(text: str) -> frozenset:
+    return frozenset(re.findall(r'[a-z0-9]+', text.lower()))
+
+
+def drop_eval_near_duplicates(rows: list[dict]) -> list[dict]:
+    """Removes training rows that (nearly) copy an evaluation row — see EVAL_SET_PATHS."""
+    eval_sets = [_token_set(r.get('text') or '') for p in EVAL_SET_PATHS if p.exists() for r in load_jsonl(p)]
+    eval_sets = [t for t in eval_sets if t]
+    kept, dropped = [], []
+    for row in rows:
+        t = _token_set(row['text'])
+        if t and any(len(t & e) / len(t | e) >= EVAL_NEAR_DUP_JACCARD for e in eval_sets):
+            dropped.append(row)
+        else:
+            kept.append(row)
+    if dropped:
+        print(f'[train] dropped {len(dropped)} training row(s) that near-duplicate an evaluation row '
+              f'(Jaccard >= {EVAL_NEAR_DUP_JACCARD}):', file=sys.stderr)
+        for row in dropped[:10]:
+            print(f'         {row["text"][:70]!r}', file=sys.stderr)
+    return kept
+
+
+# The first URL in notes ("from https://...", "G1. from https://...", "real capture, https://...").
+_SOURCE_URL_RE = re.compile(r'(https?://[^\s;|,)]+)')
 
 
 def group_key(row: dict) -> str:
@@ -149,11 +214,13 @@ def group_key(row: dict) -> str:
     validation accuracy). Falls back to the row's own text (a singleton group) when no URL is
     recoverable from `notes`, e.g. every seed.jsonl-style hand-written row."""
     notes = row.get('notes') or ''
-    prefix = 'from '
-    if notes.startswith(prefix):
-        url = notes[len(prefix):].split(';', 1)[0].strip()
+    # The source URL is the first http(s) URL in notes. Since the D12 audit notes start with rule
+    # codes ("G1. from https://..."), so this must not require "from " at position 0 (R107: it did,
+    # and every audited row silently became its own group; seed rows say "real capture, https://").
+    m = _SOURCE_URL_RE.search(notes)
+    if m:
         try:
-            host = urlparse(url).hostname
+            host = urlparse(m.group(1)).hostname
             if host:
                 return host
         except ValueError:
@@ -168,7 +235,12 @@ def group_key(row: dict) -> str:
 # well the model generalized to one never-seen, FAQ-heavy site rather than being a broad sample —
 # a likely cause of the epoch-to-epoch metric oscillation reported by the user. This cap stops any
 # one group from doing that again; an oversized group goes to train instead, unconditionally.
+# R100: the cap is now per LABEL (a group may not carry more than this share of any label's val
+# target, floor MAX_GROUP_VAL_FLOOR rows), and groups are no longer placed largest-first. The old
+# global cap plus largest-first filled val with a few big sites: 7 operator sites and 2 social_casino
+# sites (1 of them 20 of 25 rows), so val scores measured a handful of sites. Now ~30 / 3-5 sites.
 MAX_GROUP_VAL_SHARE = 0.10
+MAX_GROUP_VAL_FLOOR = 10
 
 
 def split_stratum(row: dict) -> str:
@@ -184,30 +256,33 @@ def stratified_group_split(rows: list[dict], val_fraction: float, seed: int) -> 
     """Assigns whole SITE GROUPS (see group_key) to train or val, greedily balancing per-STRATUM
     counts (split_stratum: the label, or label/sub_tag for tagged rows, P146). Not an exact
     stratified split — exact group-stratification is a bin-packing problem — but a greedy heuristic:
-    groups are shuffled, sorted largest-first, and each whole group goes to val if it fills more of
+    groups are shuffled (random order, R100) and each whole group goes to val if it fills more of
     the strata's remaining val gaps than it overshoots (both relative to each stratum's target).
     Revisit if per-stratum val counts end up too small to trust.
-    Groups larger than MAX_GROUP_VAL_SHARE of the overall val target always go to train (R80) —
-    otherwise a single oversized group can dominate val and make its metrics unrepresentative."""
+    A group carrying more than max(MAX_GROUP_VAL_FLOOR, MAX_GROUP_VAL_SHARE x that label's val
+    target) rows of any label always goes to train (R80, per-label since R100) — otherwise a few big
+    groups dominate val and make its metrics unrepresentative."""
     groups: dict[str, list[dict]] = defaultdict(list)
     for row in rows:
-        groups[group_key(row)].append(row)
+        # By registrable domain (R103), so promo.x.com and www.x.com are one site.
+        groups[site_domain(group_key(row))].append(row)
 
     total_by_label = Counter(split_stratum(row) for row in rows)
     target_val_by_label = {label: count * val_fraction for label, count in total_by_label.items()}
     val_count_by_label = Counter()
-    max_group_size = MAX_GROUP_VAL_SHARE * sum(target_val_by_label.values())
+    target_val_by_top_label = Counter()
+    for stratum, target in target_val_by_label.items():
+        target_val_by_top_label[stratum.split('/')[0]] += target
+    max_rows_by_label = {l: max(MAX_GROUP_VAL_FLOOR, MAX_GROUP_VAL_SHARE * t) for l, t in target_val_by_top_label.items()}
 
     group_items = list(groups.items())
+    # Random order, not largest-first (R100): largest-first let a few big sites fill val.
     random.Random(seed).shuffle(group_items)
-    # Larger groups first: placing them early gives the greedy balancer more room to correct with
-    # the many small groups that follow, instead of being stuck with one big group's imbalance late.
-    group_items.sort(key=lambda kv: -len(kv[1]))
 
     train_rows, val_rows = [], []
     oversized_groups = []
     for _group_key, group_rows in group_items:
-        if len(group_rows) > max_group_size:
+        if any(n > max_rows_by_label[l] for l, n in Counter(r['label'] for r in group_rows).items()):
             train_rows.extend(group_rows)
             oversized_groups.append((_group_key, len(group_rows)))
             continue
@@ -241,9 +316,16 @@ def stratified_group_split(rows: list[dict], val_fraction: float, seed: int) -> 
 
     if oversized_groups:
         names = ', '.join(f'{k} ({n})' for k, n in oversized_groups)
-        print(f'[train] {len(oversized_groups)} group(s) exceeded MAX_GROUP_VAL_SHARE '
-              f'({MAX_GROUP_VAL_SHARE:.0%} of val target = {max_group_size:.0f} rows) and were '
-              f'forced to train instead of being eligible for val: {names}')
+        caps = ', '.join(f'{l} {n:.0f}' for l, n in max_rows_by_label.items())
+        print(f'[train] {len(oversized_groups)} group(s) exceeded the per-label val cap ({caps} rows) '
+              f'and were forced to train: {names}')
+
+    # Groups are hostnames; two subdomains of one site could still land on both sides (R103).
+    shared = {site_domain(group_key(r)) for r in train_rows} & {site_domain(group_key(r)) for r in val_rows}
+    shared.discard(None)
+    shared = {d for d in shared if not d.startswith('text:')}
+    if shared:
+        print(f'[train] WARNING: {len(shared)} domain(s) have subdomains in BOTH train and val: {sorted(shared)}')
 
     return train_rows, val_rows
 
@@ -293,7 +375,7 @@ def run_dry_run(args: argparse.Namespace) -> int:
         return 1
     summarize('all training rows (contributed.jsonl + public_corpus_*.jsonl + hard_negative_*.jsonl' + ('' if args.exclude_synthetic else ' + synthetic_*.jsonl') + ')', rows)
 
-    train_rows, val_rows = stratified_group_split(rows, args.val_fraction, args.seed)
+    train_rows, val_rows = stratified_group_split(rows, args.val_fraction, args.split_seed)
     summarize('train split', train_rows)
     summarize('val split', val_rows)
     train_groups = {group_key(r) for r in train_rows}
@@ -367,9 +449,16 @@ def run_training(args: argparse.Namespace) -> int:
         print(f'[train] no usable rows in {args.data_dir}.', file=sys.stderr)
         return 1
     summarize('all training rows', rows)
-    train_rows, val_rows = stratified_group_split(rows, args.val_fraction, args.seed)
-    summarize('train split', train_rows)
-    summarize('val split', val_rows)
+    if args.full_train:
+        # R111: the final model trains on train + val together (no split, so no split luck); the epoch
+        # count is fixed in advance from the split runs, and there is no best-epoch selection.
+        train_rows, val_rows = rows, []
+        print(f'[train] --full-train: all {len(rows)} rows are training rows, no validation split; '
+              f'fixed {args.epochs} epoch(s), last epoch is kept.')
+    else:
+        train_rows, val_rows = stratified_group_split(rows, args.val_fraction, args.split_seed)
+        summarize('train split', train_rows)
+        summarize('val split', val_rows)
 
     class_weights = torch.tensor(compute_class_weights(train_rows), dtype=torch.float32)
     print('[train] class weights: ' + ', '.join(f'{l}={w:.3f}' for l, w in zip(LABELS, class_weights.tolist())))
@@ -378,7 +467,7 @@ def run_training(args: argparse.Namespace) -> int:
 
     def to_hf_dataset(split_rows: list[dict]) -> 'Dataset':
         return Dataset.from_dict({
-            'text': [r['text'] for r in split_rows],
+            'text': [r['text'][:PRODUCTION_CHAR_CAP] for r in split_rows],
             'label': [LABEL_TO_ID[r['label']] for r in split_rows],
         }).map(
             lambda batch: tokenizer(batch['text'], truncation=True, max_length=args.max_length),
@@ -386,7 +475,7 @@ def run_training(args: argparse.Namespace) -> int:
         )
 
     train_ds = to_hf_dataset(train_rows)
-    val_ds = to_hf_dataset(val_rows)
+    val_ds = to_hf_dataset(val_rows) if val_rows else None
 
     model = AutoModelForSequenceClassification.from_pretrained(
         args.model_name,
@@ -448,14 +537,14 @@ def run_training(args: argparse.Namespace) -> int:
         warmup_steps=warmup_steps,
         weight_decay=args.weight_decay,
         lr_scheduler_type=args.lr_scheduler_type,
-        eval_strategy='epoch',
-        save_strategy='epoch',
+        eval_strategy='no' if args.full_train else 'epoch',
+        save_strategy='no' if args.full_train else 'epoch',
         # Without this, Trainer keeps a full checkpoint (model + optimizer + scheduler state, ~4-5x
         # the model's own size) per epoch forever — 3.3GB for a 4-epoch run of a 66M-param model,
         # found running this for real. 1 keeps only the checkpoint load_best_model_at_end wants.
         save_total_limit=1,
-        load_best_model_at_end=True,
-        metric_for_best_model='f1_macro',
+        load_best_model_at_end=not args.full_train,
+        metric_for_best_model=None if args.full_train else 'f1_macro',
         logging_steps=10,
         seed=args.seed,
         report_to=[],
@@ -473,8 +562,9 @@ def run_training(args: argparse.Namespace) -> int:
     )
 
     trainer.train(resume_from_checkpoint=args.resume_from_checkpoint)
-    val_metrics = trainer.evaluate()
-    print('[train] validation metrics:', val_metrics)
+    if val_ds is not None:
+        val_metrics = trainer.evaluate()
+        print('[train] validation metrics:', val_metrics)
 
     trainer.save_model(str(args.output_dir))
     tokenizer.save_pretrained(str(args.output_dir))
@@ -507,7 +597,7 @@ def run_acceptance_test(model, tokenizer, seed_path: Path) -> bool:
     row_results = []
     with torch.no_grad():
         for row in rows:
-            inputs = tokenizer(row['text'], truncation=True, max_length=DEFAULT_MAX_LENGTH, return_tensors='pt')
+            inputs = tokenizer(row['text'][:PRODUCTION_CHAR_CAP], truncation=True, max_length=DEFAULT_MAX_LENGTH, return_tensors='pt')
             inputs = {k: v.to(device) for k, v in inputs.items()}
             logits = model(**inputs).logits[0]
             probs = torch.softmax(logits, dim=-1)
@@ -576,21 +666,38 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument('--label-smoothing', type=float, default=0.0, help='label smoothing factor, 0 disables (default: %(default)s)')
     p.add_argument('--lr-scheduler-type', default='linear', help='HF lr_scheduler_type, e.g. linear/cosine (default: %(default)s)')
     p.add_argument('--seed', type=int, default=DEFAULT_SEED)
-    p.add_argument('--exclude-synthetic', action='store_true', help='skip synthetic_*.jsonl (run13_smooth was trained without them)')
+    p.add_argument('--split-seed', type=int, default=None, help='seed for the train/val split only (default: --seed). Fix it to vary --seed without moving rows between train and val')
+    p.add_argument('--full-train', action='store_true', help='train on ALL rows (train + val, no split) for exactly --epochs; for the final model once settings are fixed (R111)')
+    p.add_argument('--exclude-synthetic', action='store_true', help='skip synthetic_*.jsonl (every model since run13_smooth was trained without them)')
     p.add_argument('--resume-from-checkpoint', default=None)
     p.add_argument('--push-to-hub', action='store_true', help='upload the result to a public HF Hub repo (new_feature_plan.txt: weights are fetched by classifier-worker.js like the current model)')
     p.add_argument('--hub-model-id', default=None)
     p.add_argument('--dry-run', action='store_true', help='validate the data pipeline only; no torch/transformers/datasets import needed')
     p.add_argument('--eval-only', action='store_true', help='load --output-dir as an already-trained checkpoint and run the seed.jsonl acceptance test only, no training')
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.split_seed is None:
+        args.split_seed = args.seed
+    return args
+
+
+def run_data_checks(args: argparse.Namespace) -> bool:
+    """data_checks.py (R104): leakage / split / evaluation-set checks on exactly the data and split
+    this run would use. Training and --dry-run do not start unless every check passes."""
+    import data_checks
+    ctx = data_checks.build_context(args.data_dir, not args.exclude_synthetic, args.val_fraction, args.split_seed)
+    return data_checks.run_checks(ctx)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.dry_run:
-        return run_dry_run(args)
     if args.eval_only:
         return run_eval_only(args)
+    if not run_data_checks(args):
+        print('[train] stopped: fix the failed data check(s) above, then run again. Nothing was trained.', file=sys.stderr)
+        return 1
+    print()
+    if args.dry_run:
+        return run_dry_run(args)
     return run_training(args)
 
 

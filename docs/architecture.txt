@@ -27,9 +27,9 @@ extension/risk-score.js   pure computeRiskScore() for one origin's exposure log 
 extension/background.js   service worker: offscreen lifecycle, storage relay, toolbar "!", welcome
                       page, hijack revert, iframe->top messaging.
 extension/offscreen.html/js  hidden document: translation + orchestration of classification.
-extension/classifier-worker.js  Worker spawned by offscreen.js; runs the fine-tuned run13_smooth
-                      classifier (Transformers.js) — see section 3 and
-                      classifier_training_pipeline.txt.
+extension/classifier-worker.js  Worker spawned by offscreen.js; runs the fine-tuned classifier
+                      (Transformers.js; Hub repo named by CLASSIFIER_MODEL_ID, run24 since
+                      R112) — see section 3 and classifier_training_pipeline.txt.
 extension/popup.html/js   toolbar popup (translation downloads, exposure log, dismissed list).
 extension/welcome.html/js first-run language picker.  extension/i18n.js  shared string table.
 extension/libs/            vendored Transformers.js + ONNX wasm (MV3 forbids remote code). NOTE:
@@ -108,8 +108,8 @@ downloaded) the segment is SKIPPED (never classified untranslated) and counted i
 untranslatableCount, shown in the badge and the toolbar "!".
 Pooling: post-translation segments < 8 words are concatenated up to 40 words; a pool still
 under 4 words is dropped. Pooled results carry pooled:true (badge caveat).
-Classifier (R84): fine-tuned distilbert-base-uncased (checkpoints/run13_smooth, ONNX/int8, HF Hub),
-  3-way softmax, labels: "gambling_operator", "social_casino", NEUTRAL "non_gambling". Replaced
+Classifier (R84; live model run24_final since R112): fine-tuned distilbert-base-uncased (ONNX/int8,
+  HF Hub Neyugn08/awarenet-gambling-classifier-run24; ~1-2 s per page), 3-way softmax, labels: "gambling_operator", "social_casino", NEUTRAL "non_gambling". Replaced
   zero-shot bart-large-mnli — see docs/classifier_training_pipeline.txt for training/export detail.
   The worker calls classifier(text, CLASSIFY_OPTIONS = {top_k: null}) so every segment carries all
   3 scores (P140; top_k given to pipeline() is silently ignored — it returned the winner only until
@@ -117,11 +117,13 @@ Classifier (R84): fine-tuned distilbert-base-uncased (checkpoints/run13_smooth, 
 content.js decisions (per segment, score = gamblingReadingOf(): 1 - P(non_gambling), both gambling
 labels combined, P141; label shown = the higher gambling label, display only):
   segmentQualifies(score, text, neutral): score > FLAG_THRESHOLD (0.45) AND either
-    (a) score >= HIGH_CONFIDENCE_THRESHOLD (0.75) and beats neutral by NEUTRAL_MARGIN (0.15), or
+    (a) score >= HIGH_CONFIDENCE_THRESHOLD (0.55) and beats neutral by NEUTRAL_MARGIN (0.15) —
+        effectively score >= 0.575, or
     (b) GAMBLING_KEYWORDS matches the text (no margin needed).
-    Hand-tuned by eye after R84 (0.75/0.85/0.15 for the zero-shot model), then checked on labeled
-    data at segment level and kept (P147). Only HIGH changes solo results in practice.
-  decideTextFlag(): page flags if >= 2 segments qualify or one is >= 0.75; displayed label and
+    Hand-tuned by eye after R84 (0.75/0.85/0.15 for the zero-shot model), checked on labeled data
+    at segment level and kept (P147, run17); HIGH 0.75 -> 0.55 for run24 from its test-set sweep
+    (P149, R113). Only HIGH changes solo results in practice.
+  decideTextFlag(): page flags if >= 2 segments qualify or one is >= HIGH (0.55); displayed label and
     score = the highest-scoring qualifying segment's. Do not trust the
     gambling_operator-vs-social_casino label beyond "gambling-related" (the two swap on the same
     content).
@@ -243,17 +245,22 @@ Dismissed origins skip everything; the top frame's relay listener is registered 
 ------------------------------------------------------------------------------------------
 Dev-only; never shipped — classifier-worker.js fetches the trained model from the HF Hub. Full
 design, data and commands: docs/classifier_training_pipeline.txt; labeling rules: label_policy.txt.
-Production model run13_smooth; retrained candidate run17_r90 (R91) not deployed.
+Production model run24_final (Hub, R112); rollback run17 (Hub) or run13_smooth (local + Hub).
 training/collector/ (Node + Playwright; `npm install` there):
   extract.js  slices the EXTRACTION_CORE region of content.js (between the START/END markers) and
               injects it into every frame of a page, so training data uses production extraction.
               Keep the region DOM-only and keep extractAdSignals/extractCanvasGameSignals in it.
               Iframes receive the top page's {url,title,size} (stand-in for GET_TAB_IDENTITY).
   interactive.js  headed browser, Alt+C captures the current page (any frame) to
-              training/data/collected_raw.jsonl. Persistent profile lives OUTSIDE the repo
+              training/data/collected_raw.jsonl. Frames get only the Alt+C listener; the extraction
+              code is injected at capture time, and Cloudflare challenge pages/frames are never
+              touched (R97). --channel=chrome uses installed Google Chrome (own profile dir).
+              Persistent profile lives OUTSIDE the repo
               (~/.risk-ext-collector/chrome-profile/; USER_DATA_DIR in extract.js, shared with
               translate.js).
-  automated.js  headless, visits training/urls.txt (a bare domain gets https:// prepended). Each
+  automated.js  headless, visits training/urls.txt, or another list with --urls <file>
+              (training/urls_short_text.txt, urls_operators_top100.txt, urls_social_casino.txt); a
+              bare domain gets https:// prepended. Each
               URL runs in its OWN browser context (visitUrl), closed afterwards, so one site's
               late redirect cannot cancel the next navigation; a site that has not reached
               domcontentloaded in 5 s (NAV_TIMEOUT_MS) is skipped. Captures of bot checks/WAF
@@ -272,17 +279,20 @@ training/collector/ (Node + Playwright; `npm install` there):
 training/label_cli.js  terminal labeler: shows translated candidates, appends labels to
               training/data/contributed.jsonl. Only translated text is shown (English-only model).
 Never modify or delete training/data/collected_raw.jsonl during tests (real user data).
-training/train.py (+ --exclude-synthetic), export_onnx.py, publish_to_hub.py, the bootstrap data
-              builders. Not built: training/label.py (LLM pre-label).
-training/threshold_eval/  evaluate.js scores seed.jsonl + a val set with any exported int8 model
-              (--model-dir) through the real content.js decision functions, and sweeps
-              FLAG/HIGH/MARGIN. Output in out/ (gitignored). See its README.md.
+training/train.py (--exclude-synthetic, --split-seed, --full-train), data_checks.py (pre-training
+              leakage/split checks; any failure blocks training; unit tests in training/tests/),
+              build_test_set.py (the frozen site-level test set), export_onnx.py, publish_to_hub.py,
+              the bootstrap data builders. Not built: training/label.py (LLM pre-label).
+training/threshold_eval/  evaluate.js scores seed.jsonl + a val file (--val-file: test set,
+              regression set, reference file) with the LIVE model by default (CLASSIFIER_MODEL_ID) or
+              a local export (--model-dir), through the real content.js decision functions, and
+              sweeps FLAG/HIGH/MARGIN. Output in out/ (gitignored). See its README.md.
 
 
 10. CONVENTIONS AND HOW-TO
 --------------------------
-- Only the classifier's FLAG/HIGH/MARGIN were checked on labeled data (segment level, P147); every
-  other threshold is a reasoned placeholder. Most fixes were verified on synthetic pages or the
+- Only the classifier and its FLAG/HIGH/MARGIN were checked on labeled data (segment level; the
+  test set, P147); every other threshold is a reasoned placeholder. Most fixes were verified on synthetic pages or the
   reporter's page, not re-verified live. Say so when reporting results.
 - Every code change is logged in docs/changes.txt; decisions/root causes in improvements.txt.
   Keep write-ups short (facts, numbers, bullets).

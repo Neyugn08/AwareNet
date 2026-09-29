@@ -1,0 +1,78 @@
+# Short-text hard negatives (P148 fix 1, R94): pages whose headings/titles are short, unfamiliar
+# non_gambling text of the kinds that false-flagged on real sites (improvements.txt 1.7h).
+# Run: cd training/collector && node automated.js --urls ../urls_short_text.txt
+# Captures are labeled into training/data/hard_negative_short_titles.jsonl (label_policy.txt N9).
+# Deliberately EXCLUDED, to keep training/data/regression_realsite_fp.jsonl a fair held-out check:
+# the regression rows' own pages and titles — Casino Royale, JoJo, Re:Zero, Iruma-kun, Love Live,
+# Hell Mode, Lv999, AnimeVietSub, Phimmoi, the "casino"/"royale" dictionary and pronunciation
+# pages, "5 Roll", "Roll A Dice". Captured segments that are near-duplicates of a regression row are
+# dropped at labeling time as well.
+
+# --- anime / TV / film titles (romanized titles, "(year)", "Season N") ---
+https://myanimelist.net/anime/season/2025/fall
+https://myanimelist.net/anime/season/2025/summer
+https://myanimelist.net/topanime.php
+https://myanimelist.net/topmanga.php
+https://www.livechart.me/
+https://kitsu.app/anime
+https://www.novelupdates.com/series-ranking/
+https://www.imdb.com/chart/top/
+https://www.imdb.com/chart/toptv/
+https://www.themoviedb.org/tv/top-rated
+https://www.themoviedb.org/movie/top-rated
+https://mydramalist.com/shows/top
+https://en.wikipedia.org/wiki/List_of_isekai_works
+https://en.wikipedia.org/wiki/List_of_anime_films
+https://www.fptplay.vn/
+https://vieon.vn/
+https://www.galaxyplay.vn/
+
+# --- films and books with gambling words (media text is non_gambling, N9) ---
+https://en.wikipedia.org/wiki/Rounders_(film)
+https://en.wikipedia.org/wiki/The_Gambler_(novel)
+https://en.wikipedia.org/wiki/The_Gambler_(2014_film)
+https://en.wikipedia.org/wiki/21_(2008_film)
+https://en.wikipedia.org/wiki/Uncut_Gems
+https://en.wikipedia.org/wiki/Molly%27s_Game
+https://en.wikipedia.org/wiki/The_Cincinnati_Kid
+https://en.wikipedia.org/wiki/Ocean%27s_Eleven
+https://en.wikipedia.org/wiki/Kakegurui
+https://www.imdb.com/find/?q=jackpot
+https://www.imdb.com/find/?q=gambler
+https://www.goodreads.com/search?q=gambler
+
+# --- dice rollers, board games, RPG-style titles, spin-the-wheel tools ---
+https://www.random.org/dice/
+https://dice.run/
+https://wheelofnames.com/
+https://pickerwheel.com/
+https://www.classtools.net/random-name-picker/
+https://boardgamegeek.com/browse/boardgame
+https://en.wikipedia.org/wiki/Yahtzee
+https://en.wikipedia.org/wiki/Liar%27s_dice
+https://en.wikipedia.org/wiki/Dice
+https://store.steampowered.com/search/?term=dice
+https://store.steampowered.com/tags/en/RPG/
+https://play.google.com/store/search?q=board%20game&c=apps
+https://www.crazygames.com/t/dice
+https://poki.com/en/board
+https://www.royalroad.com/fictions/best-rated
+
+# --- dictionary, pronunciation, Wikipedia, search pages for gambling words ---
+https://www.merriam-webster.com/dictionary/jackpot
+https://www.merriam-webster.com/dictionary/roulette
+https://www.merriam-webster.com/dictionary/gamble
+https://dictionary.cambridge.org/dictionary/english/wager
+https://dictionary.cambridge.org/dictionary/english/lottery
+https://www.collinsdictionary.com/dictionary/english/blackjack
+https://www.howtopronounce.com/jackpot
+https://youglish.com/pronounce/roulette/english
+https://en.wikipedia.org/wiki/Roulette
+https://en.wikipedia.org/wiki/Poker
+https://en.wikipedia.org/wiki/Slot_machine
+https://en.wikipedia.org/wiki/Lottery
+https://www.google.com/search?q=roulette+meaning
+https://www.google.com/search?q=poker+rules
+https://www.bing.com/search?q=jackpot+meaning
+https://www.bing.com/search?q=the+gambler+1974+film
+https://html.duckduckgo.com/html/?q=blackjack+history

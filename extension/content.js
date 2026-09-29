@@ -168,13 +168,16 @@ const GAMBLING_OPERATOR_LABEL = 'gambling_operator';
 // site") would be wrong.
 const SOCIAL_CASINO_LABEL = 'social_casino';
 // Thresholds for the fine-tuned model's 3-way softmax scores (sum to 1 across the three labels).
-// Hand-tuned by eye after the run13_smooth swap (were 0.75/0.85 for the zero-shot model), then checked
-// at SEGMENT level on seed.jsonl + held-out rows (training/threshold_eval/, R86-R91) and kept (P147):
-// within ~0.01 F1 of each set's best sweep point, and the best points differ between sets. Page-level
-// behavior is unmeasured. GAMBLING_KEYWORDS remains as a safety net.
+// History: 0.75/0.85 for the zero-shot model; 0.45/0.75/0.15 hand-tuned after the run13 swap and
+// kept after a labeled sweep on run17 (P147). R113 (user decision): HIGH 0.75 -> 0.55 for run24 —
+// the best test-set sweep point (solo F1 0.881 -> 0.893: +4 caught, +2 false flags), seed near its
+// best, the real-site regression set unchanged. Measured at SEGMENT level only; page-level behavior
+// is unmeasured. GAMBLING_KEYWORDS remains as a safety net.
 const FLAG_THRESHOLD = 0.45;
-// A single segment at or above this can flag the page alone; below it needs corroboration.
-const HIGH_CONFIDENCE_THRESHOLD = 0.75;
+// A single segment at or above this can flag the page alone; below it needs corroboration. With
+// NEUTRAL_MARGIN 0.15 the confidence path (a) effectively starts at 0.575 (score - neutral >= 0.15
+// with neutral = 1 - score); a keyword-path segment (b) flags alone from 0.55.
+const HIGH_CONFIDENCE_THRESHOLD = 0.55;
 // A gambling label must beat the segment's own neutral score by this margin to qualify on
 // confidence alone (path a of segmentQualifies). A keyword match bypasses it (path b, P8):
 // "Lucky Coins - Free Social Casino Game" scored social .881 vs neutral .787.

@@ -4,7 +4,7 @@ Transformers.js expects (config.json, tokenizer files, onnx/model_quantized.onnx
 classifier-worker.js loads by Hub id. See docs/classifier_training_pipeline.txt sections 6 and 8.
 
 Usage:
-  training/.venv/bin/python training/export_onnx.py --checkpoint checkpoints/run13_smooth --output-dir checkpoints/run13_smooth_onnx
+  training/.venv/bin/python training/export_onnx.py --checkpoint checkpoints/run24_final --output-dir checkpoints/run24_final_onnx
 
 Installing optimum[onnxruntime] downgraded this venv's transformers from 5.17.0 to 4.57.6 and
 huggingface_hub similarly (pip's resolver, not a manual choice) — re-verified train.py still works

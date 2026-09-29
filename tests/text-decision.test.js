@@ -38,7 +38,8 @@ const chk = (n, c, x) => { if (!c) failures++; console.log(`${c ? 'PASS' : 'FAIL
     return {
       splitG,
       splitFlag: decideTextFlag([split]),
-      oneLabelTwoSegments: decideTextFlag([res('a b c d', 0.5, 0.05, 0.45), res('e f g h', 0.4, 0.2, 0.4)]),
+      // Both scores between FLAG (0.45) and HIGH (0.55 since R113), no keyword: neither qualifies.
+      oneLabelTwoSegments: decideTextFlag([res('a b c d', 0.45, 0.05, 0.5), res('e f g h', 0.3, 0.22, 0.48)]),
       winnerOnlyG: gamblingReadingOf(winnerOnly),
       kwFlag: decideTextFlag([kw]),
       kwPair: decideTextFlag([kw, res('Poker night returns next Friday again', 0.3, 0.2, 0.5)]),

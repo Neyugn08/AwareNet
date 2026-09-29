@@ -4,9 +4,8 @@
 // Zero drift by construction:
 //   - model: extension/libs/transformers.web.min.js + ort-wasm in headless Chromium, the same
 //     pipeline() call and options as extension/classifier-worker.js, and its call-time
-//     CLASSIFY_OPTIONS (read from the worker source, P140), weights from the local
-//     training/checkpoints/run13_smooth_onnx (the directory publish_to_hub.py uploaded; --hub
-//     fetches the Hub copy instead);
+//     CLASSIFY_OPTIONS (read from the worker source, P140), weights by default from the Hub repo the
+//     worker's CLASSIFIER_MODEL_ID names (the live model), or a local export with --model-dir;
 //   - decisions: the real extension/content.js injected with a stubbed chrome; gamblingReadingOf() /
 //     segmentQualifies() / decideTextFlag() are called directly (the P141 combined score included). Its three threshold consts are
 //     rewritten to `let` in the injected copy so the sweep can reassign them (bodies untouched);
@@ -14,7 +13,7 @@
 // One mode: exactly what the extension does now. (Until R88 it also compared the winner-only output
 // of the P140 bug and a P141 preview; those are production now — see docs/changes.txt R86/R88.)
 // Rows are single segments, so this measures SEGMENT qualification, not page decisions.
-// Usage: node training/threshold_eval/evaluate.js [--hub] [--no-val] [--resplit] [--include-synthetic]
+// Usage: node training/threshold_eval/evaluate.js [--no-val] [--resplit] [--include-synthetic]
 //          [--model-dir <export_onnx.py output dir>] [--val-file <jsonl>]
 'use strict';
 
@@ -31,18 +30,32 @@ const optValue = (name) => {
   const i = argv.indexOf(name);
   return i === -1 ? null : argv[i + 1];
 };
-// --model-dir: any export_onnx.py output dir (default: the production model's export).
-const LOCAL_MODEL_DIR = path.resolve(optValue('--model-dir') || path.join(REPO, 'training', 'checkpoints', 'run13_smooth_onnx'));
-const MODEL_NAME = path.basename(LOCAL_MODEL_DIR);
+// The live model: read from classifier-worker.js so this never scores a stale one (R106: it was
+// hardcoded to run13's repo after the extension had moved to run17).
+function productionModelId() {
+  const src = fs.readFileSync(path.join(EXT_DIR, 'classifier-worker.js'), 'utf8');
+  const m = src.match(/const CLASSIFIER_MODEL_ID = '([^']+)';/);
+  if (!m) throw new Error('classifier-worker.js: CLASSIFIER_MODEL_ID not found — update threshold_eval/evaluate.js');
+  return m[1];
+}
+const HUB_MODEL_ID = productionModelId();
+// --model-dir: score a local export_onnx.py output dir instead of the production Hub model.
+const MODEL_DIR_ARG = optValue('--model-dir');
+const LOCAL_MODEL_DIR = MODEL_DIR_ARG ? path.resolve(MODEL_DIR_ARG) : null;
+const MODEL_NAME = LOCAL_MODEL_DIR ? path.basename(LOCAL_MODEL_DIR) : null;
 // --val-file: score this jsonl as the val set instead of dump_val.py's run13 split.
 const VAL_FILE = optValue('--val-file');
-const HUB_MODEL_ID = 'Neyugn08/awarenet-gambling-classifier-first-version';
 const SEED_PATH = path.join(REPO, 'training', 'data', 'seed.jsonl');
 const OUT_DIR = path.join(__dirname, 'out');
 const VAL_PATH = path.join(OUT_DIR, 'val.jsonl');
 
 const args = new Set(argv);
-const USE_HUB = args.has('--hub');
+// Default: the production model from the Hub (--hub says so explicitly); --model-dir: a local export.
+const USE_HUB = !LOCAL_MODEL_DIR;
+if (LOCAL_MODEL_DIR && args.has('--hub')) {
+  console.error('[threshold-eval] --hub and --model-dir are exclusive');
+  process.exit(1);
+}
 const WITH_VAL = !args.has('--no-val');
 
 const NEUTRAL = 'non_gambling';
@@ -139,6 +152,28 @@ function prf(rows, key) {
   const f1 = precision + recall ? (2 * precision * recall) / (precision + recall) : 0;
   return { tp, fp, fn, tn, precision, recall, f1 };
 }
+// 3-label metrics on the top label (argmax) — the primary comparison between models (user priority,
+// 2026-09-27): an operator <-> social_casino swap is an error even though the page is still flagged.
+const LABELS3 = ['gambling_operator', NEUTRAL, 'social_casino'];
+function threeClass(rows) {
+  const confusion = Object.fromEntries(LABELS3.map((t) => [t, Object.fromEntries(LABELS3.map((p) => [p, 0]))]));
+  for (const r of rows) confusion[r.label][r.full.labels[0]]++;
+  const perClass = {};
+  for (const l of LABELS3) {
+    const tp = confusion[l][l];
+    const predicted = LABELS3.reduce((n, t) => n + confusion[t][l], 0);
+    const actual = LABELS3.reduce((n, p) => n + confusion[l][p], 0);
+    const precision = predicted ? tp / predicted : 0;
+    const recall = actual ? tp / actual : 0;
+    perClass[l] = { precision, recall, f1: precision + recall ? (2 * precision * recall) / (precision + recall) : 0, support: actual };
+  }
+  // Macro average over labels present in the set (a label with no rows would otherwise count as 0).
+  const present = LABELS3.filter((l) => perClass[l].support > 0);
+  const macro = (k) => present.reduce((a, l) => a + perClass[l][k], 0) / Math.max(1, present.length);
+  const accuracy = rows.filter((r) => r.full.labels[0] === r.label).length / Math.max(1, rows.length);
+  return { accuracy, macro: { precision: macro('precision'), recall: macro('recall'), f1: macro('f1') }, perClass, confusion };
+}
+
 const fmt = (x) => x.toFixed(3);
 const fmtPrf = (m) => `P ${fmt(m.precision)} R ${fmt(m.recall)} F1 ${fmt(m.f1)} (tp ${m.tp} fp ${m.fp} fn ${m.fn} tn ${m.tn})`;
 const snippet = (t) => (t.length > 110 ? t.slice(0, 107) + '...' : t).replace(/\s+/g, ' ');
@@ -148,7 +183,7 @@ const snippet = (t) => (t.length > 110 ? t.slice(0, 107) + '...' : t).replace(/\
 (async () => {
   const t0 = Date.now();
   if (!USE_HUB && !fs.existsSync(path.join(LOCAL_MODEL_DIR, 'onnx', 'model_quantized.onnx'))) {
-    console.error(`[threshold-eval] ${LOCAL_MODEL_DIR}/onnx/model_quantized.onnx missing — rerun with --hub`);
+    console.error(`[threshold-eval] ${LOCAL_MODEL_DIR}/onnx/model_quantized.onnx missing — run export_onnx.py, or drop --model-dir to score the production model`);
     process.exit(1);
   }
   fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -183,7 +218,12 @@ const snippet = (t) => (t.length > 110 ? t.slice(0, 107) + '...' : t).replace(/\
   for (const ds of datasets) {
     const scored = await page.evaluate(async (texts) => {
       const out = [];
-      for (const t of texts) out.push(window.__toZeroShotShape(t, await window.__clf(t, window.__classifyOptions)));
+      // Production cuts every segment to 500 characters before classifying (offscreen.js CLASSIFY_TEXT,
+      // `.slice(0, 500)`); the classifier and the keyword path see only that part (R100).
+      for (const full of texts) {
+        const t = full.slice(0, 500);
+        out.push(window.__toZeroShotShape(t, await window.__clf(t, window.__classifyOptions)));
+      }
       return out;
     }, ds.rows.map((r) => r.text));
     ds.rows = ds.rows.map((r, i) => ({ text: r.text, label: r.label, subTags: r.sub_tags || [], notes: r.notes || '', full: scored[i] }));
@@ -225,6 +265,19 @@ const snippet = (t) => (t.length > 110 ? t.slice(0, 107) + '...' : t).replace(/\
     const argmaxCorrect = rows.filter((r) => r.full.labels[0] === r.label).length;
     const labelCounts = [...new Set(rows.map((r) => r.full.labels.length))];
     log(`- argmax accuracy: ${argmaxCorrect}/${rows.length}; labels per row: ${labelCounts.join('/')} (must be 3, P140)`);
+
+    // 3-label classification (top label) — read this first when comparing models
+    const tc = threeClass(rows);
+    dsReport.threeClass = tc;
+    log();
+    log('### 3-label classification (top label)');
+    log(`- accuracy ${fmt(tc.accuracy)}; macro P ${fmt(tc.macro.precision)} R ${fmt(tc.macro.recall)} F1 ${fmt(tc.macro.f1)} (over labels present in this set)`);
+    log('| true \\ predicted | gambling_operator | non_gambling | social_casino | support | precision | recall | F1 |');
+    log('|---|---|---|---|---|---|---|---|');
+    for (const l of LABELS3) {
+      const pc = tc.perClass[l];
+      log(`| ${l} | ${LABELS3.map((p) => tc.confusion[l][p]).join(' | ')} | ${pc.support} | ${fmt(pc.precision)} | ${fmt(pc.recall)} | ${fmt(pc.f1)} |`);
+    }
 
     // score distributions (full mode)
     log();
@@ -334,8 +387,8 @@ const snippet = (t) => (t.length > 110 ? t.slice(0, 107) + '...' : t).replace(/\
   const secs = ((Date.now() - t0) / 1000).toFixed(0);
   log();
   log(`Runtime: ${secs} s.`);
-  // Default model keeps the plain names; any other --model-dir/--val-file gets its own files.
-  const suffix = [MODEL_NAME !== 'run13_smooth_onnx' ? MODEL_NAME : '', VAL_FILE ? path.basename(VAL_FILE, '.jsonl') : ''].filter(Boolean).join('.');
+  // The production model keeps the plain names; a --model-dir model and a --val-file get their own.
+  const suffix = [MODEL_NAME || '', VAL_FILE ? path.basename(VAL_FILE, '.jsonl') : ''].filter(Boolean).join('.');
   const base = suffix ? `.${suffix}` : '';
   fs.writeFileSync(path.join(OUT_DIR, `report${base}.md`), md.join('\n') + '\n');
   fs.writeFileSync(path.join(OUT_DIR, `results${base}.json`), JSON.stringify(report, null, 1));
