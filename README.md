@@ -11,11 +11,15 @@ browser (the model weights are downloaded once from the Hugging Face Hub and cac
   removed — leaf elements deleted, popup overlays hidden.
 - **Social casino games** rendered in `<canvas>` (e.g. Facebook Instant Games) are detected from DOM
   attributes and from page identity (hostname/title) + a game-sized canvas, including inside iframes.
-- **Redirect hijacks** (a click anywhere sends the tab to a gambling site) are reverted or closed.
+- **Redirect hijacks** (a click anywhere sends the tab to a gambling site) are reverted or closed;
+  a site counts as gambling by its hostname (keywords, known operator domains, brand shapes).
 - A badge stack (bottom-right) reports what was found; each badge can be closed, and a site can be
-  dismissed ("Not gambling? Don't check this site again"). A counts-only exposure log per site is
-  shown in the toolbar popup. A per-site risk *score* is computed in shadow mode (console log
-  only; no UI yet).
+  dismissed ("Không phải nội dung cờ bạc? Đừng kiểm tra trang này nữa").
+- **Explanation, not blocking:** a flagged badge's question ("Trang này có thể đang thao túng bạn
+  thế nào?") opens a panel with what triggered it and one of 15 sourced cards on how the house
+  manipulates players (series, "you can do something" line, "Xem thêm" for the evidence).
+- A counts-only exposure log per site (flagged visits, visible time, removed ads) is shown in the
+  toolbar popup. A per-site risk *score* is computed in shadow mode (console log only; no UI yet).
 
 First audience is Vietnamese speakers; the UI is bilingual (a first-run page picks Vietnamese or
 English; console logs stay English).
@@ -30,7 +34,10 @@ English; console logs stay English).
 - `docs/classifier_training_pipeline.txt` — the fine-tuned classifier's data/training/export/
   integration design, and its known limitations.
 - `docs/label_policy.txt` — the rules training rows are labeled by (decided 2026-09-27, revised 2026-09-29).
+- `docs/edu_intervention_proposal.txt` — the educational layer: evidence, copy rules, what is built
+  (explainer panel + cards) and the planned tiers.
 - `docs/testing.md` — automated suites and the manual protocol.
+- `training/hijack_eval/README.md` — how the redirect matcher is evaluated (Tranco top sites).
 
 ## Install (load unpacked)
 

@@ -2,8 +2,8 @@ CHANGE LOG
 ==========
 
 Chronological, WHAT changed (why: improvements.txt; how it works now: architecture.txt).
-APPEND a round here for every code change, without being asked. Condensed 2026-09-20 and
-2026-09-29; every round and its P-numbers / root causes survive, narrative did not (full text in git
+APPEND a round here for every code change, without being asked. Condensed 2026-09-20,
+2026-09-29 and 2026-10-08; every round and its P-numbers / root causes survive, narrative did not (full text in git
 history). Unless a line says CONFIRMED, extension behavior was verified on the reporter's evidence or
 synthetic pages only; classifier numbers come from labeled data (training/threshold_eval).
 
@@ -194,26 +194,64 @@ R111 train.py --full-train (train + val, fixed epochs, last epoch kept). checkpo
     test macro F1 0.861 (op 0.834 / non 0.928 / social 0.820), solo P 0.873 R 0.889, regression 2/27.
     checkpoints/run23 deleted.
 
-R112 (09-29) run24 LIVE and docs reorganized.
-    - The user published run24_final (Neyugn08/awarenet-gambling-classifier-run24, CLASSIFIER_MODEL_ID
-      in extension/classifier-worker.js) and tested it live: ~1-2 s per page; results in
-      improvements.txt 1.8 (correct on reference/search/media/tool pages, Midnite, a Facebook casino-
-      games list; wrong on "make money online" pages, Faker's esports prize money, a Yu-Gi-Oh! event).
-    - 4 of the reported false positives added to regression_realsite_fp.jsonl (27 -> 31 rows,
-      non_gambling, human). Two others are gambling_operator under the CURRENT operator indicator
-      (money + playing games / tournament winning) and wait for a policy decision (improvements 1.8).
-    - Docs condensed and brought current (run24 live everywhere); code comments updated.
-
-R113 (09-29) Thresholds FLAG 0.45 / HIGH 0.55 / MARGIN 0.15 (HIGH was 0.75), user decision from run24's sweep
-    (improvements.txt 1.1). run24 int8, solo (one segment flags the page): test 279 P 0.873 R 0.889
-    F1 0.881 -> P 0.862 R 0.926 F1 0.893 (+4 caught, +2 false flags); seed F1 0.933 -> 0.935;
-    regression (31) 6 flag either way. With MARGIN 0.15 the confidence path effectively starts at
-    0.575. content.js constant + comment; tests/text-decision.test.js: the "below HIGH, no keyword"
-    case moved from 0.55/0.60 to 0.50/0.52 (its premise, not the logic, changed). run23 reports
-    deleted from threshold_eval/out.
+ROUNDS 112-137 (09-29 to 10-07; condensed 2026-10-08)
+R112 run24_final LIVE (user published; ~1-2 s/page; live results improvements 1.8); 4 live false
+    positives added to regression_realsite_fp.jsonl (27 -> 31); docs condensed.
+R113 Thresholds FLAG 0.45 / HIGH 0.55 / MARGIN 0.15 (HIGH was 0.75; P149, run24 sweep): test solo F1
+    0.881 -> 0.893 (+4 caught, +2 false flags); text-decision.test.js premise moved to 0.50/0.52.
+R114 Docs: P150 (redirect regex) and P151 (2-segment page rule) analysed. R115 Docs: live test of P142
+    — reloads inflate flagged loads, pagehide flush lost on tab close; P152/P153 proposed.
+R116 P152 visits (one per tab + host per 30 min) + P153 exposure writes via background.js
+    (RECORD_EXPOSURE, new extension/exposure-log.js shared with content.js); tests
+    exposure-background.test.js (fails on the old code) + visible-time E/F. R116b: a deduped visit
+    logged the shadow score 15 s late (no write) -> logged at once.
+R117 Visit dedupe moved to background.js + chrome.storage.session (the page's sessionStorage outlived
+    a reinstall: 0 visits for 30 min, live); ads excluded from behavioural exposure ('flagged' and
+    visible time use text || canvas flags only; adsRemoved still counted).
+R118 SPA route detection: Navigation API currententrychange + popstate + 1 s href check (the P87
+    history wrapper never saw the page's calls from the isolated world; Facebook routes never
+    rescanned); exposure-background S1-S4 on the real extension.
+R119 P150 built: extension/gambling-host.js (hostname-only matcher; known-domain list from
+    training/hijack_eval/build_known_domains.py; eval training/hijack_eval/evaluate.js): Tranco top-10k
+    precision 20.2% -> 98.4%, hand-picked negatives 14 FP -> 0; tests gambling-host.test.js, hijack
+    H3/H4.
+R120 Docs: docs/edu_intervention_proposal.txt (educational layer E1-E6, ~25 sources).
+R121 E1 explainer panel on flagged badges + new extension/edu-cards.js (6 cards) +
+    tests/edu-explainer.test.js.
+R122 makeButton() resets page button CSS for every badge/panel button (CTA misplaced on a real site);
+    one card per category for shared mechanisms.
+R123-R129 Card and copy rounds (user + 3 LLM reviews): 15 cards (gambler's fallacy, illusion of
+    control, demo payouts, loss chasing, bonus wagering, losses disguised as wins, DigiPlus ad spend,
+    DraftKings payback, Skinner pigeons...); no Decree 147 card for operators; E2 rotation
+    (orderEduCards: unseen first, least recently shown, never the last card first) + local counters
+    eduStats (R125); curiosity-gap titles, money in đồng, short source + full ref, icon (R126);
+    natural Vietnamese pass, no "bạn phải" (R127); 3 sentences allowed with a context sentence
+    (R128); bigger fonts 12 -> 14 px (R129).
+R130 Docs: card v2 design (one message "the house designs this trick", harm + efficacy line,
+    "Xem thêm", series tags, emotional arc); fear rule revised (harm allowed with efficacy).
+R131 Badge CTA = footer strip with a question per kind ("Trang này có thể đang thao túng bạn thế
+    nào?" / "Quảng cáo này đang dùng chiêu gì?"); card drafts written EN-first, VI composed.
+R132 Card v2 built: efficacy + more fields, series tags (eduSeriesNumber), "Xem thêm" toggle, counter
+    `expanded`; rikvip card added, ads_payback folded into ads_economics; no "slot" in VI.
+R133 Badge messages capitalized at render (capitalizeFirst), new VI labels, label-explanation line
+    removed from the panel, series "Thủ đoạn của nhà cái", trigger quote scrollable; copy fixes.
+R134 Copy fixes (Facebook card-game examples, "Không phải nội dung cờ bạc?").
+R135 Docs: card review notes (mechanism cards = core, number cards = hooks; pigeon card kept).
+R136 Series reordered (strongest mechanism cards up); hook rule (efficacy line has no number, test
+    L7); per-card counters closedFastByCard / expandedByCard; hijack.test.js H0 polls up to 3 s
+    (flaked 2 of 3 full runs).
+R137 training/label_cli.js --review: blind, in-place, resumable human review of already-labeled rows
+    (default the test set; backups in data/backup_review/; npm run review).
+R138 (10-08) Docs condensed (shared docs ~2,830 -> ~2,100 lines): edu proposal rewritten around the built
+    state (card drafts dropped — edu-cards.js holds the text; sections 1-10, source numbers kept),
+    changes R112-R137 condensed, improvements 1.6b rewritten and P150 moved into 1.4, architecture
+    badges/explainer section restructured; README, testing.md, new_feature_plan status updated.
+    Stale names fixed in code comments and test labels ("Why?" -> CTA strip, "Chiêu" -> "Thủ đoạn",
+    "Another tip" -> "Xem thẻ khác", "proposal 6b" / "improvements 1.10" refs). run-all: 12/12 pass.
 
 NOT IMPLEMENTED (see improvements.txt sections 2-3 and new_feature_plan.txt)
-P9, P11, P14b/c, P20-P23 speed, P26, P99, P139; risk-scoring tiers 1-3 (PR-3..PR-5); P148 items 2-3.
+P9, P11, P14b/c, P20-P23 speed, P26, P99, P139, P151; risk-scoring tiers 1-3 (PR-3..PR-5) = education
+E3-E6; card `role` field and per-card check questions (edu proposal section 6); P148 items 2-3.
 Reverted and to be redesigned, not resurrected: PP (general hijack), P92, P95/P100/P104/P107, P116
 text half, P71.
 
@@ -225,4 +263,8 @@ labeled evaluation. Confirmed live by the user: built-in translator, gambling re
 and run24 (R112) classifiers, fast reloads (R84b). Everything from P117 on (identity path, iframe
 identity, blank frames, badge relay, panel dismissal) and R85-R91's extension changes were verified on
 synthetic pages / the real extension in headless Chromium only. Memory cost of extra blank-frame
-instances, DoubleDown's real layout and fullscreen-iframe badge behavior are unmeasured.
+instances, DoubleDown's real layout and fullscreen-iframe badge behavior are unmeasured. R116-R137
+(exposure tracking, SPA detection, hijack matcher, explainer panel and cards) were tested in headless
+Chromium on the real extension; the user's live checks found the bugs fixed in R116-R118 and R122,
+but the fixes themselves (tab-close flush, reinstall case, Facebook routes) are not yet re-confirmed
+live.

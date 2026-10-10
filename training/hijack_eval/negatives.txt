@@ -1,0 +1,66 @@
+# Hand-picked NOT-gambling URLs for the P150 evaluation (one per line). Must never be reverted or
+# closed. Sources: non_gambling-only hosts in training/data that are not operator sites, anti-gambling
+# and regulator sites (they say "gambling" in the hostname), and P150's ordinary words/versions in
+# hostnames AND paths (the old regex read paths: link to /wiki/Poker in a new tab was closed).
+# Anti-gambling / regulators
+https://www.gambleaware.org/
+https://www.gamcare.org.uk/
+https://responsiblegambling.org/
+https://www.gamblingwithlives.org/
+https://www.greo.ca/
+https://igamingontario.ca/
+https://www.gamblingtherapy.org/
+https://www.begambleaware.org/
+https://www.gamblersanonymous.org/
+# training/data non_gambling hosts (not operator sites)
+https://animevietsub.zip/
+https://en.wikipedia.org/wiki/Main_Page
+https://fptplay.vn/
+https://galaxyplay.vn/
+https://html.duckduckgo.com/
+https://myanimelist.net/
+https://mydramalist.com/
+https://pickerwheel.com/
+https://play.google.com/store
+https://poki.com/
+https://vieon.vn/
+https://wheelofnames.com/
+https://www.classtools.net/
+https://www.fancode.com/
+https://www.goodreads.com/
+https://www.google.com/
+https://www.bing.com/
+https://www.howtopronounce.com/
+https://www.imdb.com/
+https://www.livechart.me/
+https://www.merriam-webster.com/
+https://www.nguyenkim.com/
+https://www.random.org/
+https://www.royalroad.com/
+https://www.themoviedb.org/
+https://www.yugioh-card.com/
+https://youglish.com/
+# P150 words and versions (hostnames and paths)
+https://en.wikipedia.org/wiki/Tibet
+https://en.wikipedia.org/wiki/Poker
+https://en.wikipedia.org/wiki/Slot_machine
+https://www.microsoft.com/windows11
+https://www.apple.com/iphone15
+https://www.who.int/covid19
+https://www.billboard.com/charts/top100
+https://calendly.com/booking/slots
+https://abc.xyz/
+https://www.alphabet.com/
+https://www.sherbet.com/
+https://www.darwin.gov.au/
+https://www.cloud9.gg/
+https://www.office365.com/
+https://www.news24.com/
+https://www.betterhelp.com/
+https://www.bethesda.net/
+https://www.timeslot.com/
+https://www.chatroulette.com/
+https://www.samsclub.com/
+https://www.1688.com/
+https://www.99acres.com/
+https://www.cygwin.com/

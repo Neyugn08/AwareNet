@@ -23,7 +23,7 @@ const RISK_BASELINE_RATE_FLOOR = 0.01;
 // Tier lower bounds: tier 0 < 25 <= tier 1 < 60 <= tier 2 < 85 <= tier 3.
 const RISK_TIER_BOUNDS = [25, 60, 85];
 
-// YYYY-MM-DD in local time, the same format content.js's todayDateKey() writes (P138).
+// YYYY-MM-DD in local time, the same format exposure-log.js's exposureDateKey() writes (P138).
 function riskLocalDateKey(date) {
   const pad = (n) => String(n).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;

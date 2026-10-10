@@ -8,6 +8,7 @@ const { chromium } = require(path.join(__dirname, '..', 'training', 'collector',
 const STUB = `window.chrome={storage:{local:{get:(k,cb)=>cb({}),set:(o,cb)=>cb&&cb()}},runtime:{sendMessage:(m,cb)=>cb&&cb(undefined),lastError:undefined,onMessage:{addListener:()=>{}}}};`;
 const i18n = fs.readFileSync(path.join(__dirname, '..', 'extension', 'i18n.js'), 'utf8');
 const content = fs.readFileSync(path.join(__dirname, '..', 'extension', 'content.js'), 'utf8');
+const exposureLog = fs.readFileSync(path.join(__dirname, '..', 'extension', 'exposure-log.js'), 'utf8');
 let failures = 0;
 const chk = (n, c, x) => { if (!c) failures++; console.log(`${c ? 'PASS' : 'FAIL'}  ${n}${x ? '  ' + x : ''}`); };
 
@@ -16,7 +17,7 @@ const chk = (n, c, x) => { if (!c) failures++; console.log(`${c ? 'PASS' : 'FAIL
   const page = await browser.newPage();
   await page.route('http://t.test/**', (r) => r.fulfill({ contentType: 'text/html', body: '<!doctype html><html><head><title>t</title></head><body></body></html>' }));
   await page.goto('http://t.test/');
-  for (const src of [STUB, i18n, content]) await page.addScriptTag({ content: src });
+  for (const src of [STUB, i18n, exposureLog, content]) await page.addScriptTag({ content: src });
 
   const r = await page.evaluate(() => {
     // Full softmax result in the worker's shape (labels sorted by score).
@@ -55,9 +56,9 @@ const chk = (n, c, x) => { if (!c) failures++; console.log(`${c ? 'PASS' : 'FAIL
   chk('missing neutral (winner-only shape) sums gambling labels instead of reading neutral as 0', Math.abs(r.winnerOnlyG.score - 0.6) < 1e-9, JSON.stringify(r.winnerOnlyG));
   chk('keyword path: one segment at 0.50 + "poker" qualifies but does not flag alone', r.kwFlag === null);
   chk('keyword path: two such segments flag the page', !!r.kwPair, JSON.stringify(r.kwPair));
-  chk('clean page -> "no risk detected" badge (P140 makes it reachable)', !!r.cleanBadge && r.cleanBadge.includes('no risk detected') && r.cleanBadge.includes('10%'), r.cleanBadge);
-  chk('gambling 0.50 vs neutral 0.50, no keyword -> "borderline" badge', !!r.borderlineBadge && r.borderlineBadge.includes('borderline'), r.borderlineBadge);
-  chk('flagged badge shows the combined score (90%)', !!r.flaggedBadge && r.flaggedBadge.includes('90%') && r.flaggedBadge.includes('gambling operator'), r.flaggedBadge);
+  chk('clean page -> "no risk detected" badge (P140 makes it reachable)', !!r.cleanBadge && /no risk detected/i.test(r.cleanBadge) && r.cleanBadge.includes('10%'), r.cleanBadge);
+  chk('gambling 0.50 vs neutral 0.50, no keyword -> "borderline" badge', !!r.borderlineBadge && /borderline/i.test(r.borderlineBadge), r.borderlineBadge);
+  chk('flagged badge shows the combined score (90%)', !!r.flaggedBadge && r.flaggedBadge.includes('90%') && /gambling operator/i.test(r.flaggedBadge), r.flaggedBadge);
 
   await browser.close();
   console.log(failures ? `${failures} FAILED` : 'ALL PASS');

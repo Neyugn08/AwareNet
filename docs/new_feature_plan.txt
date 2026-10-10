@@ -10,8 +10,11 @@ P107 reverts, translate-then-classify stays).
 STATUS
   1 Fine-tuned English classifier  — DONE and LIVE (R84): replaced zero-shot in production.
                                      Current model run24_final (R112); open: improvements.txt 1.8.
-  2 Temporal risk scoring          — PR-1 + PR-2 (shadow mode) DONE (R87, P142/P143); tiers not built.
+  2 Temporal risk scoring          — PR-1 + PR-2 (shadow mode) DONE (R87, P142/P143); visits, background
+                                     writes, ads excluded, SPA routes (R116-R118); tiers not built.
   3 Canvas-rendered social casino  — Layer 1 DONE (P109-P120); Layer 2 dropped; Layer 3 deferred.
+  + Educational layer              — explainer panel + 15 cards DONE (R121-R136); the tiers' copy and
+                                     rules: edu_intervention_proposal.txt (E3-E6).
 Full design/history for Initiative 1: docs/classifier_training_pipeline.txt (training pipeline,
 export, integration), label_policy.txt (labeling rules) and changes.txt (rounds).
 
@@ -33,7 +36,11 @@ LD_LIBRARY_PATH.
 INITIATIVE 2 — Temporal risk scoring + graduated intervention (PR-1/PR-2 BUILT, R87)
 -------------------------------------------------------------------------
 Built: PR-1 (flaggedVisibleMs, P142) and PR-2 (extension/risk-score.js, console-only shadow score,
-P143) — details in improvements.txt 1.6b. Next: check the shadow logs against the user's real
+P143) — details in improvements.txt 1.6b. R116: 'flagged' counts flagged VISITS (one per tab + host
+per 30 min, P152, kept by background.js since R117), so freqScore = flagged visits in 7 days / 5;
+writes go through background.js so the pagehide flush survives reload/tab close (P153). R117:
+gambling ads are not behavioural exposure (content flags only); they stay in adsRemoved.
+What the tiers SAY and how often: docs/edu_intervention_proposal.txt (E1 explainer panel + E2 card library built R121-R136; E3-E6 = the tiers, planned). Next: check the shadow logs against the user's real
 browsing. Open design point before PR-3: with no baseline history the 0.01 floor saturates
 trendScore, so one flagged page on a new install already scores 38 (tier 1).
 Original design (kept for PR-3..PR-5):

@@ -9,13 +9,14 @@ const chk = (n, c, x) => { if (!c) failures++; console.log(`${c ? 'PASS' : 'FAIL
 const STUB = `window.__sets=[];window.__store=Object.assign({uiLanguage:'en'},window.__seed||{});window.chrome={storage:{local:{get:(k,cb)=>cb(typeof k==='string'?{[k]:window.__store[k]}:{}),set:(o,cb)=>{window.__sets.push(JSON.parse(JSON.stringify(o)));Object.assign(window.__store,o);cb&&cb()}}},runtime:{sendMessage:(m,cb)=>cb&&cb(undefined),lastError:undefined,onMessage:{addListener:()=>{}}}};`;
 const i18n = fs.readFileSync(path.join(R, 'extension', 'i18n.js'), 'utf8');
 const content = fs.readFileSync(path.join(R, 'extension', 'content.js'), 'utf8');
+const exposureLog = fs.readFileSync(path.join(R, 'extension', 'exposure-log.js'), 'utf8');
 
 (async () => {
   const browser = await chromium.launch({ headless: true });
   const inject = async (page, seed) => {
     for (const f of page.frames()) {
       if (seed) await f.evaluate((s) => { window.__seed = s; }, seed);
-      await f.addScriptTag({ content: STUB }); await f.addScriptTag({ content: i18n }); await f.addScriptTag({ content: content });
+      await f.addScriptTag({ content: STUB }); await f.addScriptTag({ content: i18n }); await f.addScriptTag({ content: exposureLog }); await f.addScriptTag({ content: content });
     }
   };
   const badgeText = (f) => f.evaluate(() => { const b = document.getElementById('__risk_ext_badge_container'); return b ? b.textContent : null; });
@@ -26,7 +27,7 @@ const content = fs.readFileSync(path.join(R, 'extension', 'content.js'), 'utf8')
   await pg.route('http://*.test/**', (r) => r.fulfill({ contentType: 'text/html', body: '<!doctype html><html><head><title>Mega Slots</title></head><body style="margin:0"><canvas id="c" style="width:1200px;height:650px;display:block"></canvas></body></html>' }));
   await pg.goto('http://a.test/'); await inject(pg); await pg.waitForTimeout(1200);
   let b = await badgeText(pg.mainFrame());
-  chk('C1 canvas-only flag (top frame) shows the per-origin dismiss button', !!b && b.includes('social casino game detected') && b.includes("Don't check this site again"), b);
+  chk('C1 canvas-only flag (top frame) shows the per-origin dismiss button', !!b && /social casino game detected/i.test(b) && b.includes("Don't check this site again"), b);
   await pg.click('text=Don\'t check this site again'); await pg.waitForTimeout(300);
   const wl = await pg.evaluate(() => window.__store.whitelistedOrigins);
   chk('C2 clicking it dismisses the TOP hostname', !!wl && Object.keys(wl).join() === 'a.test', JSON.stringify(wl));
@@ -41,7 +42,7 @@ const content = fs.readFileSync(path.join(R, 'extension', 'content.js'), 'utf8')
   });
   await pg.goto('http://top.test/'); await pg.waitForTimeout(500); await inject(pg); await pg.waitForTimeout(1500);
   const fb = await badgeText(pg.frame({ name: 'g' }));
-  chk('C3 iframe fallback badge shown, WITHOUT the dismiss button', !!fb && fb.includes('social casino game detected') && !fb.includes("Don't check"), fb);
+  chk('C3 iframe fallback badge shown, WITHOUT the dismiss button', !!fb && /social casino game detected/i.test(fb) && !fb.includes("Don't check"), fb);
   await c.close();
 
   // P138: local-date exposure keys + local-midnight pruning, Asia/Ho_Chi_Minh at 02:00 local (19:00 UTC the day before)

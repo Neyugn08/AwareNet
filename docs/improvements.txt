@@ -3,7 +3,7 @@ DECISIONS, ROOT CAUSES, AND OPEN RISKS
 
 Why the code is the way it is. Read this before changing detection logic or re-trying an idea
 (section 3 lists what was tried and reverted). architecture.txt says HOW it works; changes.txt is
-the chronological log. Condensed 2026-09-20 and 2026-09-29: every root cause, P-number and revert
+the chronological log. Condensed 2026-09-20, 2026-09-29 and 2026-10-08: every root cause, P-number and revert
 survived; investigation narrative did not (full text in git history).
 
 Standing caveats (apply to everything below):
@@ -139,7 +139,7 @@ Standing caveats (apply to everything below):
   15 s -> 120 s (P55, Z: sites re-insert removed ads), removal on every pass regardless of count
   (P54), synchronous fast path for new img/iframe (P57, BB), attribute changes observed (P61, EE),
   no cap on direct matches (P56, AA). bfcache restore (P83, QQ) and SPA route changes (P87, P90,
-  RR) restart scanning; SPA routes reset ALL state and re-run the full classify (stale text results
+  RR; detection fixed R118 — the P87 history wrapper never saw the page's calls) restart scanning; SPA routes reset ALL state and re-run the full classify (stale text results
   used to persist). Late-booting shells get up to 5 text reclassifies (P91, SS).
 - Skipping classification on pages with a gambling ad was rejected (DD: it inverts risk toward the
   operator's own site); the badge instead says the page itself may not be gambling (P59, P70, II).
@@ -162,6 +162,25 @@ Standing caveats (apply to everything below):
   Reproduced (old code: tab closed) and fixed in tests/hijack.test.js; not re-verified live.
 - Click-based signals (isTrusted, href-vs-destination) are sound signals but unsafe unscoped (CC/JJ
   refinement); general anti-hijack was built and reverted (PP, section 3).
+- "Looks like gambling" = extension/gambling-host.js (P150, R119), HOSTNAME only, same rule on both
+  paths. Strong evidence: a gambling keyword inside a host label after splitting on '.', '-' and
+  letter/digit boundaries (casino, poker, slot(?!h), lotto, bingo, jackpot, betting, Vietnamese
+  nohu/taixiu/...), a "bet" token/prefix/suffix minus word exceptions (alphabet, better, betanews...),
+  a gambling TLD (.bet, .casino...), or one of ~229 known operator domains
+  (training/hijack_eval/build_known_domains.py). Weak evidence (bom88, rikvip shapes) counts only on
+  an UNCOMMON TLD — on .com and country TLDs the same shape is mostly ordinary sites (samsclub.com,
+  1688.com, 99acres.com). Never "gambl*" (anti-gambling sites), no "roulette" (chatroulette clones),
+  no "club" suffix; generic-use ccTLDs (.me .io) stay "common" (~65% gambling in the top 100k).
+  Why: the old regex read hostname + PATH, so a new tab on /wiki/Poker, apple.com/iphone15 or
+  calendly.com/booking/slots was closed, and it matched 26% of known operator hosts.
+  Results (training/hijack_eval/evaluate.js; old -> rules only -> rules + known list): operator
+  hosts in data recall 26.5% -> 61.8% -> 100% (list built from them); hand-picked negatives 14 FP ->
+  0; Tranco top 10k (hand-labelled) precision 20.2% -> 98.1% -> 98.4% (1 non-gambling match,
+  8888.porn). Rules were tuned on these lists (optimistic); "rules only" is the honest number for
+  new domains. Now missed: keyword-less brands on common TLDs (hga050.com, juan365.com, cv666.net).
+  "Weak + ad-network hop" was planned but needs the redirect chain, which webNavigation does not
+  expose (webRequest = new permission). content.js AD_BRAND_PATTERN deliberately unchanged (ads need
+  a second signal). Tests: gambling-host.test.js; hijack.test.js H3/H4.
 
 1.5 Canvas-rendered social casino games (root cause H, P18, P109-P120)
 - Original stance "canvas = OCR territory, out of scope" (H) changed when the user supplied real
@@ -218,23 +237,49 @@ Standing caveats (apply to everything below):
   (P121; persisted, clears the toolbar "!", undo in Dismissed; first built per-language by
   mistake). Badges got an "x" (P103).
 
-1.6b Temporal risk scoring, Initiative 2 (P142 PR-1, P143 PR-2 — shadow mode only)
-- P142: exposureLog[host][localDate].flaggedVisibleMs. Accrues only while the page/route is
-  flagged (raw ad||text||canvas flags; closing a badge does not stop it) AND visible; flushed on
-  visibilitychange->hidden, pagehide and every 15 s (placeholder). A flush credits its day even
-  across midnight; a hard tab close may lose one interval; SPA route change flushes the old route;
-  bfcache time is not credited. Top frame only. This tab's exposure writes go through one promise
-  chain (flushes would otherwise drop each other's update); two tabs can still race (as before).
-  No total-visit counting.
-- P143: extension/risk-score.js computeRiskScore(originLog, now), pure (Node-testable), loaded
-  before content.js. Local calendar days, today = day 1: last7 = days 1-7, baseline = days 8-30.
-  Trend uses flagged LOADS (visible time only exists from P142 on; a time trend would read as a
-  spike for weeks). Weights/caps/tier bounds are the plan's placeholders. content.js only logs
-  "[risk-ext] risk score (shadow, P143)" with {score, tier, breakdown}, deduped on tier + whole
-  score. No tier behavior, popup toggle or GLOBAL_EXPOSURE_SUMMARY yet.
-- Known formula effect (as designed, not changed): the 0.01 baseline floor means ONE flagged load
-  with no history saturates trendScore, so a new install scores 38 (tier 1) after one flagged page.
-  Decide before building a visible tier (PR-3).
+1.6b Exposure tracking and temporal risk score (Initiative 2: P142, P143, P152, P153, R117, R118)
+Current design (shadow mode only — nothing visible depends on it):
+- What counts as behavioural exposure: the CURRENT ROUTE's own flags, textFlag (classifier) ||
+  canvasGameFlag (rule-based, incl. iframe relays — Facebook games flag this way). Gambling ADS are
+  excluded (R117, user): they appear on many unrelated sites (pirated film/anime sites) and are
+  removed before the user sees them; they are only counted in adsRemoved (popup insight).
+- 'flagged' = flagged VISITS (P152): at most once per tab + host per 30 min, counted from the last
+  COUNTED visit (reloads, back/forward and SPA routes of that host in that tab are one visit; a long
+  stay still adds ~2/hour). Kept by background.js in chrome.storage.session
+  flaggedVisitCountedAt:<tabId> -> {host: ms}, checked and set in the same step as the count, undone
+  if the write fails, removed on tab close, wiped with the extension. freqScore = visits in 7 days / 5.
+- flaggedVisibleMs (P142): accrues only while the current route is content-flagged AND the tab is
+  visible (closing a badge does not stop it); flushed on hidden, pagehide and every 15 s; bfcache
+  time not credited; a flush credits all its time to the flush's day.
+- Writes (P153): content.js sends RECORD_EXPOSURE {hostname, kind, count, dedupe}; background.js does
+  the read-modify-write (exposure-log.js applyExposure) on ONE chain for all tabs and answers
+  {ok, counted, originLog}. The message is dispatched synchronously at pagehide, so the flush survives
+  reload and tab close. No answer -> local write without dedupe; ok:false -> dropped.
+- Route changes (R118): Navigation API currententrychange + popstate + a 1 s location.href check.
+  Flags, visible time and the visit check reset per route.
+- Score (P143, extension/risk-score.js, pure): local calendar days, last7 = days 1-7, baseline = days
+  8-30; risk = 100 x (0.4 freq + 0.3 duration + 0.3 trend), tiers 25/60/85 — all placeholders.
+  content.js only logs "[risk-ext] risk score (shadow, P143)", deduped on tier + whole score, after
+  each write (also for a deduped visit, from the background's originLog).
+Why (history, condensed):
+- Reloads inflated flaggedLoads (P96 counted per document) -> P152 visits. R116 first kept the visit
+  mark in the page's sessionStorage, which outlived a reinstall (0 visits for 30 min, live) -> R117
+  moved it to the background.
+- The pagehide flush was two async storage hops in a dying page and lost an interval on tab close
+  and on reload (seen on animevietsub.nl) -> P153. A sessionStorage mirror of pending ms was NOT
+  built (double-count risk).
+- The P87 pushState/replaceState wrapper never worked in the real extension: content scripts run in
+  an ISOLATED world, so the page's own calls bypassed it (Facebook routes never rescanned; a game
+  route's flag stuck to every later route). Tests missed it because they inject content.js into the
+  page world -> R118, tested on the real extension (exposure-background.test.js S1-S4).
+Open:
+- New-install saturation: the 0.01 baseline floor makes ONE flagged visit score 38 (tier 1). Fix
+  before any visible tier (PR-3).
+- A game in an iframe stays flagged until that iframe unloads; if Facebook keeps a game iframe alive
+  off-route, the host stays flagged. Check live.
+- Still to confirm live: animevietsub.nl reload, tab close, reinstall.
+Tests: exposure-background.test.js (real extension: flushes, visit dedupe, 30-min expiry, reinstall,
+SPA routes, ad-only page), visible-time.test.js, risk-score.test.js.
 
 1.7 Classifier data, training and evaluation (P122-P148, R71-R111; condensed 2026-09-29)
 How it works: classifier_training_pipeline.txt. Labeling rules: label_policy.txt. Rounds: changes.txt.
@@ -304,7 +349,27 @@ How it works: classifier_training_pipeline.txt. Labeling rules: label_policy.txt
   literally (cash in connection with playing games / winning). Decide whether skill-game / esports
   prize money counts before labeling such text.
 - Pattern: one short money- or game-flavored segment still flags a whole page (solo path). Fix 3 of
-  P148 (a single-label floor) or requiring agreement for short segments would target it; unmeasured.
+  P148 (a single-label floor) or requiring agreement for short segments would target it; see P151.
+
+1.10 Open proposal: P151 page rule (user, 2026-09-29; analysis only) — P150 moved to 1.4 (built)
+P151 Page rule "flag only if >= 2 segments reach HIGH" (drop the single-segment solo path). PARTLY
+  agree — it targets the live failure mode, but costs recall, so measure a middle ground first.
+  - Gain: every real-site false positive of 1.8 (and the 4 added to the regression set) was ONE
+    segment on a page whose other segments were non_gambling; the rule removes all of them.
+  - Cost, proxy on run24's test set grouped by site (<= 10 sampled rows per site, not whole
+    pages): gambling sites flagged 26/29 -> 22/29 (lost hitclub.maison, bovada.lv, betdaq.com,
+    acebet.cc: one strong segment each); non-gambling sites flagged 2/12 -> 1/12 (the one left,
+    html.duckduckgo.com blackjack-history results, has 7 strong segments — not fixed by any count
+    rule). Pages with little text (login portals, app/canvas lobbies, one-banner landing pages)
+    could never flag on text alone; ad and canvas-game badges are unaffected.
+  - Middle grounds to compare: (a) solo only at a very high score (e.g. >= 0.90), 2 segments
+    otherwise; (b) solo only for segments >= N words (the live FPs were mostly short titles/
+    headings), short ones need a second segment; (c) the P148 fix-3 single-label floor. Also decide
+    whether 2 keyword-path segments (0.45-0.55 + keyword) still flag.
+  - Needed first: a PAGE-level evaluation set — collected_raw.jsonl pages with all their segments
+    (gambling sites) + everyday pages (short-title / regression sites, the user's live tests), page
+    labels from the site, run24 scores for every segment, then simulate the current rule, P151 and
+    (a)-(c): pages flagged on gambling sites vs everyday pages. Choose on that, not on segments.
 
 1.9 Collector and translation (training data pipeline)
 - Collector shares extraction code via EXTRACTION_CORE markers; walks every frame (Playwright
@@ -372,7 +437,9 @@ Training pipeline (train.py — docs/classifier_training_pipeline.txt) and class
   repo restructured into extension/ (fixed a severe dev-reload regression, changes.txt R84b).
 Fixes (R85): P136 hijack revert target persisted in chrome.storage.session; P137 dismiss button on
   a canvas-game-only flag; P138 exposure log keyed by local date.
-Initiative 2 (R87): P142 flagged visible time (PR-1); P143 shadow-mode risk score (PR-2).
+Initiative 2 (R87): P142 flagged visible time (PR-1); P143 shadow-mode risk score (PR-2). (R116-
+  R117): P152 'flagged' = one per tab + host per 30 min; P153 exposure writes via background.js;
+  ads excluded from behavioural exposure.
 Data (R90): P145 label policy + full relabel (docs/label_policy.txt).
 Training (R91): P146 split balances label/sub_tag strata; run17_r90 (live 14d849b-R112).
 Thresholds (R92): P147 keep 0.45/0.75/0.15 after the run17 sweep. (R113): P149 HIGH 0.75 -> 0.55
@@ -382,7 +449,10 @@ Validation and labels (R100-R111): frozen test set, leakage guards + data_checks
   split-averaged comparison, label policy D12-D14, --full-train; run24 live (R112) (1.7, 1.8).
 Classifier output (R88): P140 call-time top_k:null (full softmax); P141 segment score =
   1 - P(non_gambling); P144 borderline-badge comparison fixed.
-OPEN / DEFERRED: P148 fixes 2-3 (1.7) and the money/esports false positives (1.8); P139 batched inference (speed
+Redirect matcher (R119): P150 hostname-only gambling-host.js (1.4).
+Education layer (R120-R136): explainer panel + 15 cards (E1/E2) — docs/edu_intervention_proposal.txt.
+OPEN / DEFERRED: P151 page rule (1.10, proposal, not built); P148
+  fixes 2-3 (1.7) and the money/esports false positives (1.8); P139 batched inference (speed
   OK for now); P9 headings
   corroborate but not solo-flag; P11 label-gap trust; P13b/c, P14b/c (garbled translation,
   wording of hypotheses); P20-P23 speed; P26 detector ranked list; P34/P36 hypotheses; P99
@@ -451,7 +521,7 @@ fine-tuned classifier (P134) — this exact pair is now train.py's automated acc
 (run_acceptance_test); both anchors PASS on every model since run13, including run24.
 
 
-5. KNOWN OPEN RISKS (as of 2026-09-29, run24 live)
+5. KNOWN OPEN RISKS (as of 2026-10-08, run24 live)
 --------------------------------------------------
 - One short money- or game-flavored segment can still flag a whole page (1.8: "make money online",
   esports prize money, a trading-card event). The regression set (31 rows) tracks known cases; run24
@@ -461,7 +531,8 @@ fine-tuned classifier (P134) — this exact pair is now train.py's automated acc
   film titles naming "casino" are operator under G1's heading rule. Decide before labeling more.
 - Evaluation labels are mostly LLM-written (and 101 human labels were overridden by the rules): the
   same labeler wrote train and test, so scores may overstate real-page agreement. Social casino has
-  only 27 test / 108 training rows (scores swing +-0.06 across splits).
+  only 27 test / 108 training rows (scores swing +-0.06 across splits). 227 of 279 test rows are not
+  human-reviewed; `node training/label_cli.js --review` (R137) exists, the review has not been done.
 - Classifier thresholds (0.45/0.55/0.15, P149) were chosen at segment level on run24's TEST set (a
   few rows' gain, within noise; the test set is no longer untouched by tuning); page-level flagging
   is unmeasured. Other numbers (chunk 300, pool 40, poll 3 s/5 min,
@@ -479,8 +550,15 @@ fine-tuned classifier (P134) — this exact pair is now train.py's automated acc
   via 2 weak attribute terms; real-money casinos badge as "social casino". Unmeasured: memory cost
   of the extra about:blank frame instances on ad-heavy pages; DoubleDown's real game-frame layout
   (needs login); a parent-fullscreened iframe hides the top badge (reasoned).
-- Hijack protection: unverified against a repeat of bom88.fashion (the P136 service-worker fix is
-  verified in headless Chromium only); patterns are hand-synced with content.js.
+- Hijack protection (P150 matcher, R119): rules-only recall ~55-62% on operator hosts, so new
+  keyword-less brands on .com/ccTLDs pass; the known list is a snapshot. 1 non-gambling match in
+  the Tranco top 10k (8888.porn). Tuned on its own eval lists (optimistic). Unverified live against
+  a repeat of bom88.fashion (the P136 service-worker fix is verified in headless Chromium only).
+- Education cards (edu_intervention_proposal.txt): copy reviewed by the user and LLM reviewers only,
+  not by students or a teacher (Q5). Some sources were cited from memory or unopened documents:
+  Clark et al. 2009 (Neuron), Skinner 1953's gambling parallel, and DigiPlus's ad spend (PHP 13.4 bn,
+  from its March 2025 investor deck, not opened here). Per-card counters exist but nothing reads them
+  yet; they never leave the device.
 - Popup "does not open" report (YY): the Worker is the current mitigation, not a confirmed fix.
 - The in-page "N segments need translation" note still counts segments of any language, including
   ones whose panel prompt the user hid.

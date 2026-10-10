@@ -6,6 +6,7 @@ const fs = require('fs');
 const STUB = `window.chrome={storage:{local:{get:(k,cb)=>cb({}),set:(o,cb)=>cb&&cb()}},runtime:{sendMessage:(m,cb)=>cb&&cb(undefined),lastError:undefined,onMessage:{addListener:()=>{}}}};`;
 const i18n = fs.readFileSync(require('path').join(__dirname, '..', 'extension', 'i18n.js'), 'utf8');
 const content = fs.readFileSync(require('path').join(__dirname, '..', 'extension', 'content.js'), 'utf8');
+const exposureLog = fs.readFileSync(require('path').join(__dirname, '..', 'extension', 'exposure-log.js'), 'utf8');
 
 // responsive canvas like the real game: keeps 16:9, fits the window
 const FIT = `<script>function fit(){var c=document.getElementById('canvas');var w=Math.min(window.innerWidth,window.innerHeight*16/9);c.style.width=w+'px';c.style.height=(w*9/16)+'px';c.width=Math.round(w);c.height=Math.round(w*9/16);}window.addEventListener('resize',fit);fit();</script>`;
@@ -45,7 +46,7 @@ const cases = [
     p.on('pageerror', (e) => logs.push('PAGEERROR ' + e.message));
     await p.route('http://*.test/**', (r) => r.fulfill({ contentType: 'text/html', body: c.html }));
     await p.goto(`http://${c.host}/`);
-    for (const f of p.frames()) { await f.addScriptTag({ content: STUB }); await f.addScriptTag({ content: i18n }); await f.addScriptTag({ content: content }); }
+    for (const f of p.frames()) { await f.addScriptTag({ content: STUB }); await f.addScriptTag({ content: i18n }); await f.addScriptTag({ content: exposureLog }); await f.addScriptTag({ content: content }); }
     await p.waitForTimeout(c.wait || 1200);
     const badge = await p.evaluate(() => { const b = document.getElementById('__risk_ext_badge_container'); return b ? b.textContent : null; });
     const got = !!(badge && badge.includes('casino xã hội'));
@@ -70,7 +71,7 @@ const cases = [
     return r.fulfill({ contentType: 'text/html', body: page('Plain', '<p>nothing</p>') });
   });
   await p.goto('http://outer.test/');
-  for (const f of p.frames()) { await f.addScriptTag({ content: STUB }); await f.addScriptTag({ content: i18n }); await f.addScriptTag({ content: content }); }
+  for (const f of p.frames()) { await f.addScriptTag({ content: STUB }); await f.addScriptTag({ content: i18n }); await f.addScriptTag({ content: exposureLog }); await f.addScriptTag({ content: content }); }
   await p.waitForTimeout(7500);
   const badgeOf = async (needle) => { const f = p.frames().find((x) => x.url().includes(needle)); return f.evaluate(() => { const b = document.getElementById('__risk_ext_badge_container'); return b ? b.textContent : null; }); };
   const b1 = await badgeOf('slotframe.test'), b2 = await badgeOf('fbgame.test'), b3 = await badgeOf('plain.test');

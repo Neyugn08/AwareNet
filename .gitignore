@@ -1,4 +1,6 @@
 docs/product_story.txt
+docs/research_direction.txt
+docs/research.txt
 
 # training/: the collector source is committed; data, deps and artifacts are not.
 training/.venv/

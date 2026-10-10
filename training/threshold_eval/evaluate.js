@@ -207,6 +207,7 @@ const snippet = (t) => (t.length > 110 ? t.slice(0, 107) + '...' : t).replace(/\
   await page.waitForFunction(() => window.__ready === true);
   await page.addScriptTag({ content: `window.chrome={storage:{local:{get:(k,cb)=>cb({}),set:(o,cb)=>cb&&cb()}},runtime:{sendMessage:(m,cb)=>cb&&cb(undefined),lastError:undefined,onMessage:{addListener:()=>{}}}};` });
   await page.addScriptTag({ content: fs.readFileSync(path.join(EXT_DIR, 'i18n.js'), 'utf8') });
+  await page.addScriptTag({ content: fs.readFileSync(path.join(EXT_DIR, 'exposure-log.js'), 'utf8') });
   await page.addScriptTag({ content: contentSrc });
   await page.addScriptTag({ content: `window.__toZeroShotShape = ${toZeroShotShapeSource().replace(/^function toZeroShotShape/, 'function')};` });
   await page.addScriptTag({ content: `window.__classifyOptions = ${classifyOptionsSource()};` });

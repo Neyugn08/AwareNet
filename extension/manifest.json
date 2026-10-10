@@ -15,7 +15,7 @@
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
-      "js": ["i18n.js", "risk-score.js", "content.js"],
+      "js": ["i18n.js", "exposure-log.js", "risk-score.js", "edu-cards.js", "content.js"],
       "run_at": "document_idle",
       "all_frames": true,
       "match_about_blank": true,

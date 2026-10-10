@@ -1,11 +1,13 @@
 // background.js — MV3 service worker. Ensures the offscreen document exists, brokers storage writes
-// the offscreen document cannot make, owns the toolbar badge and first-run welcome page, reverts
+// the offscreen document cannot make, writes the exposure log for content.js (P153), owns the toolbar badge and first-run welcome page, reverts
 // gambling tab hijacks, and answers iframe -> top-frame messages. It does NOT relay classification:
 // a service worker can be recycled mid-await and model inference outlives its idle window, so
 // content.js talks to the offscreen document directly.
 
 // Shares i18n.js (no bundler): UI_LANGUAGE_STORAGE_KEY, DEFAULT_UI_LANGUAGE, t(), STRINGS.
-importScripts('i18n.js');
+// exposure-log.js: EXPOSURE_LOG_STORAGE_KEY, applyExposure() (P153).
+// gambling-host.js: looksLikeGamblingUrl() (P150).
+importScripts('i18n.js', 'exposure-log.js', 'gambling-host.js');
 
 const OFFSCREEN_DOCUMENT_PATH = 'offscreen.html';
 let creatingOffscreenDocument = null;
@@ -125,20 +127,10 @@ async function ensureOffscreenDocument() {
 // a 'server_redirect' qualifier and utm_medium=popunder — a full-page overlay <a href> to an
 // ad-network URL that HTTP-redirects to the gambling site, not a JS click handler. Detection
 // therefore keys on redirect qualifiers (see onCommitted below).
-const GAMBLING_BRAND_PATTERN = /\b[a-z]{2,10}(vip|win|bet|8{1,2}|9{1,2}|\d{2,3})\b/i;
-const GAMBLING_KEYWORD_PATTERN =
-  /\b(bet|betting|casino|slots?|jackpot|wager|free spins?|deposit bonus|poker|roulette|blackjack|sportsbook|no deposit|gambling|gamble)\b/i;
-// Kept in sync BY HAND with content.js (AD_BRAND_PATTERN, GAMBLING_KEYWORDS): a service worker
-// cannot import content.js and there is no bundler.
-function looksLikeGamblingUrl(urlString) {
-  try {
-    const url = new URL(urlString);
-    const haystack = `${url.hostname}${url.pathname}`;
-    return GAMBLING_BRAND_PATTERN.test(haystack) || GAMBLING_KEYWORD_PATTERN.test(haystack);
-  } catch {
-    return false;
-  }
-}
+// looksLikeGamblingUrl() comes from gambling-host.js (P150): HOSTNAME only, keyword/known-domain
+// evidence, weak brand shapes only on uncommon TLDs. It replaced a hostname+path regex that matched
+// ordinary words and versions (a new-tab link to /wiki/Poker or apple.com/iphone15 was closed) and
+// missed 74% of known operator hosts. Evaluation: training/hijack_eval/.
 
 // Per tab: the last committed main-frame URL that did not look like a gambling redirect — the
 // revert target (goBack() is unreliable after script-driven redirects). Mirrored to
@@ -261,7 +253,61 @@ chrome.webNavigation.onCommitted.addListener((details) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   forgetSafeUrl(tabId);
   pendingNewTabs.delete(tabId); // JJ — avoid an unbounded leak across long browsing sessions
+  chrome.storage.session.remove(FLAGGED_VISIT_SESSION_KEY_PREFIX + tabId).catch(() => {}); // P152: a new tab is a new visit anyway
 });
+
+// Exposure log writes from content.js (P153). Done here, not in the page, because the page's two
+// async storage hops did not finish when a tab closed or reloaded (the pagehide flush was lost);
+// this worker outlives the page. One chain for ALL tabs, so concurrent tabs no longer race the
+// read-modify-write. Resolves to {counted, originLog}; content.js logs the shadow risk score from
+// originLog (also when a visit is deduped, so the log appears at once).
+//
+// P152 visit dedupe, here since R117: 'flagged' with dedupe:true counts at most once per tab + host
+// per FLAGGED_VISIT_DEDUPE_MS, measured from the last COUNTED visit (reloads, back/forward and SPA
+// routes of that host in that tab are one visit). The timestamps live in chrome.storage.session
+// (survives worker shutdown; cleared with the browser session and when the extension is removed,
+// reloaded or updated) and are written in the same chain step as the count, so they cannot
+// disagree with the log. R116 kept them in the PAGE's sessionStorage, which outlives the extension:
+// after a reinstall (fresh, empty log) a tab that had counted the site under the old install was
+// still "already counted" and showed 0 flagged visits for up to 30 min (live test, 2026-10-01).
+const FLAGGED_VISIT_DEDUPE_MS = 30 * 60 * 1000; // user decision (P152)
+const FLAGGED_VISIT_SESSION_KEY_PREFIX = 'flaggedVisitCountedAt:'; // + tabId -> {hostname: ms}
+let exposureWriteChain = Promise.resolve();
+function recordExposure({ hostname, kind, count, dedupe } = {}, tabId) {
+  const run = async () => {
+    if (typeof hostname !== 'string' || !hostname) throw new Error('RECORD_EXPOSURE: bad hostname');
+    if (!['flagged', 'adsRemoved', 'flaggedVisibleMs'].includes(kind)) throw new Error(`RECORD_EXPOSURE: bad kind ${kind}`);
+    if (!(typeof count === 'number' && count > 0)) throw new Error('RECORD_EXPOSURE: bad count');
+    const now = Date.now();
+    const { [EXPOSURE_LOG_STORAGE_KEY]: log = {} } = await chrome.storage.local.get(EXPOSURE_LOG_STORAGE_KEY);
+    // No tab (should not happen for a content script): count, as without dedupe.
+    const visitKey = kind === 'flagged' && dedupe && typeof tabId === 'number' ? FLAGGED_VISIT_SESSION_KEY_PREFIX + tabId : null;
+    if (visitKey) {
+      const { [visitKey]: visits = {} } = await chrome.storage.session.get(visitKey);
+      const last = visits[hostname];
+      if (typeof last === 'number' && now >= last && now - last < FLAGGED_VISIT_DEDUPE_MS) {
+        return { counted: false, originLog: log[hostname] || {} };
+      }
+      await chrome.storage.session.set({ [visitKey]: { ...visits, [hostname]: now } });
+    }
+    const originLog = applyExposure(log, hostname, kind, count, now);
+    try {
+      await chrome.storage.local.set({ [EXPOSURE_LOG_STORAGE_KEY]: { ...log, [hostname]: originLog } });
+    } catch (err) {
+      // Undo the visit mark so the next load can count it (the count did not land).
+      if (visitKey) {
+        const { [visitKey]: visits = {} } = await chrome.storage.session.get(visitKey);
+        delete visits[hostname];
+        await chrome.storage.session.set({ [visitKey]: visits });
+      }
+      throw err;
+    }
+    return { counted: true, originLog };
+  };
+  const result = exposureWriteChain.then(run);
+  exposureWriteChain = result.catch(() => {}); // a failed write must not stall the next one
+  return result;
+}
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || message.target !== 'background') return;
@@ -271,6 +317,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .then(() => sendResponse({ ok: true }))
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true; // fast operation, safe to keep the channel open for
+  }
+
+  if (message.type === 'RECORD_EXPOSURE') {
+    recordExposure(message.payload || {}, sender.tab && sender.tab.id)
+      .then(({ counted, originLog }) => sendResponse({ ok: true, counted, originLog }))
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
   }
 
   if (message.type === 'MARK_TRANSLATION_PENDING') {

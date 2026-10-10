@@ -20,11 +20,18 @@ it on purpose, so training/'s multi-GB venv and checkpoints never sit inside the
 scans on every reload — that was silently making dev reloads take ~30s+ before the split.
 
 extension/manifest.json   permissions: storage, offscreen, webNavigation; host <all_urls>. One
-                      content script (i18n.js + risk-score.js + content.js, document_idle, all_frames,
+                      content script (i18n.js + exposure-log.js + risk-score.js + edu-cards.js + content.js, document_idle, all_frames,
                       match_about_blank, match_origin_as_fallback). CSP allows wasm.
 extension/content.js      page logic (top frame: full pipeline; iframes: canvas-game only).
+extension/gambling-host.js pure hostname matcher for hijack protection (P150), importScripts'd by
+                      background.js; eval: training/hijack_eval/.
+extension/exposure-log.js pure applyExposure() update rule + storage key/retention/local-date key
+                      for the exposure log; shared by background.js and content.js (P153).
+extension/edu-cards.js    the 15 educational cards (VI/EN, sourced) + eduCardsFor / eduSeriesNumber /
+                      orderEduCards / recordEduEvent; shown by the badge explainer panel (section 6).
 extension/risk-score.js   pure computeRiskScore() for one origin's exposure log (P143, shadow only).
-extension/background.js   service worker: offscreen lifecycle, storage relay, toolbar "!", welcome
+extension/background.js   service worker: offscreen lifecycle, storage relay, exposure-log writes
+                      (RECORD_EXPOSURE, P153), toolbar "!", welcome
                       page, hijack revert, iframe->top messaging.
 extension/offscreen.html/js  hidden document: translation + orchestration of classification.
 extension/classifier-worker.js  Worker spawned by offscreen.js; runs the fine-tuned classifier
@@ -79,14 +86,18 @@ chrome.storage.local keys:
   uiLanguage ('vi'|'en'; default 'vi')      pendingTranslationDownloads {languageDetector,
   sourceLanguages[]}                        translationPanelDismissed (bool)
   exposureLog {host:{YYYY-MM-DD:{flagged,adsRemoved,flaggedVisibleMs}}}, LOCAL-time date (P138;
-  entries before R85 are UTC-keyed), 30-day retention, counts only; flaggedVisibleMs from P142
+  entries before R85 are UTC-keyed), 30-day retention, counts only; flaggedVisibleMs from P142. Written by background.js (P153);
+  'flagged' = flagged VISITS since P152 (one per tab + host per 30 min), flagged loads before;
+  'flagged'/flaggedVisibleMs from content flags only since R117 (ads before).
   whitelistedOrigins {hostname: timestamp}  (per-origin dismiss; exact hostname match)
+  eduCardHistory {lastShown: {cardId: ms}, lastCardId}  eduStats {opened, next, closedFast,
+  expanded, shown / closedFastByCard / expandedByCard: {cardId: n}}  (E2 card rotation + local counters; written by content.js, never uploaded)
 chrome.storage.session keys (background.js only): lastSafeUrl:<tabId> -> URL, the hijack revert
   target, so it survives the service worker being shut down when idle (P136).
+  flaggedVisitCountedAt:<tabId> -> {hostname: ms}, last counted flagged visit (P152, R117).
 Constants shared by hand across contexts (no bundler): storage keys (content/popup/background),
-the label strings (content.js <-> the model's config.json id2label), GAMBLING_BRAND_PATTERN
-and GAMBLING_KEYWORD_PATTERN in background.js mirror content.js's AD_BRAND_PATTERN /
-GAMBLING_KEYWORDS (no automated sync check).
+the label strings (content.js <-> the model's config.json id2label). Since P150 the hijack matcher
+(gambling-host.js) no longer mirrors content.js's AD_BRAND_PATTERN / GAMBLING_KEYWORDS.
 
 
 3. TEXT PIPELINE (content.js -> offscreen.js -> worker)
@@ -159,8 +170,10 @@ Timing: initial scan at document_idle; MutationObserver (childList + attributes 
 width/height/class/id) with a synchronous fast path for newly added/newly identifiable
 img/iframe (removed immediately) and a 500 ms debounced full rescan; the observer lives ~120 s.
 removeAdElements() runs on every rescan (idempotent). bfcache restore (pageshow.persisted) and
-SPA route changes (pushState/replaceState/popstate, treated as a NEW page: all state reset and
-rescanned) restart everything. Signals accumulate (removed elements never reappear).
+SPA route changes (detected by the Navigation API's currententrychange + popstate + a 1 s
+location.href check, R118 — wrapping history.pushState from the isolated content-script world
+never saw the page's own calls; treated as a NEW page: all state reset and rescanned) restart
+everything. Signals accumulate (removed elements never reappear).
 Ad badge wording says the PAGE itself may not be gambling ("ad detected"), since a page hosting
 a gambling ad is usually not the operator.
 
@@ -200,20 +213,38 @@ console context dropdown.
 
 6. BADGES, DISMISSAL, EXPOSURE LOG
 ----------------------------------
-renderBadges(): one fixed bottom-right flex container (id __risk_ext_badge_container) stacking:
-ad badge, canvas-game badge, content badge (flagged / borderline / clean, with untranslatable and
-pooled caveats). Each has an "x" (session-only, per kind, reset on SPA route change). When
-something was flagged (ad, text or canvas game, P137; top frame only), a "Not gambling? Don't
-check this site again" button writes the hostname to whitelistedOrigins; main() then skips ALL
-scanning on that origin from the next load (top-origin dismissal also silences iframe badges). Undo: popup "Dismissed" list. Exposure log: recordExposure
-('flagged' once per page/route from any of the three flags, 'adsRemoved' per removal) — a plain
-count; popup shows per-origin totals (top 10). Also (P142) flaggedVisibleMs: visible time while
-the page is flagged, flushed on hidden/pagehide/every 15 s; this tab's writes are serialized.
-Shadow risk score (P143): after each exposure write, risk-score.js computeRiskScore() over this
-origin's log (freq 0.4 / duration 0.3 / trend 0.3, tiers 25/60/85, placeholders) is LOGGED only —
-"[risk-ext] risk score (shadow, P143)". No UI, gates nothing (new_feature_plan.txt Initiative 2).
+Badges — renderBadges(): one fixed bottom-right flex container (id __risk_ext_badge_container)
+stacking the ad badge, the canvas-game badge and the content badge (flagged / borderline / clean,
+with untranslatable and pooled caveats). Messages start with a capital letter (capitalizeFirst;
+the i18n labels stay lowercase because badge_borderline uses them mid-sentence). Each badge has an
+"x" (session-only, per kind, reset on SPA route change). All badge/panel buttons are built by
+makeButton(), which resets page <button> CSS (R122).
+Explainer (E1/E2, docs/edu_intervention_proposal.txt section 3): FLAGGED badges (ad, canvas game,
+flagged text; not borderline/clean; top frame only) end in a CTA footer strip with a question
+(badge_why / badge_why_ad). It opens a panel under the badge: the trigger quoted (segment text /
+removed ad's alt-title-src / canvas identity + "một khung game lớn"; textContent only, ~3 lines with
+its own scroll bar), then ONE edu-cards.js card for the category (ad / social / operator): series
+tag + number (eduSeriesNumber), icon + title, visible text, efficacy line with an arrow, "Xem thêm"
+toggle -> detail + source; buttons "Xem thẻ khác" and "Đóng". Card order per opening =
+orderEduCards() (unseen first, then least recently shown, never the last-shown card first) from an
+in-memory copy of eduCardHistory refreshed by storage.onChanged. Panel state (open kind, card
+order/offset, "Xem thêm") lives in runMain because renderBadges rebuilds on every rescan; closed when
+its badge is x'd or on SPA route change. Counters -> eduStats (incl. per card), local only.
+Per-origin dismiss (P97, P137): when something was flagged (top frame only), "Không phải nội dung cờ
+bạc? Đừng kiểm tra trang này nữa" writes the hostname to whitelistedOrigins; main() then skips ALL
+scanning on that origin from the next load (top-origin dismissal also silences iframe badges).
+Undo: popup "Dismissed" list.
+Exposure log (improvements.txt 1.6b): 'flagged' = flagged VISITS from the current route's own flags
+(text classifier or canvas game, not ads; R117), at most once per page/route (P96) and, decided by
+background.js, once per tab + host per 30 min (P152); 'adsRemoved' per removal; flaggedVisibleMs
+(P142) = visible time while the route's content is flagged, flushed on hidden / pagehide / every 15 s.
+Writes go to background.js (RECORD_EXPOSURE, one chain for all tabs, survives reload/tab close,
+P153); without an answer content.js writes locally (no visit dedupe). Popup shows per-origin totals
+(top 10). SPA routes are detected by the Navigation API + popstate + a 1 s href check (R118).
 Hijack protection (background.js): webNavigation.onCommitted main-frame navigations that are
-client_redirect or server_redirect AND whose URL matches the gambling patterns are reverted to the
+client_redirect or server_redirect AND whose HOSTNAME looks like gambling (gambling-host.js, P150:
+keyword / bet token / gambling TLD / known operator domain, or a brand shape like bom88 on an
+uncommon TLD; never the path) are reverted to the
 tab's last safe URL, or the tab is closed when there is none (new tab). The last safe URL is kept
 in memory AND chrome.storage.session, since MV3 shuts the worker down when idle (P136). New tabs
 are also watched briefly via onCreatedNavigationTarget + a scoped tabs.onUpdated (Chromium can
@@ -278,6 +309,8 @@ training/collector/ (Node + Playwright; `npm install` there):
               Chromium can download the models; fallback `--channel=chrome` (real Google Chrome).
 training/label_cli.js  terminal labeler: shows translated candidates, appends labels to
               training/data/contributed.jsonl. Only translated text is shown (English-only model).
+              --review [file] (R137): blind human review of already-labeled rows, in place
+              (default test_set.jsonl); see classifier_training_pipeline.txt section 1.
 Never modify or delete training/data/collected_raw.jsonl during tests (real user data).
 training/train.py (--exclude-synthetic, --split-seed, --full-train), data_checks.py (pre-training
               leakage/split checks; any failure blocks training; unit tests in training/tests/),

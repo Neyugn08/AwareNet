@@ -1,0 +1,235 @@
+EDUCATIONAL INTERVENTION LAYER — PROPOSAL + CURRENT STATE (condensed 2026-10-08)
+==================================================================================
+
+Scope: product-only phase. Builds on Initiative 2 (new_feature_plan.txt: risk score + tiers 0-3,
+shadow mode today) and the badges in content.js. No telemetry, nothing leaves the device, no new
+destructive DOM power. Surveys / pre-post tests / school pilots are the later research phase
+(research_direction.txt, research.txt — private). Card TEXT lives in extension/edu-cards.js (the
+source of truth); this doc holds the evidence, rules and decisions behind it. Sources: section 10.
+
+
+1. STATUS
+---------
+  E1 Explainer panel on flagged badges ............ BUILT (R121; CTA strip R131; card v2 R132)
+  E2 Card library + rotation + local counters ..... BUILT (R125; v2 R132; reorder/per-card R136)
+  E3 Tier 1 ambient line ("4th gambling page this week") ... planned (= Initiative 2 PR-3)
+  E4 Tier 2 contextual self-appraisal panel, capped, backs off ... planned (= PR-4)
+  E5 Popup "Biết thêm": daily fact + 1-question check + ads insight (pull, not push) ... planned
+  E6 Tier 3 reflective pause (additive overlay, always "continue") ... planned (= PR-5)
+Before each visible step: run it on the user's own browsing in shadow mode (log what WOULD show)
+for a few days, as done for the risk score. Prerequisite for any tier: fix the new-install trend
+saturation (one flagged visit on a fresh install = score 38, tier 1); options: require >= 7 days of
+history before trendScore counts, or raise the baseline floor.
+
+
+2. WHAT THE RESEARCH SAYS -> WHAT WE DO
+---------------------------------------
+- Self-appraisal pop-ups beat static information (recalled 80% vs 20%); enhanced pop-ups doubled
+  stop rates, 1.39% vs 0.67% [1][2][3]. -> Tier 2 leads with a question about the user's own behaviour.
+- Personalized behavioural feedback reduced later gambling (1,015 gamblers); normative feedback
+  added little [3][4]. -> Tiers show the user's own numbers; no fake "most students..." norms.
+- Habituation: brain response to a warning drops from the 2nd exposure; polymorphic warnings
+  resist it [5][6]; UX alone moves warning heeding a lot (Chrome SSL 70% vs Firefox 33% click-
+  through) [7]. -> Rotate content and look; cap frequency; interrupt only at tier 2+.
+- Controlling language raises reactance, more so in teens; choice reduces it [8][9]. -> Section 5.
+- "When the fun stops, stop" had no benefit [10]; young people ask for real odds and harm data,
+  not "gamble responsibly" [11][12]. -> No "chơi có trách nhiệm" framing.
+- House-edge wording is understood by 66.5% vs 45.6% for return-to-player [13].
+- School programs: modest effects; skills (fallacies, probability) beat information [14][15][16].
+  -> Cards name specific tricks and cognitive errors.
+- Inoculation: showing the manipulation technique builds resistance [18].
+- Social casino -> money gambling: LSAC teens 40% more likely [19]; 28.8% of German teens within a
+  year [20]; spending money in-game is the strongest predictor [21][33].
+- Ad exposure is associated with pro-gambling attitudes (weak causal evidence) [22]. -> Ads are an
+  insight, never a score input (R117).
+- Industry-exposé framing works on teens (truth campaign [30]; junk-food exposé RCT, 536 8th
+  graders [31]). -> ONE message on every card: the house designs this trick to take your money.
+- Fear appeals work (127 studies, d = 0.29, no backfire) WITH efficacy; strong threat + low
+  efficacy -> defensive avoidance [28][29]. -> Harm visible, always paired with an efficacy line.
+- Curiosity = a felt knowledge gap [32] -> titles open a gap; progressive disclosure -> "Xem thêm".
+- JITAI framework (decision points, tailoring variables, rules) [23] -> section 4.
+- Spacing + retrieval practice are robust; "microlearning" claims online are mostly industry [24].
+  -> E5 uses a 1-question recall check, frequency chosen by the user.
+- Two audiences (user's model, a hypothesis): readers who scare easily need harm + efficacy;
+  readers who need convincing need mechanism + evidence -> visible part vs "Xem thêm". The local
+  per-card `expanded` counter is the first signal.
+
+
+3. WHAT IS BUILT (E1 + E2) — code: content.js (renderBadges / buildExplainerPanel), edu-cards.js
+-------------------------------------------------------------------------------------------------
+Badge CTA: a footer strip of every FLAGGED badge (ad / canvas game / flagged text; top frame only;
+  not borderline/clean): outlined "?", bold question, chevron. i18n badge_why "Trang này có thể
+  đang thao túng bạn thế nào?" / badge_why_ad "Quảng cáo này đang dùng chiêu gì?" (EN "How might
+  this page be manipulating you?" / "What trick is this ad using?"). Hedged: pages can be false
+  positives. All extension buttons go through makeButton() (resets page button CSS, R122).
+Panel (opens under the badge, never blocks):
+  heading "Vì sao có cảnh báo này?" -> "Nội dung kích hoạt cảnh báo:" + the trigger quoted (segment
+  text / removed ad's alt-title-src / canvas identity + "một khung game lớn"; textContent only,
+  capped at ~3 lines with its own scroll bar) -> ONE card -> "Xem thẻ khác" / "Đóng".
+  (A "what this label means" line was removed in R133: it repeated the badge.)
+Card layout: series tag + number ("Thủ đoạn của nhà cái #2"), icon + title, VISIBLE text, efficacy
+  line on its own line with a green arrow, "Xem thêm ›" toggle -> detail + source ("Thu gọn ⌃").
+Card record (edu-cards.js): id, categories (operator | social | ad), icon, title, text (visible),
+  efficacy, more, source (short, shown) + ref (full reference + every assumption). VI + EN.
+Library (15 cards; series order = first-time order, R136):
+  Game casino xã hội: social_casino (definition + harm), random_rewards_social, near_miss_social,
+    demo_payouts_social, decree_147_social, rikvip
+  Thủ đoạn của nhà cái: loss_chasing, losses_disguised_as_wins, bonus_wagering, near_miss_operator,
+    random_rewards_operator (pigeons), house_edge, gamblers_fallacy, illusion_of_control
+  Quảng cáo cờ bạc: ads_economics, bonus_wagering, rikvip, house_edge
+  One array order satisfies all three series (see the comment at the top of EDU_CARDS).
+Rotation (orderEduCards): unseen cards first in library order, then least recently shown; the card
+  shown last anywhere never comes first. History in an in-memory copy of eduCardHistory, refreshed
+  by storage.onChanged, so a panel opens on its rotated card at once.
+Local counters (eduStats, never uploaded): opened, next, closedFast (< 2 s), expanded; per card:
+  shown, closedFastByCard, expandedByCard (R136; for the research questions below).
+Tests: tests/edu-explainer.test.js (card rules L1-L8, rotation R1-R6, panel C/A/T/V/Y cases).
+
+
+4. DECISION RULES FOR THE PLANNED TIERS (JITAI terms)
+-----------------------------------------------------
+Decision points: a flagged render() (per route, R118), the badge CTA click, popup open. Never on
+unflagged pages; never on a timer.
+Tailoring variables: risk score + tier, flag category, the user's recent dismissals, local time.
+Rules (placeholders, tune from local counters):
+  - Tier 2 panel: max 1 per origin per visit (P152), max 3 per day.
+  - Back-off: dismissed in < 2 s twice in a day -> tier 1 only for the rest of that day.
+  - Visual rotation: 3-4 variants of the tier 1/2 treatment; never move the close button.
+  - Late night (00:00-05:00): time card only if the user enabled it.
+Scoring answers (user brief):
+  - Social casino vs direct gambling escalate the same (flagged visits + visible time); store the
+    category per visit (flaggedByCategory, not built) so a weight can be set later.
+  - Ads are not counted (R117).
+  - Three horizons: session/day -> pacing caps; 7 days -> escalation; days 8-30 -> baseline.
+    Calendar days, not exponential decay (explainable to a teen).
+  - Tiers stay per origin; a coarse global daily total may feed the tier 1 line only (Q2).
+Planned copy: T1 "Trang cờ bạc thứ 4 bạn mở tuần này." / "Your 4th gambling page this week."
+  T2 "Bạn đã ở các trang cờ bạc 40 phút hôm nay. Đó có phải điều bạn định làm?" + choices
+  [Mình biết rồi] [Kể thêm cho mình] [Ẩn 1 giờ] [Đây không phải cờ bạc].
+  E5: daily fact + "Đúng hay sai: sau 5 lần thua, lần sau dễ thắng hơn"; ads insight "N quảng cáo cờ
+  bạc đã được gỡ tuần này"; settings: level (Tắt / Chỉ huy hiệu / Đầy đủ), daily fact on/off.
+  E6: the user's 7-day pattern (sparkline) + one card.
+
+
+5. COPY RULES (VI first; enforced partly by tests/edu-explainer.test.js)
+------------------------------------------------------------------------
+- "bạn" / "mình" in buttons; never "em"/"con". No "bạn phải", "hãy dừng lại", "cấm", "nghiện",
+  "chơi có trách nhiệm" (test L4).
+- One message: the HOUSE designs the trick; the reader is never at fault. Name the trick.
+- Harm may be stated (R130; was "no fear appeals"): factual, about the trick, never shaming, and
+  ALWAYS with an efficacy line [28][29].
+- Visible text: 1-2 short sentences (EN <= 40 words); "Xem thêm" <= 3 sentences (test L1).
+- Title opens a curiosity gap; stories and mechanisms before business facts (R126).
+- A card ties its mechanism to its category in the first sentence; mechanisms shared by social
+  casino and real-money gambling get one card PER category (R122, test L6).
+- Mechanism cards are the core; huge-number cards are attention hooks whose efficacy line states
+  the lesson and contains no number (R135/R136, test L7).
+- Money in đồng with an everyday anchor stated in the text; every number sourced in `ref` (incl.
+  exchange rates, worked examples) — a card without a source does not ship.
+- Accuracy for a skeptic: never "mất 30 triệu" when the 30 million is bet, not lost.
+- Vietnamese is COMPOSED from the English card's content notes, never translated sentence by
+  sentence (R131); no "slot" in VI text — "game cờ bạc", "game quay thưởng", "nổ hũ" (test L1b).
+- Legal claims stay exact: online card games are released illegally ("phát hành trái phép") under
+  Decree 147; playing a free card game is NOT a crime for the player. No Decree 147 card for
+  real-money gambling (its illegality is common knowledge, R123).
+- Ruin stories (e.g. the Quảng Ninh 5.03 bn VND case) only in "Xem thêm", never visible.
+- Honest about uncertainty: hedge ("có thể", "có vẻ") wherever detection can be wrong.
+- Test copy with a few students before tier 2 ships (informal, no data kept) [11][12].
+
+
+6. CARD REVIEW NOTES AND DEFERRED WORK
+--------------------------------------
+Review (external LLM + user, R135): strongest scroll-stoppers are mechanism cards — "Thua mà vẫn
+  được chúc mừng?", "Xém trúng đâu phải do xui", "Lần cuối mà chẳng bao giờ là lần cuối", "Thua rồi
+  cố gỡ", "Muốn rút 1 triệu thưởng?", the pigeon card. Huge numbers (64.000 năm, 43 triệu tài khoản,
+  520%, 26 lần ra đen) risk "remember the number, forget the lesson".
+Pigeon card: may trigger "I'm not a bird" resistance; KEPT (humour makes it memorable). Fallback
+  title ("Game cờ bạc dùng chiêu 'huấn luyện chim bồ câu'") only if its closedFastByCard rate is
+  clearly high (deferred item 5).
+Deferred (user, R136): (2) a `role: mechanism | hook` field — no two hooks in a row for first-time
+  viewers, mechanism cards repeat more, E5 check questions only for mechanism cards; (5) above.
+Not built: check questions per card (needed by E5).
+Open: the panel heading "Vì sao có cảnh báo này?" repeats the CTA question; it could become the
+  shown card's series name.
+
+
+7. WHAT NOT TO BUILD
+--------------------
+- No forced reading delay / countdown before "continue" (product_story: "không ép buộc đọc").
+- No reporting to parents or schools; no accounts; no upload of counters.
+- No guilt streaks / gamified "days without gambling".
+- No pop-up on unflagged pages; no moving or hiding the close button; no dark patterns.
+
+
+8. BUILD ORDER
+--------------
+PR-E1, PR-E2 done (section 3). Next: PR-E3 fix trend saturation + tier 1 line + popup level setting;
+PR-E4 tier 2 panel + caps + back-off; PR-E5 popup "Biết thêm" (daily fact, check question, ads
+insight); PR-E6 tier 3 additions.
+
+
+9. OPEN QUESTIONS FOR THE USER
+------------------------------
+Q1 Default intervention level on install: "Đầy đủ" or "Chỉ huy hiệu" (badge only)?
+Q2 May the global daily total raise a tier, or only appear in the tier 1 line?
+Q3 Daily fact as an on-page prompt at all (opt-in), or popup-only?
+Q4 Late-night copy: include, or leave time of day out?
+Q5 Who reviews card copy before shipping (you, a teacher, a few students)?
+Source note: the vietnamnet.vn article (15/11/2024) does not say VNG discontinued its card games;
+the closure from 15/2/2025 is confirmed by thanhnien.vn and cafef.vn [26]. "Users get funnelled to
+đổi thưởng sites" is a plausible hypothesis, not a finding.
+
+
+10. SOURCES (numbers are cited from code comments — do not renumber)
+--------------------------------------------------------------------
+[1] Monaghan & Blaszczynski 2010; Monaghan, Blaszczynski & Nower 2009 — static vs dynamic /
+    self-appraisal messages on gaming machines. researchgate.net/publication/26790132
+[2] Review: personally relevant, emotionally stimulating gambling messages. pmc.ncbi.nlm.nih.gov/articles/PMC5897477
+[3] Auer, Malischnig & Griffiths 2014 — enhanced pop-up (1.39% vs 0.67%). researchgate.net/publication/264958817
+[4] Auer & Griffiths 2015 — personalized feedback, 1,015 gamblers. pmc.ncbi.nlm.nih.gov/articles/PMC4585278 ;
+    normative feedback: pmc.ncbi.nlm.nih.gov/articles/PMC9008880
+[5] Anderson et al., CHI 2015 — polymorphic warnings reduce habituation (fMRI). scholarsarchive.byu.edu/facpub/9306
+[6] Anderson et al., CHI 2017 — longitudinal habituation. dl.acm.org/doi/10.1145/3025453.3025896
+[7] Akhawe & Felt, USENIX Security 2013 — browser warning click-through.
+    usenix.org/system/files/conference/usenixsecurity13/sec13-paper_akhawe.pdf
+[8] Controlling vs autonomy-supportive language and reactance. frontiersin.org/journals/communication/articles/10.3389/fcomm.2019.00056/full
+[9] Autonomy-supportive language + choice in alcohol messages. pubmed.ncbi.nlm.nih.gov/30834136
+[10] Newall et al. 2022, Lancet Public Health — "when the fun stops, stop". pubmed.ncbi.nlm.nih.gov/35487229
+[11] Young people in Australia on gambling normalisation (2022). pmc.ncbi.nlm.nih.gov/articles/PMC9098214
+[12] "Let's Be Honest": adolescents on gambling harm (2024). link.springer.com/article/10.1007/s43151-024-00149-8
+[13] Newall, Walasek et al. — house-edge vs RTP labels. wrap.warwick.ac.uk/id/eprint/142346
+[14] Keen, Blaszczynski & Anjoul 2017 — school programs (5 of 15 changed behaviour); 2025 meta-analysis
+    (15 studies, 4,201 adolescents). sciencedirect.com/science/article/abs/pii/S0306460325001972
+[15] Review of educational gambling prevention for adolescents. pmc.ncbi.nlm.nih.gov/articles/PMC5488130
+[16] Probabilistic-reasoning prevention (2022). link.springer.com/article/10.1007/s42330-022-00229-y
+[17] Clark et al. 2009 (Neuron) near-misses; Murch & Clark 2016 "Games in the brain". journals.sagepub.com/doi/10.1177/1073858415591474
+[18] Roozenbeek & van der Linden — inoculation. misinforeview.hks.harvard.edu/article/global-vaccination-badnews
+[19] Simulated gambling -> money gambling, integrative review (LSAC 40%). link.springer.com/article/10.1007/s40429-026-00784-6
+[20] Longitudinal study, 1,220 German adolescents (28.8%). researchgate.net/publication/318152965
+[21] "The cost of virtual wins", J. Behav. Addict. 2016. akjournals.com/view/journals/2006/5/3/article-p401.xml
+[22] Youth gambling-advertising exposure review: scielo.isciii.es/pdf/ap/v37n1/1695-2294-ap-37-01-149.pdf ;
+    McGrane et al. 2025, Addiction: pmc.ncbi.nlm.nih.gov/articles/PMC11907332
+[23] Nahum-Shani et al. — JITAI; applied to gambling: link.springer.com/article/10.1007/s10899-023-10250-x
+[24] Daily quiz microlearning feasibility study. pmc.ncbi.nlm.nih.gov/articles/PMC12925806
+[25] Decree 147/2024/NĐ-CP (25/12/2024): vietnamnet.vn/en/vietnam-tightens-online-gaming-rules-bans-casino-
+    style-and-card-based-games-2346909.html ; tilleke.com/insights/a-closer-look-at-vietnams-decree-147-on-
+    internet-services-and-online-information
+[26] ZingPlay card games closed 15/2/2025: thanhnien.vn/vng-xac-nhan-se-dong-game-bai-tren-zingplay-185241114165655845.htm ;
+    cafef.vn/vi-sao-cong-ty-vng-dong-game-bai-188250217134322358.chn ; cafef.vn/game-bai-van-chua-het-dat-song-188250219080602129.chn
+[27] Cost per depositing customer USD 35-120 (industry blog): scaleo.io/blog/how-much-sportsbooks-spend-on-marketing-2024-updated-stats
+[28] Tannenbaum et al. 2015, Psychological Bulletin 141(6) — fear appeals meta-analysis (127 studies, d = 0.29).
+[29] Witte & Allen 2000, Health Education & Behavior — EPPM.
+[30] Farrelly et al. 2005, AJPH — "truth" campaign. ajph.aphapublications.org/doi/full/10.2105/AJPH.2004.049692
+[31] Bryan, Yeager et al. 2016, PNAS — values-aligned food-marketing exposé. pnas.org/doi/10.1073/pnas.1604586113
+[32] Loewenstein 1994, Psychological Bulletin 116 — information-gap theory of curiosity.
+[33] Kim, Wohl, Salmon, Gupta & Derevensky 2015, J Gambling Studies 31 — 26% migrated in 6 months
+    (adults). ncbi.nlm.nih.gov/pmc/articles/PMC4651986 ; Frahn, Delfabbro & King 2015 — inflated demo
+    -> bigger real bets; Tversky & Kahneman 1992 (loss aversion ~2.25).
+[34] Vietnam Statistics Office: 2024 average income 7.7 M VND/month. nhandan.vn/nam-2024-thu-nhap-binh-quan-
+    thang-cua-nguoi-lao-dong-dat-77-trieu-dong-post854647.html
+[35] RikVip / Tip.Club case (2015-2017): 42,956,718 accounts, revenue > 9,853 bn VND, profit > 4,713 bn.
+    suckhoedoisong.vn/ket-luan-dieu-tra-vu-an-to-chuc-danh-bac-truc-tuyen-nghin-ty-rikvip-169146537.htm ;
+    Quảng Ninh poker case (5.03 bn VND, charged 2/2026): cafef.vn/...-188260225204047728.chn
+Other card sources (cited in edu-cards.js `ref`): Dixon et al. 2010 (Addiction, losses disguised as
+wins); Sévigny et al. 2005 (demo payouts); Langer 1975 (illusion of control); Skinner 1953; UK CMA
+2017-2018 (bonus terms); DigiPlus 2024 results + March 2025 investor deck; DraftKings 2024 10-K.

@@ -23,6 +23,10 @@ Rollback: run17 (Hub ...-run17, live 14d849b-R112, no local copy) or run13_smoot
 Thresholds FLAG 0.45 / HIGH 0.55 / MARGIN 0.15 since R113 (P149: run24's test-set sweep; HIGH was
   0.75, P147). Segment level only.
 Every train.py run and --dry-run first passes training/data_checks.py (testing.md).
+Test-set label review (R137): `node training/label_cli.js --review` (or `npm run review` in
+  training/collector/) walks the unreviewed test rows blind to model scores and marks them
+  reviewed:true in place; corrections become labeled_by human with a note. Re-run
+  threshold_eval/evaluate.js after corrections so the reported test scores use the new labels.
 Environment: the user's RTX 5060 Laptop GPU (8GB). training/.venv (gitignored), plain
 `pip install torch` + requirements-train.txt (optimum downgraded transformers 5.17.0 -> 4.57.6;
 train.py works under both).

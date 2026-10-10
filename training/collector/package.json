@@ -10,7 +10,8 @@
     "collect:interactive": "node interactive.js",
     "collect:automated": "node automated.js",
     "translate": "node translate.js",
-    "label": "node ../label_cli.js"
+    "label": "node ../label_cli.js",
+    "review": "node ../label_cli.js --review"
   },
   "dependencies": {
     "playwright": "^1.63.0",

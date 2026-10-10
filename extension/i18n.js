@@ -19,8 +19,9 @@ const LABEL_DISPLAY_KEYS = {
 
 const STRINGS = {
   en: {
-    label_gambling_operator: 'a gambling operator, or an advertisement or promotion for one',
-    label_social_casino: 'a social casino or free-coin casino-style game',
+    // Labels stay lowercase (also used mid-sentence); content.js capitalizes the badge's first letter (R133).
+    label_gambling_operator: 'gambling operator site, or a page carrying its ads',
+    label_social_casino: 'page with a social casino game: a gambling-style game played with virtual coins',
     badge_ad_flagged: 'gambling-related ad detected — this page itself may not be a gambling site — {score}%',
     badge_canvas_game_flagged: 'social casino game detected — {score}%',
     badge_content_flagged: '{label} — {score}%',
@@ -28,7 +29,25 @@ const STRINGS = {
     badge_clean: 'no risk detected — top: {score}%',
     badge_untranslatable: ' ({countPhrase} need on-device translation to check — click the toolbar icon to enable)',
     badge_pooled: ' (this reading combined multiple short page fragments)',
-    badge_dismiss: "Not gambling? Don't check this site again",
+    badge_dismiss: "Not gambling content? Don't check this site again",
+    // Explainer (E1/E2, docs/edu_intervention_proposal.txt). Badge CTA = a question per kind
+    // (R131), hedged ("might"): a page can be a false positive.
+    badge_why: 'How might this page be manipulating you?',
+    badge_why_ad: 'What trick is this ad using?',
+    edu_heading: 'Why am I seeing this?',
+    edu_trigger_text: 'What triggered the warning:',
+    edu_trigger_ad: 'The ad that was removed:',
+    edu_trigger_canvas: 'Signs of a casino-style game:',
+    edu_canvas_frame: 'a large game canvas',
+    // Card v2 series tags (R132): "{n}" = the card's fixed number in its series.
+    edu_series_social: 'Social casino games #{n}',
+    edu_series_operator: "The house's schemes #{n}",
+    edu_series_ad: 'Gambling ads #{n}',
+    edu_more: 'See more',
+    edu_less: 'Show less',
+    edu_next_tip: 'Show another',
+    edu_close: 'Close',
+    edu_source: 'Source: {source}',
     toolbar_title_default: 'Digital Risk Awareness',
     toolbar_title_pending: 'Digital Risk Awareness — click to enable on-device translation (needed to classify some pages)',
 
@@ -64,16 +83,33 @@ const STRINGS = {
     welcome_done_body: 'Digital Risk Awareness is ready to go. This tab will close automatically.'
   },
   vi: {
-    label_gambling_operator: 'nhà cái cờ bạc, hoặc quảng cáo/nội dung quảng bá cho một nhà cái',
-    label_social_casino: 'trò chơi casino xã hội hoặc game kiểu casino dùng xu miễn phí',
-    badge_ad_flagged: 'Phát hiện quảng cáo liên quan đến cờ bạc ({score}%), nhưng bản thân trang này có thể không phải trang cờ bạc',
-    badge_canvas_game_flagged: 'Phát hiện trò chơi casino xã hội ({score}%)',
+    label_gambling_operator: 'trang của nhà cái cờ bạc, hoặc có nội dung quảng cáo cho nhà cái',
+    // "xu ảo", not "không dùng tiền thật": players CAN pay real money for coins (R133).
+    label_social_casino: 'trang có game casino xã hội, loại game mô phỏng cờ bạc bằng xu ảo',
+    badge_ad_flagged: 'phát hiện quảng cáo liên quan đến cờ bạc ({score}%), nhưng bản thân trang này có thể không phải trang cờ bạc',
+    badge_canvas_game_flagged: 'phát hiện game casino xã hội ({score}%)',
     badge_content_flagged: '{label} ({score}%)',
     badge_borderline: 'chưa đủ chắc chắn, mức cao nhất là {score}% ({label}, độ tin cậy thấp)',
     badge_clean: 'không phát hiện rủi ro, mức cao nhất là {score}%',
     badge_untranslatable: ' ({countPhrase} chưa thể kiểm tra vì cần bật tính năng dịch trên thiết bị. Nhấp vào biểu tượng trên thanh công cụ để bật)',
     badge_pooled: ' (kết quả được tổng hợp từ nhiều đoạn văn bản ngắn trên trang)',
-    badge_dismiss: 'Không phải cờ bạc? Đừng kiểm tra trang này nữa',
+    badge_dismiss: 'Không phải nội dung cờ bạc? Đừng kiểm tra trang này nữa',
+    // Wording history: R127 (natural Vietnamese), R131 (question CTA), R133 (series name, trigger label).
+    badge_why: 'Trang này có thể đang thao túng bạn thế nào?',
+    badge_why_ad: 'Quảng cáo này đang dùng chiêu gì?',
+    edu_heading: 'Vì sao có cảnh báo này?',
+    edu_trigger_text: 'Nội dung kích hoạt cảnh báo:',
+    edu_trigger_ad: 'Quảng cáo vừa được tiện ích gỡ đi:',
+    edu_trigger_canvas: 'Dấu hiệu cho thấy đây là game kiểu casino:',
+    edu_canvas_frame: 'một khung game lớn',
+    edu_series_social: 'Game casino xã hội #{n}',
+    edu_series_operator: 'Thủ đoạn của nhà cái #{n}',
+    edu_series_ad: 'Quảng cáo cờ bạc #{n}',
+    edu_more: 'Xem thêm',
+    edu_less: 'Thu gọn',
+    edu_next_tip: 'Xem thẻ khác',
+    edu_close: 'Đóng',
+    edu_source: 'Nguồn: {source}',
     toolbar_title_default: 'Digital Risk Awareness',
     toolbar_title_pending: 'Digital Risk Awareness: nhấp để bật tính năng dịch trên thiết bị (cần thiết để kiểm tra một số trang)',
 

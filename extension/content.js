@@ -191,46 +191,33 @@ const GAMBLING_KEYWORDS =
 
 // ---------- exposure log (P96) & per-origin dismiss (P97) ----------
 
-// Per-origin, per-day counts of flagged pages and removed ads. Counts only, no risk score.
-// Read by popup.js.
-const EXPOSURE_LOG_STORAGE_KEY = 'exposureLog'; // must match popup.js's constant of the same name
-// Bounds storage growth; placeholder.
-const EXPOSURE_LOG_RETENTION_DAYS = 30;
-
-// YYYY-MM-DD in the user's LOCAL time zone (P138). Was UTC, which in Vietnam (UTC+7) started a
-// new "day" at 07:00 local; the planned temporal risk score counts days. Entries written before
-// the change keep their UTC key (at most one day shifted; counts unaffected).
-function todayDateKey() {
-  const d = new Date();
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-
-// Best-effort: concurrent TABS can still race this read-modify-write (rare undercount accepted),
-// but writes from THIS tab are serialized through one promise chain (P142): flagged counts, removed
-// ads and the periodic visible-time flushes would otherwise overlap and drop each other's update.
-// Prunes the written origin's entries older than the retention window. `kind` is 'flagged',
-// 'adsRemoved' or 'flaggedVisibleMs'; `onWritten(originLog)` runs after the write lands.
-let exposureWriteChain = Promise.resolve();
-function recordExposure(kind, count, onWritten) {
-  if (!count) return;
-  const hostname = location.hostname;
-  if (!hostname) return;
-  exposureWriteChain = exposureWriteChain.then(
+// Per-origin, per-day counts of flagged pages, removed ads and flagged visible time; read by
+// popup.js. Storage key, retention, local-date key and the update rule live in exposure-log.js
+// (loaded before this file). No risk score is stored.
+//
+// Written by the BACKGROUND since P153: a content script's own read-modify-write is two async
+// storage hops, and on tab close / reload the page is torn down before they finish, so the
+// pagehide flush was lost (live test, R115). sendMessage is posted synchronously, the worker
+// outlives the page and does the hops, and its single write chain also serializes concurrent
+// TABS (previously a rare undercount). Messages are sent immediately, not queued behind earlier
+// writes, so the pagehide one is not stuck behind a pending callback.
+// Fallback: if the background does not answer (extension context invalidated, stubbed tests),
+// write locally, serialized per tab as before (P142). An answer lost because the page unloaded
+// gets no fallback; the background has already written, so nothing is double-counted.
+// `kind` is 'flagged', 'adsRemoved' or 'flaggedVisibleMs'; `onWritten(originLog)` runs after the
+// write lands (only when this page is still alive to hear about it).
+// `dedupe` (only for 'flagged'): the background counts it at most once per tab + host per 30 min
+// (P152; see background.js recordExposure) and still answers with the origin log when it does
+// not count, so onWritten runs either way. The local fallback has no dedupe (counts every load).
+let localExposureWriteChain = Promise.resolve();
+function recordExposureLocally(hostname, kind, count, onWritten) {
+  localExposureWriteChain = localExposureWriteChain.then(
     () =>
       new Promise((resolve) => {
         try {
           chrome.storage.local.get(EXPOSURE_LOG_STORAGE_KEY, (result) => {
             const log = (result && result[EXPOSURE_LOG_STORAGE_KEY]) || {};
-            const originLog = { ...(log[hostname] || {}) };
-            const cutoff = Date.now() - EXPOSURE_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
-            for (const dateKey of Object.keys(originLog)) {
-              if (new Date(`${dateKey}T00:00:00`).getTime() < cutoff) delete originLog[dateKey]; // no Z: local midnight
-            }
-            const today = todayDateKey();
-            const todayCounts = { ...(originLog[today] || { flagged: 0, adsRemoved: 0 }) };
-            todayCounts[kind] = (todayCounts[kind] || 0) + count;
-            originLog[today] = todayCounts;
+            const originLog = applyExposure(log, hostname, kind, count, Date.now());
             chrome.storage.local.set({ [EXPOSURE_LOG_STORAGE_KEY]: { ...log, [hostname]: originLog } }, () => {
               resolve();
               if (onWritten) onWritten(originLog);
@@ -241,6 +228,29 @@ function recordExposure(kind, count, onWritten) {
         }
       })
   );
+}
+
+function recordExposure(kind, count, onWritten, dedupe = false) {
+  if (!count) return;
+  const hostname = location.hostname;
+  if (!hostname) return;
+  try {
+    chrome.runtime.sendMessage(
+      { target: 'background', type: 'RECORD_EXPOSURE', payload: { hostname, kind, count, dedupe } },
+      (response) => {
+        void chrome.runtime.lastError; // read it so Chrome does not log "Unchecked runtime.lastError"
+        if (response && response.ok) {
+          if (onWritten) onWritten(response.originLog);
+        } else if (!response) {
+          recordExposureLocally(hostname, kind, count, onWritten); // background did not handle it
+        }
+        // response.ok === false: the background's storage write failed; a local retry would hit
+        // the same storage, so drop it (best effort, like every exposure count).
+      }
+    );
+  } catch (e) {
+    recordExposureLocally(hostname, kind, count, onWritten);
+  }
 }
 
 // Per-origin dismiss, reachable from the badge. main() checks it before runMain() and skips
@@ -267,7 +277,9 @@ function dismissCurrentOrigin() {
 // Ad banners are often pure images/iframes with 1-3-word alt text ("net88 popup ads"), too
 // short for the classifier. extractAdSignals() is a separate non-NLI path: brand + suffix
 // (68/88/99-style digits, vip/win/bet) matched over alt+title+src+id+class. Loose on purpose
-// (P45); the corroboration requirements below tighten it back.
+// (P45); the corroboration requirements below tighten it back. background.js used this same regex
+// for redirect hijacks until P150 (now gambling-host.js, hostname only); it was kept here because an
+// ad match still needs a second signal (AD_PATH_PATTERN etc.), so its false positives cost less.
 const AD_BRAND_PATTERN = /\b[a-z]{2,10}(vip|win|bet|8{1,2}|9{1,2}|\d{2,3})\b/i;
 // Hostname variant without the trailing \b: a real ad's brand was glued to more letters in its
 // <a> href ("uk88chinhhang.com"), which \b silently fails (likely deliberate evasion). Used
@@ -987,10 +999,45 @@ function badgePalette(kind) {
   return { background: '#dcfce7', color: '#166534', border: '#86efac' };
 }
 
+// Page stylesheets style <button> globally (uppercase, big padding/margins, min-height, display),
+// and inline styles only override what they set, so on real sites the badge buttons came out
+// uppercase, oversized and misplaced (R122). Every badge/explainer button starts from this reset;
+// callers then set their own look.
+const BUTTON_STYLE_RESET = {
+  display: 'inline-block',
+  margin: '0',
+  padding: '0',
+  border: 'none',
+  borderRadius: '0',
+  boxShadow: 'none',
+  background: 'transparent',
+  color: 'inherit',
+  font: 'inherit',
+  lineHeight: '1.4',
+  textTransform: 'none',
+  textDecoration: 'none',
+  textAlign: 'center',
+  letterSpacing: 'normal',
+  width: 'auto',
+  height: 'auto',
+  minWidth: '0',
+  minHeight: '0',
+  verticalAlign: 'baseline',
+  float: 'none',
+  cursor: 'pointer'
+};
+function makeButton(text, style) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = text;
+  Object.assign(button.style, BUTTON_STYLE_RESET, style);
+  return button;
+}
+
 // Every badge has its own x (visual, per-page-load; unrelated to the persistent per-origin
 // dismiss). The text lives in a child span (badge._textEl) so appending caveat text does not
 // clobber the x button.
-function makeBadgeElement(text, kind, onClose) {
+function makeBadgeElement(text, kind, onClose, why) {
   const badge = document.createElement('div');
   const { background, color, border } = badgePalette(kind);
   Object.assign(badge.style, {
@@ -998,39 +1045,281 @@ function makeBadgeElement(text, kind, onClose) {
     color,
     border: `1px solid ${border}`,
     borderRadius: '8px',
-    padding: '6px 24px 6px 10px',
-    fontSize: '12px',
+    padding: '7px 26px 7px 11px',
+    fontSize: '14px', // 12px until R129 (user: too small)
     fontFamily: 'system-ui, sans-serif',
     boxShadow: '0 2px 8px rgba(0,0,0,0.15)',
-    maxWidth: '360px',
-    position: 'relative'
+    maxWidth: '400px',
+    position: 'relative',
+    // Pinned: page CSS (body line-height, text-align) leaked into the badge on real sites (R122).
+    lineHeight: '1.4',
+    textAlign: 'left'
   });
 
   const textEl = document.createElement('span');
   textEl.textContent = text;
+  textEl.style.display = 'block'; // so the explainer CTA strip below always starts its own row
   badge.appendChild(textEl);
   badge._textEl = textEl;
 
-  const closeBtn = document.createElement('button');
-  closeBtn.type = 'button';
-  closeBtn.textContent = '×';
-  closeBtn.setAttribute('aria-label', 'Dismiss');
-  Object.assign(closeBtn.style, {
+  // Explainer CTA (E1; flagged badges, top frame only): a FOOTER STRIP of the badge — same colour
+  // family, light tint + thin divider, the question in bold (i18n badge_why / badge_why_ad, a
+  // curiosity gap), an outlined "?" on the left and a chevron on the right ("›" closed, "⌄" open),
+  // darker tint on hover. A separate element so caveat text appended to _textEl does not touch it.
+  // History: an inline "Why?" link wrapped unpredictably and took page CSS (R122); a white pill with
+  // a solid red "?" looked out of place (R129 -> R131). makeButton() resets page button CSS.
+  if (why) {
+    const tint = why.open ? 'rgba(252,165,165,0.45)' : 'rgba(252,165,165,0.22)';
+    const whyBtn = makeButton('', {
+      display: 'flex',
+      alignItems: 'center',
+      gap: '8px',
+      // Span the badge edge to edge (badge padding: 7px 26px 7px 11px).
+      width: 'calc(100% + 37px)',
+      boxSizing: 'border-box',
+      margin: '8px -26px -7px -11px',
+      padding: '7px 11px',
+      background: tint,
+      borderTop: '1px solid #fca5a5',
+      borderRadius: '0 0 7px 7px',
+      color: 'inherit',
+      textAlign: 'left',
+      fontSize: '13px',
+      fontWeight: '700'
+    });
+    const mark = document.createElement('span');
+    mark.textContent = '?';
+    mark.setAttribute('aria-hidden', 'true');
+    Object.assign(mark.style, {
+      display: 'inline-flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      flex: '0 0 auto',
+      width: '17px',
+      height: '17px',
+      boxSizing: 'border-box',
+      borderRadius: '50%',
+      border: '1.5px solid currentColor',
+      fontSize: '11px',
+      fontWeight: '800',
+      lineHeight: '1'
+    });
+    const label = document.createElement('span');
+    label.textContent = why.label;
+    label.style.flex = '1 1 auto';
+    const chevron = document.createElement('span');
+    chevron.textContent = why.open ? '⌄' : '›';
+    chevron.setAttribute('aria-hidden', 'true');
+    Object.assign(chevron.style, { flex: '0 0 auto', fontSize: '16px', lineHeight: '1' });
+    whyBtn.append(mark, label, chevron);
+    whyBtn.className = '__risk_ext_why';
+    whyBtn.setAttribute('aria-expanded', why.open ? 'true' : 'false');
+    whyBtn.addEventListener('mouseenter', () => { whyBtn.style.background = 'rgba(252,165,165,0.5)'; });
+    whyBtn.addEventListener('mouseleave', () => { whyBtn.style.background = tint; });
+    whyBtn.addEventListener('click', why.onClick);
+    badge.appendChild(whyBtn);
+  }
+
+  const closeBtn = makeButton('×', {
     position: 'absolute',
-    top: '2px',
-    right: '4px',
-    background: 'transparent',
-    border: 'none',
-    color: 'inherit',
-    fontSize: '15px',
+    top: '3px',
+    right: '5px',
+    fontSize: '17px',
     lineHeight: '1',
-    cursor: 'pointer',
     padding: '2px 4px'
   });
+  closeBtn.setAttribute('aria-label', 'Dismiss');
   closeBtn.addEventListener('click', onClose);
   badge.appendChild(closeBtn);
 
   return badge;
+}
+
+// ---------- Explainer panel (E1/E2, card v2; docs/edu_intervention_proposal.txt section 3) ------
+// A panel under a flagged badge: what triggered the flag (quoted, scrollable), then one card from
+// edu-cards.js for the flag's category (series tag, title, text, efficacy line, "Xem thêm"). Explains, never blocks. Page-controlled
+// text (segment text, ad alt/src, page title) is only ever set via textContent.
+const EDU_TRIGGER_MAX_CHARS = 220;
+
+function truncateForDisplay(text, max = EDU_TRIGGER_MAX_CHARS) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
+
+// An ad signal's sequence is diagnostic text (see extractAdSignals()); show its most human part:
+// alt, then title, then the image/link address.
+function describeAdTrigger(sequence) {
+  const seq = String(sequence || '');
+  for (const attr of ['alt', 'title', 'src', 'href']) {
+    const m = seq.match(new RegExp(`${attr}="([^"]*)"`));
+    if (m && m[1].trim()) return truncateForDisplay(m[1]);
+  }
+  return null;
+}
+
+// Canvas-game signals -> e.g. '"Mega Slots" + a large game canvas'. Identity text and attribute
+// terms are quoted; the canvas itself is described in words. Deduped, at most 3 parts.
+function describeCanvasTrigger(signals, lang) {
+  const parts = [];
+  let hasCanvas = false;
+  for (const signal of signals || []) {
+    const seq = String((signal && signal.sequence) || '');
+    const quoted = seq.match(/"([^"]+)"/);
+    if (/game canvas/.test(seq)) hasCanvas = true;
+    else if (/^page identity match \(meta\): /.test(seq)) parts.push(seq.replace(/^page identity match \(meta\): /, ''));
+    else if (quoted) parts.push(`"${quoted[1]}"`);
+  }
+  const unique = [...new Set(parts)].slice(0, 3);
+  if (hasCanvas) unique.push(t('edu_canvas_frame', lang));
+  return unique.length ? truncateForDisplay(unique.join(' + ')) : null;
+}
+
+// Badge kind -> card category (edu-cards.js).
+function eduCategoryFor(kind, flag) {
+  if (kind === 'ad') return 'ad';
+  if (kind === 'canvas_game') return 'social';
+  return flag && flag.label === SOCIAL_CASINO_LABEL ? 'social' : 'operator';
+}
+
+function buildExplainerPanel({ kind, trigger, category, cardOffset, cardOrder, moreOpen, lang, onNextCard, onToggleMore, onClose }) {
+  const panel = document.createElement('div');
+  panel.id = '__risk_ext_explainer';
+  panel.setAttribute('role', 'region');
+  panel.setAttribute('aria-label', t('edu_heading', lang));
+  Object.assign(panel.style, {
+    background: '#ffffff',
+    color: '#1f2937',
+    border: '1px solid #d1d5db',
+    borderRadius: '8px',
+    padding: '12px 14px',
+    fontSize: '14px', // 12px until R129 (user: too small)
+    lineHeight: '1.5',
+    fontFamily: 'system-ui, sans-serif',
+    boxShadow: '0 2px 8px rgba(0,0,0,0.15)',
+    maxWidth: '400px',
+    boxSizing: 'border-box',
+    textAlign: 'left'
+  });
+  const line = (text, style = {}) => {
+    const el = document.createElement('div');
+    el.textContent = text;
+    Object.assign(el.style, { margin: '0 0 6px 0' }, style);
+    panel.appendChild(el);
+    return el;
+  };
+
+  line(t('edu_heading', lang), { fontWeight: '700', fontSize: '15px' });
+  if (trigger) {
+    const triggerKey = kind === 'ad' ? 'edu_trigger_ad' : kind === 'canvas_game' ? 'edu_trigger_canvas' : 'edu_trigger_text';
+    line(t(triggerKey, lang), { margin: '0 0 2px 0', color: '#4b5563' });
+    // Capped at ~3 lines with its own scroll bar (R133: a long quote pushed the card down).
+    const quote = line(trigger, {
+      background: '#f3f4f6',
+      borderLeft: '3px solid #9ca3af',
+      padding: '4px 6px',
+      fontStyle: 'italic',
+      maxHeight: '4.6em',
+      overflowY: 'auto'
+    });
+    quote.className = '__risk_ext_explainer_trigger';
+  }
+  // (The "what this label means" line was removed in R133: it repeated the badge text.)
+
+  // cardOrder (E2 rotation, ids chosen when the panel opened) if given, else library order.
+  const libraryCards = typeof eduCardsFor === 'function' ? eduCardsFor(category) : [];
+  const cards =
+    Array.isArray(cardOrder) && cardOrder.length
+      ? cardOrder.map((id) => libraryCards.find((card) => card.id === id)).filter(Boolean)
+      : libraryCards;
+  if (cards.length > 0) {
+    const card = cards[cardOffset % cards.length];
+    const cardLang = lang === 'en' ? 'en' : 'vi';
+    const cardBox = document.createElement('div');
+    cardBox.className = '__risk_ext_explainer_card';
+    cardBox.dataset.cardId = card.id;
+    Object.assign(cardBox.style, { background: '#eff6ff', borderRadius: '6px', padding: '8px 10px', margin: '0 0 8px 0' });
+    // Card v2 (R132, proposal section 3): series tag + number, title, VISIBLE harm text, the efficacy line on
+    // its own line with an arrow, then "Xem thêm" (mechanism, numbers, source) behind a toggle.
+    const series = document.createElement('div');
+    series.className = '__risk_ext_explainer_series';
+    const n = typeof eduSeriesNumber === 'function' ? eduSeriesNumber(category, card.id) : 0;
+    series.textContent = t(`edu_series_${category}`, lang, { n: n || '' });
+    Object.assign(series.style, { fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.04em', color: '#1d4ed8', fontWeight: '600' });
+    const title = document.createElement('div');
+    title.textContent = card.icon ? `${card.icon} ${card.title[cardLang]}` : card.title[cardLang];
+    Object.assign(title.style, { fontWeight: '700', fontSize: '15px', margin: '3px 0' });
+    const text = document.createElement('div');
+    text.textContent = card.text[cardLang];
+    cardBox.append(series, title, text);
+    if (card.efficacy) {
+      const efficacy = document.createElement('div');
+      efficacy.className = '__risk_ext_explainer_efficacy';
+      Object.assign(efficacy.style, { display: 'flex', gap: '6px', margin: '6px 0 0 0', fontWeight: '600', color: '#166534' });
+      const arrow = document.createElement('span');
+      arrow.textContent = '→';
+      arrow.setAttribute('aria-hidden', 'true');
+      arrow.style.flex = '0 0 auto';
+      const words = document.createElement('span');
+      words.textContent = card.efficacy[cardLang];
+      efficacy.append(arrow, words);
+      cardBox.appendChild(efficacy);
+    }
+    if (card.more) {
+      const toggle = makeButton(`${t(moreOpen ? 'edu_less' : 'edu_more', lang)} ${moreOpen ? '⌃' : '›'}`, {
+        display: 'block',
+        color: '#1d4ed8',
+        fontSize: '13px',
+        fontWeight: '600',
+        textAlign: 'left'
+      });
+      toggle.className = '__risk_ext_explainer_more_toggle';
+      toggle.setAttribute('aria-expanded', moreOpen ? 'true' : 'false');
+      if (onToggleMore) toggle.addEventListener('click', onToggleMore);
+      const toggleRow = document.createElement('div'); // spacing lives here: buttons keep margin 0
+      toggleRow.style.margin = '6px 0 0 0';
+      toggleRow.appendChild(toggle);
+      cardBox.appendChild(toggleRow);
+      if (moreOpen) {
+        const more = document.createElement('div');
+        more.className = '__risk_ext_explainer_more';
+        more.textContent = card.more[cardLang];
+        Object.assign(more.style, { margin: '4px 0 0 0', color: '#374151' });
+        const source = document.createElement('div');
+        source.textContent = t('edu_source', lang, { source: card.source });
+        Object.assign(source.style, { fontSize: '12px', color: '#6b7280', marginTop: '4px' });
+        cardBox.append(more, source);
+      }
+    }
+    panel.appendChild(cardBox);
+  }
+
+  const buttons = document.createElement('div');
+  Object.assign(buttons.style, { display: 'flex', gap: '6px', justifyContent: 'flex-end' });
+  const button = (text, onClick) => {
+    const b = makeButton(text, {
+      background: '#f9fafb',
+      color: '#374151',
+      border: '1px solid #d1d5db',
+      borderRadius: '6px',
+      padding: '4px 10px',
+      fontSize: '13px',
+      fontFamily: 'system-ui, sans-serif'
+    });
+    b.addEventListener('click', onClick);
+    buttons.appendChild(b);
+    return b;
+  };
+  if (cards.length > 1) button(t('edu_next_tip', lang), onNextCard).className = '__risk_ext_explainer_next';
+  button(t('edu_close', lang), onClose).className = '__risk_ext_explainer_close';
+  panel.appendChild(buttons);
+  return panel;
+}
+
+// Badge messages start with a capital letter in every language (R133: only the VI ad badge did).
+// Labels stay lowercase in i18n.js because badge_borderline also uses them mid-sentence.
+function capitalizeFirst(text) {
+  const str = String(text || '');
+  return str.charAt(0).toLocaleUpperCase() + str.slice(1);
 }
 
 // One flex container stacks the badges (no fixed offsets, so they cannot overlap): ad,
@@ -1038,20 +1327,45 @@ function makeBadgeElement(text, kind, onClose) {
 // labels stay the English classifier strings and displayLabel() (i18n.js) translates them for
 // display. dismissedKinds ('ad' | 'canvas_game' | 'content') and onDismissBadge(kind): this runs
 // on every rescan, so the caller owns the Set — otherwise a closed badge would be resurrected.
-function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCount, lang, dismissedKinds, onDismissBadge) {
+// `explainer` (optional, top frame only; E1): { openKind, cardOffset, cardOrder, canvasSignals, onToggle(kind),
+// onNextCard(), onClose() } — caller-owned for the same reason. Without it (iframes, tests, or
+// edu-cards.js not loaded) no explainer CTA is shown.
+function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCount, lang, dismissedKinds, onDismissBadge, explainer) {
   const existingContainer = document.getElementById('__risk_ext_badge_container');
   if (existingContainer) existingContainer.remove();
 
   const children = [];
+  const explainerOn = !!explainer && typeof eduCardsFor === 'function';
+  const whyFor = (kind) =>
+    explainerOn ? { label: t(kind === 'ad' ? 'badge_why_ad' : 'badge_why', lang), open: explainer.openKind === kind, onClick: () => explainer.onToggle(kind) } : undefined;
+  const pushExplainer = (kind, flag, trigger) => {
+    if (!explainerOn || explainer.openKind !== kind) return;
+    children.push(
+      buildExplainerPanel({
+        kind,
+        trigger,
+        category: eduCategoryFor(kind, flag),
+        cardOffset: explainer.cardOffset || 0,
+        cardOrder: explainer.cardOrder,
+        moreOpen: !!explainer.moreOpen,
+        onToggleMore: explainer.onToggleMore,
+        lang,
+        onNextCard: explainer.onNextCard,
+        onClose: explainer.onClose
+      })
+    );
+  };
 
   if (adFlag && !dismissedKinds.has('ad')) {
     children.push(
       makeBadgeElement(
-        `⚠️ ${t('badge_ad_flagged', lang, { score: (adFlag.score * 100).toFixed(0) })}`,
+        `⚠️ ${capitalizeFirst(t('badge_ad_flagged', lang, { score: (adFlag.score * 100).toFixed(0) }))}`,
         'flagged',
-        () => onDismissBadge('ad')
+        () => onDismissBadge('ad'),
+        whyFor('ad')
       )
     );
+    pushExplainer('ad', adFlag, describeAdTrigger(adFlag.sequence));
   }
 
   // Own badge and dismiss kind: the ad wording ("this page itself may not be a gambling site") is
@@ -1059,10 +1373,16 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
   if (canvasGameFlag && !dismissedKinds.has('canvas_game')) {
     children.push(
       makeBadgeElement(
-        `⚠️ ${t('badge_canvas_game_flagged', lang, { score: (canvasGameFlag.score * 100).toFixed(0) })}`,
+        `⚠️ ${capitalizeFirst(t('badge_canvas_game_flagged', lang, { score: (canvasGameFlag.score * 100).toFixed(0) }))}`,
         'flagged',
-        () => onDismissBadge('canvas_game')
+        () => onDismissBadge('canvas_game'),
+        whyFor('canvas_game')
       )
+    );
+    pushExplainer(
+      'canvas_game',
+      canvasGameFlag,
+      describeCanvasTrigger(explainerOn && explainer.canvasSignals ? explainer.canvasSignals : [canvasGameFlag], lang)
     );
   }
 
@@ -1094,12 +1414,13 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
 
     const contentBadge = makeBadgeElement(
       isFlagged
-        ? `⚠️ ${t('badge_content_flagged', lang, { label: translatedLabel, score: (displayScore * 100).toFixed(0) })}`
+        ? `⚠️ ${capitalizeFirst(t('badge_content_flagged', lang, { label: translatedLabel, score: (displayScore * 100).toFixed(0) }))}`
         : isBorderline
-        ? `⚠️ ${t('badge_borderline', lang, { label: translatedLabel, score: (displayScore * 100).toFixed(0) })}`
-        : `✓ ${t('badge_clean', lang, { score: (displayScore * 100).toFixed(0) })}`,
+        ? `⚠️ ${capitalizeFirst(t('badge_borderline', lang, { label: translatedLabel, score: (displayScore * 100).toFixed(0) }))}`
+        : `✓ ${capitalizeFirst(t('badge_clean', lang, { score: (displayScore * 100).toFixed(0) }))}`,
       isFlagged ? 'flagged' : isBorderline ? 'borderline' : 'clean',
-      () => onDismissBadge('content')
+      () => onDismissBadge('content'),
+      isFlagged ? whyFor('content') : undefined // borderline/clean: nothing to explain yet
     );
     // Segments that needed translation but could not get it are skipped (root cause O), so the
     // reading may be incomplete. Appended to _textEl.
@@ -1114,6 +1435,7 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
       contentBadge._textEl.textContent += t('badge_pooled', lang);
     }
     children.push(contentBadge);
+    if (isFlagged) pushExplainer('content', textFlag, truncateForDisplay(textFlag.sequence));
   }
 
   if (children.length === 0) return;
@@ -1122,18 +1444,14 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
   // canvas-game-only flag (P137). Top frame only: an iframe's fallback badge would dismiss the
   // iframe's own hostname (e.g. a game CDN), not the site the user is on.
   if ((adFlag || isFlagged || canvasGameFlag) && window === window.top) {
-    const dismissButton = document.createElement('button');
-    dismissButton.type = 'button';
-    dismissButton.textContent = t('badge_dismiss', lang);
-    Object.assign(dismissButton.style, {
+    const dismissButton = makeButton(t('badge_dismiss', lang), {
       background: 'rgba(255,255,255,0.9)',
       color: '#374151',
       border: '1px solid #d1d5db',
       borderRadius: '6px',
-      padding: '3px 8px',
-      fontSize: '11px',
-      fontFamily: 'system-ui, sans-serif',
-      cursor: 'pointer'
+      padding: '4px 10px',
+      fontSize: '13px',
+      fontFamily: 'system-ui, sans-serif'
     });
     dismissButton.addEventListener('click', dismissCurrentOrigin);
     children.push(dismissButton);
@@ -1404,8 +1722,8 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
     const relayedCanvasGameSignals = new Map();
     let latestResults = [];
     let latestUntranslatableCount = 0;
-    // Guards recordExposure('flagged') so a page/route logs at most once; reset on SPA route
-    // change. (P96)
+    // Guards the 'flagged' check so a page/route considers counting at most once; reset on SPA
+    // route change (P96). Whether it actually counts is decided by the background (P152).
     let exposureLoggedForThisPage = false;
     // What classifySegments() was last called with — lets the debounced rescan skip unchanged
     // text. (P91)
@@ -1421,13 +1739,25 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
     // remembered here; reset on SPA route change. Visual only: unrelated to the per-origin dismiss,
     // and recordExposure() uses the raw flags.
     let dismissedBadgeKinds = new Set();
+    // E1 explainer: which badge's panel is open and which card it shows. Lives here because
+    // renderBadges() rebuilds the stack on every rescan; reset on SPA route change.
+    let explainerOpenKind = null;
+    let explainerCardOffset = 0;
+    // E2: card ids in the order chosen when the panel opened (orderEduCards), and when it opened
+    // (for the dismissed-fast counter).
+    let explainerCardOrder = null;
+    let explainerOpenedAt = 0;
+    // Card v2: is the shown card's "Xem thêm" open? Reset whenever the shown card changes.
+    let explainerMoreOpen = false;
     removeAdElements(initialAds.elements); // P49 — see removeAdElements()'s own comment
 
-    // Flagged visible time (P142, Initiative 2 PR-1): accrues only while the page/route is flagged
-    // (raw flags — closing a badge does not stop it) AND the tab is visible, and is added to
+    // Flagged visible time (P142, Initiative 2 PR-1): accrues only while the page/route's CONTENT is
+    // flagged (text or canvas game, not ads — R117; raw flags, closing a badge does not stop it)
+    // AND the tab is visible, and is added to
     // exposureLog[host][today].flaggedVisibleMs by flushes on visibilitychange->hidden, pagehide and
-    // every VISIBLE_TIME_FLUSH_INTERVAL_MS. Best effort: a hard tab close may not complete the
-    // pagehide write, so at most one interval is lost. A flush credits all its time to the flush's
+    // every VISIBLE_TIME_FLUSH_INTERVAL_MS. The pagehide flush survives tab close / reload because
+    // the background does the write (P153); if the page dies without pagehide (crash, kill), at most
+    // one interval is lost. A flush credits all its time to the flush's
     // day, even across midnight. Top frame only (runMain), like every exposure count.
     const VISIBLE_TIME_FLUSH_INTERVAL_MS = 15000; // placeholder
     let pageFlagged = false; // from the latest render()
@@ -1490,13 +1820,21 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
       const textFlag = decideTextFlag(latestResults);
       // decideAdFlag() is source-agnostic, so it is reused for canvas-game signals.
       const canvasGameFlag = decideAdFlag(latestCanvasGameSignals.concat(...relayedCanvasGameSignals.values()));
-      // Log at most once per page/route, from the RAW flags (closing a badge does not erase a
-      // finding). (P96)
-      if ((adFlag || textFlag || canvasGameFlag) && !exposureLoggedForThisPage) {
+      // Behavioural exposure = what the current route itself IS, not the ads on it: the text
+      // classifier's flag OR the rule-based canvas-game flag (attribute / identity+canvas paths,
+      // incl. games relayed from iframes, e.g. Facebook Instant Games). Gambling
+      // ads are left out (R117): they appear on many unrelated sites (pirate film/anime sites
+      // especially) and are removed before the user sees them, so they say little about the
+      // user's own behaviour; removed ads are still counted in adsRemoved (popup). The badge still
+      // uses adFlag.
+      const contentFlag = !!(textFlag || canvasGameFlag);
+      // Considered at most once per page/route, from the RAW flags (closing a badge does not erase
+      // a finding) (P96); the background counts it at most once per tab + host per 30 min (P152).
+      if (contentFlag && !exposureLoggedForThisPage) {
         exposureLoggedForThisPage = true;
-        recordExposure('flagged', 1, logShadowRiskScore); // P143
+        recordExposure('flagged', 1, logShadowRiskScore, true); // P143
       }
-      pageFlagged = !!(adFlag || textFlag || canvasGameFlag); // P142
+      pageFlagged = contentFlag; // P142
       updateFlaggedVisibleAccrual();
       renderBadges(
         aggregate(latestResults),
@@ -1508,9 +1846,115 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
         dismissedBadgeKinds,
         (kind) => {
           dismissedBadgeKinds.add(kind);
+          if (explainerOpenKind === kind) closeExplainer();
           render();
+        },
+        {
+          openKind: explainerOpenKind,
+          cardOffset: explainerCardOffset,
+          cardOrder: explainerCardOrder,
+          moreOpen: explainerMoreOpen,
+          onToggleMore: () => {
+            explainerMoreOpen = !explainerMoreOpen;
+            const cardId = shownExplainerCardId();
+            if (explainerMoreOpen) updateEduStorage((history, stats) => ({ history, stats: recordEduEvent(stats, 'expanded', cardId) }));
+            render();
+          },
+          canvasSignals: latestCanvasGameSignals.concat(...relayedCanvasGameSignals.values()),
+          onToggle: (kind) => {
+            if (explainerOpenKind === kind) closeExplainer();
+            else openExplainer(kind);
+            render();
+          },
+          onNextCard: () => {
+            explainerCardOffset++;
+            explainerMoreOpen = false;
+            if (explainerCardOrder && explainerCardOrder.length) {
+              const id = explainerCardOrder[explainerCardOffset % explainerCardOrder.length];
+              updateEduStorage((history, stats) => ({
+                history: recordEduCardShown(history, id, Date.now()),
+                stats: recordEduEvent(recordEduEvent(stats, 'next'), 'shown', id)
+              }));
+            }
+            render();
+          },
+          onClose: () => {
+            closeExplainer();
+            render();
+          }
         }
       );
+    }
+
+    // E2 card rotation + local counters (edu-cards.js; proposal section 4). Kept in memory so a panel
+    // opens on its rotated card at once (no flash of the library-order card), loaded once per page and
+    // refreshed from storage.onChanged when another tab writes. Every change is written through to
+    // chrome.storage.local; concurrent tabs can still race a write (a lost count or a repeated card,
+    // accepted — nothing here gates behaviour).
+    let eduHistory = {};
+    let eduStats = {};
+    const eduEnabled = typeof orderEduCards === 'function';
+    if (eduEnabled) {
+      try {
+        chrome.storage.local.get([EDU_HISTORY_STORAGE_KEY, EDU_STATS_STORAGE_KEY], (result) => {
+          eduHistory = (result && result[EDU_HISTORY_STORAGE_KEY]) || eduHistory;
+          eduStats = (result && result[EDU_STATS_STORAGE_KEY]) || eduStats;
+        });
+        if (chrome.storage.onChanged) {
+          chrome.storage.onChanged.addListener((changes, area) => {
+            if (area !== 'local') return;
+            if (changes[EDU_HISTORY_STORAGE_KEY]) eduHistory = changes[EDU_HISTORY_STORAGE_KEY].newValue || {};
+            if (changes[EDU_STATS_STORAGE_KEY]) eduStats = changes[EDU_STATS_STORAGE_KEY].newValue || {};
+          });
+        }
+      } catch (e) {
+        // extension context invalidated: panels still work, rotation just is not remembered
+      }
+    }
+    function updateEduStorage(mutate) {
+      if (!eduEnabled) return;
+      const next = mutate(eduHistory, eduStats);
+      eduHistory = next.history;
+      eduStats = next.stats;
+      try {
+        chrome.storage.local.set({ [EDU_HISTORY_STORAGE_KEY]: eduHistory, [EDU_STATS_STORAGE_KEY]: eduStats });
+      } catch (e) {
+        // as above
+      }
+    }
+
+    function openExplainer(kind) {
+      explainerOpenKind = kind;
+      explainerCardOffset = 0;
+      explainerMoreOpen = false;
+      explainerCardOrder = null;
+      explainerOpenedAt = Date.now();
+      if (!eduEnabled) return;
+      const category = eduCategoryFor(kind, kind === 'content' ? decideTextFlag(latestResults) : null);
+      explainerCardOrder = orderEduCards(category, eduHistory).map((card) => card.id);
+      const first = explainerCardOrder[0];
+      if (first) {
+        updateEduStorage((history, stats) => ({
+          history: recordEduCardShown(history, first, Date.now()),
+          stats: recordEduEvent(recordEduEvent(stats, 'opened'), 'shown', first)
+        }));
+      }
+    }
+
+    // The card currently shown in the open panel (rotation order, or library order as a fallback).
+    function shownExplainerCardId() {
+      if (explainerCardOrder && explainerCardOrder.length) return explainerCardOrder[explainerCardOffset % explainerCardOrder.length];
+      return null;
+    }
+
+    function closeExplainer() {
+      if (explainerOpenKind !== null && Date.now() - explainerOpenedAt < EDU_CLOSED_FAST_MS) {
+        const cardId = shownExplainerCardId();
+        updateEduStorage((history, stats) => ({ history, stats: recordEduEvent(stats, 'closedFast', cardId) }));
+      }
+      explainerOpenKind = null;
+      explainerCardOrder = null;
+      explainerMoreOpen = false;
     }
 
     chrome.storage.local.get(UI_LANGUAGE_STORAGE_KEY, (result) => {
@@ -1654,10 +2098,18 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
     });
 
     // SPA route changes (History API / popstate) do not re-run content scripts either (P87).
-    // Wrapping pushState/replaceState (the original is always called) plus popstate covers client-side
-    // routing. A route change is logically a NEW page (P90, root cause RR): stale text results and
+    // Detection (R118): the Navigation API's currententrychange (Chrome 102+) fires for the PAGE's
+    // pushState/replaceState, traversals and fragment changes, and its events reach content scripts'
+    // listeners. The P87 approach — wrapping history.pushState/replaceState here — never worked in
+    // the real extension: a content script runs in an ISOLATED world, so it wrapped only its own
+    // world's `history` and the page's calls bypassed it; only back/forward (popstate) was caught
+    // (live: Facebook routes never rescanned). The tests missed it because they inject content.js
+    // into the page's own world. Backstop: popstate, plus a 1 s location.href check for anything the
+    // Navigation API misses (handleSoftNavigation() returns at once when the URL is unchanged).
+    // A route change is logically a NEW page (P90, root cause RR): stale text results and
     // signals used to keep describing the first route, so a flagged badge could describe content no
     // longer on the page. Reset everything, then rescan ads and re-run the full classify.
+    const SOFT_NAVIGATION_POLL_MS = 1000;
     let lastKnownHref = location.href;
     function handleSoftNavigation() {
       if (location.href === lastKnownHref) return;
@@ -1675,6 +2127,10 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
       exposureLoggedForThisPage = false;
       // Badges closed on the old route come back on the new one.
       dismissedBadgeKinds = new Set();
+      explainerOpenKind = null; // E1: an explainer describes the old route's trigger
+      explainerCardOffset = 0;
+      explainerCardOrder = null;
+      explainerMoreOpen = false;
       // Fresh late-boot reclassify budget. (P91)
       textReclassifyAttemptsRemaining = TEXT_RECLASSIFY_MAX_ATTEMPTS;
       const fresh = extractAdSignals();
@@ -1686,15 +2142,11 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
       classifySegments(extractSegments());
       watchForLateAds();
     }
-    for (const method of ['pushState', 'replaceState']) {
-      const original = history[method];
-      history[method] = function (...args) {
-        const result = original.apply(this, args);
-        handleSoftNavigation();
-        return result;
-      };
+    if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+      window.navigation.addEventListener('currententrychange', handleSoftNavigation);
     }
     window.addEventListener('popstate', handleSoftNavigation);
+    setInterval(handleSoftNavigation, SOFT_NAVIGATION_POLL_MS);
 
     // Shared by the initial load, a new SPA route (P90) and the debounced late-boot retry (P91).
     // Several calls can be in flight, hence the stale-response guard.

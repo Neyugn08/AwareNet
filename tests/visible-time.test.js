@@ -1,5 +1,9 @@
 // Stubbed-chrome content.js test (like synthetic.test.js) for Initiative 2 PR-1/PR-2: flagged
-// visible time in exposureLog (P142) and the shadow-mode risk score log line (P143). Time is driven
+// visible time in exposureLog (P142), the shadow-mode risk score log line (P143), the 30-minute
+// local fallback's lack of visit dedupe and the background write path (P152/P153). The default
+// stub's sendMessage answers undefined, so writes take content.js's local fallback; case F stubs a
+// background that answers. The visit dedupe and the real worker: tests/exposure-background.test.js.
+// Time is driven
 // by Playwright's page.clock; document.visibilityState is emulated with a getter + a dispatched
 // visibilitychange. Run: node tests/visible-time.test.js
 const R = require('path').join(__dirname, '..');
@@ -8,7 +12,8 @@ const fs = require('fs'), path = require('path');
 let failures = 0;
 const chk = (n, c, x) => { if (!c) failures++; console.log(`${c ? 'PASS' : 'FAIL'}  ${n}${x !== undefined ? '  ' + x : ''}`); };
 const read = (f) => fs.readFileSync(path.join(R, 'extension', f), 'utf8');
-const STUB = `window.__store={uiLanguage:'en'};window.chrome={storage:{local:{get:(k,cb)=>cb(typeof k==='string'?{[k]:window.__store[k]}:{}),set:(o,cb)=>{Object.assign(window.__store,JSON.parse(JSON.stringify(o)));cb&&cb()}}},runtime:{sendMessage:(m,cb)=>cb&&cb(undefined),lastError:undefined,onMessage:{addListener:()=>{}}}};`;
+// __bg: 'ok' = a background that writes and answers {ok, originLog}; 'fail' = answers {ok:false}.
+const STUB = `window.__store={uiLanguage:'en'};window.chrome={storage:{local:{get:(k,cb)=>cb(typeof k==='string'?{[k]:window.__store[k]}:{}),set:(o,cb)=>{Object.assign(window.__store,JSON.parse(JSON.stringify(o)));cb&&cb()}}},runtime:{sendMessage:(m,cb)=>{(window.__msgs=window.__msgs||[]).push(m);if(window.__bg==='ok'&&m.type==='RECORD_EXPOSURE'){const{hostname,kind,count}=m.payload;setTimeout(()=>{const log=window.__store.exposureLog||{};const o=applyExposure(log,hostname,kind,count,Date.now());window.__store.exposureLog={...log,[hostname]:o};window.__bgWrites=(window.__bgWrites||0)+1;cb&&cb({ok:true,counted:true,originLog:o})},0);return}if(window.__bg==='fail'&&m.type==='RECORD_EXPOSURE'){setTimeout(()=>cb&&cb({ok:false,error:'x'}),0);return}cb&&cb(undefined)},lastError:undefined,onMessage:{addListener:()=>{}}}};`;
 const VIS = `window.__vis='visible';Object.defineProperty(Document.prototype,'visibilityState',{get(){return window.__vis},configurable:true});window.__setVis=(v)=>{window.__vis=v;document.dispatchEvent(new Event('visibilitychange'))};`;
 const GAME = '<!doctype html><html><head><title>Mega Slots</title></head><body style="margin:0"><canvas id="c" style="width:1200px;height:650px;display:block"></canvas></body></html>';
 const NEUTRAL = '<!doctype html><html><head><title>Garden notes</title></head><body><h1>Tomatoes</h1><p>Water them in the morning and keep the soil moist but not wet.</p></body></html>';
@@ -18,7 +23,7 @@ const about = (v, ms) => typeof v === 'number' && Math.abs(v - ms) <= 50;
 
 (async () => {
   const browser = await chromium.launch({ headless: true });
-  const open = async (html) => {
+  const open = async (html, pre = '') => {
     const c = await browser.newContext({ timezoneId: 'Asia/Ho_Chi_Minh', viewport: { width: 1280, height: 720 } });
     const p = await c.newPage();
     const shadow = [];
@@ -26,7 +31,7 @@ const about = (v, ms) => typeof v === 'number' && Math.abs(v - ms) <= 50;
     await p.clock.install({ time: new Date('2026-09-26T10:00:00+07:00') });
     await p.route('http://*.test/**', (r) => r.fulfill({ contentType: 'text/html', body: html }));
     await p.goto('http://site.test/');
-    for (const src of [VIS, STUB, read('i18n.js'), read('risk-score.js'), read('content.js')]) await p.addScriptTag({ content: src });
+    for (const src of [pre, VIS, STUB, read('i18n.js'), read('exposure-log.js'), read('risk-score.js'), read('content.js')]) if (src) await p.addScriptTag({ content: src });
     const day = () => p.evaluate((k) => ((window.__store.exposureLog || {})['site.test'] || {})[k] || null, TODAY);
     return { c, p, shadow, day };
   };
@@ -63,7 +68,8 @@ const about = (v, ms) => typeof v === 'number' && Math.abs(v - ms) <= 50;
   await c.close();
 
   // C: SPA route change — the old route's time is flushed, a non-flagged route accrues nothing,
-  // a flagged route starts a fresh stretch and a fresh 'flagged' count
+  // a flagged route starts a fresh stretch and is considered again for 'flagged' (the local
+  // fallback counts it; with the background, P152 dedupes it — exposure-background.test.js X6)
   ({ c, p, shadow, day } = await open(GAME));
   await p.clock.runFor(5000);
   await p.evaluate(() => { document.getElementById('c').remove(); document.title = 'Home'; history.pushState({}, '', '/other'); });
@@ -79,7 +85,7 @@ const about = (v, ms) => typeof v === 'number' && Math.abs(v - ms) <= 50;
   });
   await p.clock.runFor(16000);
   d = await day();
-  chk('C3 flagged new route: new stretch + second flagged count', d.flaggedVisibleMs > 5000 && d.flaggedVisibleMs <= 21000 && d.flagged === 2, JSON.stringify(d));
+  chk('C3 flagged new route: new stretch + flagged considered again (fallback: 2)', d.flaggedVisibleMs > 5000 && d.flaggedVisibleMs <= 21000 && d.flagged === 2, JSON.stringify(d));
   await c.close();
 
   // D: bfcache — time spent in the cache is not credited
@@ -91,6 +97,23 @@ const about = (v, ms) => typeof v === 'number' && Math.abs(v - ms) <= 50;
   await p.clock.runFor(15000);
   d = await day();
   chk('D1 bfcache: 60 s in the cache not credited (3 s before + <= 15 s after restore)', d.flaggedVisibleMs > 3000 && d.flaggedVisibleMs <= 18000, d.flaggedVisibleMs);
+  await c.close();
+
+  // F: P153 — when the background answers, content.js does not write storage itself
+  ({ c, p, shadow, day } = await open(GAME, `window.__bg='ok';`));
+  await p.clock.runFor(16000);
+  d = await day();
+  const f = await p.evaluate(() => ({ msgs: (window.__msgs || []).filter((m) => m.type === 'RECORD_EXPOSURE').map((m) => m.payload.kind), bg: window.__bgWrites }));
+  const dd = await p.evaluate(() => (window.__msgs || []).filter((m) => m.type === 'RECORD_EXPOSURE').map((m) => `${m.payload.kind}:${m.payload.dedupe}`));
+  chk('F1 writes go to the background as RECORD_EXPOSURE (flagged + flaggedVisibleMs)', f.msgs.includes('flagged') && f.msgs.includes('flaggedVisibleMs'), JSON.stringify(f.msgs));
+  chk('F1b only flagged asks the background to dedupe (P152)', dd.includes('flagged:true') && dd.includes('flaggedVisibleMs:false'), JSON.stringify(dd));
+  chk('F2 no double write: every log write is the background\'s (flagged 1, ~15 s)', d.flagged === 1 && about(d.flaggedVisibleMs, 15000) && f.bg === f.msgs.length, JSON.stringify(d) + ' bg=' + f.bg);
+  chk('F3 shadow risk score still logged from the background\'s originLog', shadow.length === 1 && shadow[0].includes('site.test'), shadow[0]);
+  await c.close();
+  ({ c, p, shadow, day } = await open(GAME, `window.__bg='fail';`));
+  await p.clock.runFor(16000);
+  d = await day();
+  chk('F4 background answers ok:false -> no local retry (nothing written)', d === null, JSON.stringify(d));
   await c.close();
 
   await browser.close();

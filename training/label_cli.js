@@ -13,6 +13,8 @@
 // translation, matching production; the original is shown alongside to judge translation quality.
 // Manual path only — an LLM-assisted path (training/label.py) is planned, not built.
 // Usage: node label_cli.js  (or `npm run label` from training/collector/)
+// Review mode for already-labeled files (e.g. the LLM-labeled test set): see reviewMain() below,
+//   node label_cli.js --review [file] [--llm-only]   (or `npm run review` from training/collector/)
 'use strict';
 
 const fs = require('fs');
@@ -197,7 +199,152 @@ async function main() {
   console.log(`[label] output: ${OUT_PATH}`);
 }
 
-main().catch((err) => {
+// ---------- Review mode (R137) ----------
+// Human review of rows that are already labeled (mostly by an LLM) in an existing jsonl file —
+// by default the frozen test set, whose unreviewed labels make the reported test scores less
+// trustworthy (data_checks.py warns about them). Shows one row at a time with its label, rule
+// code and source; you confirm or correct it, and the row is marked reviewed:true IN PLACE (file
+// order kept, so the frozen test set's membership does not change). Resumable: reviewed rows are
+// skipped. Model predictions are deliberately NOT shown: reviewing blind keeps the labels
+// independent of the model being evaluated.
+//   confirm  -> reviewed:true, reviewed_date; labeled_by unchanged (provenance: who labeled it)
+//   correct  -> label/sub_tags changed, labeled_by:'human', reviewed:true, and a note
+//               "human review <date>: was <old label>"
+//   flag     -> left reviewed:false, review_flag:'ambiguous' (a candidate for
+//               reference_ambiguous.jsonl — moving it out of the test set is a separate, deliberate
+//               decision), listed at the end
+// The file is rewritten after every answer (atomic rename), and the untouched original is copied
+// once per day to data/backup_review/ before the first change.
+// Usage: node label_cli.js --review [file]   (default data/test_set.jsonl; file relative to data/)
+//        add --llm-only to skip rows a human labeled but did not mark reviewed.
+function writeJsonlAtomic(filePath, rows) {
+  const tmp = `${filePath}.tmp`;
+  fs.writeFileSync(tmp, rows.map((row) => JSON.stringify(row)).join('\n') + '\n', 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
+function backupOnce(filePath, today) {
+  const dir = path.join(DATA_DIR, 'backup_review');
+  const dest = path.join(dir, `${path.basename(filePath, '.jsonl')}.${today}.jsonl`);
+  if (fs.existsSync(dest)) return dest;
+  fs.mkdirSync(dir, { recursive: true });
+  fs.copyFileSync(filePath, dest);
+  return dest;
+}
+
+// "G1. from https://... ; ..." -> rule code + first URL (what label_policy.txt and train.py read).
+function describeNotes(notes) {
+  const text = String(notes || '');
+  const rule = (text.match(/^([A-Z]\d+[a-z]?)\./) || [])[1] || '—';
+  const url = (text.match(/https?:\/\/[^\s,;)\]"']+/) || [])[0] || '—';
+  return { rule, url };
+}
+
+async function reviewMain(argv) {
+  const fileArg = argv.find((a) => !a.startsWith('--')) || 'test_set.jsonl';
+  const filePath = path.isAbsolute(fileArg) ? fileArg : path.join(DATA_DIR, fileArg);
+  const llmOnly = argv.includes('--llm-only');
+  if (!fs.existsSync(filePath)) {
+    console.log(`[review] ${filePath} not found.`);
+    return;
+  }
+  const rows = readJsonlLines(filePath);
+  const todo = rows
+    .map((row, index) => ({ row, index }))
+    .filter(({ row }) => row.reviewed !== true && (!llmOnly || row.labeled_by === 'llm'));
+  const reviewedCount = rows.filter((row) => row.reviewed === true).length;
+  console.log(
+    `[review] ${path.basename(filePath)}: ${rows.length} rows, ${reviewedCount} already reviewed, ${todo.length} to review` +
+      `${llmOnly ? ' (LLM-labeled only)' : ''}. Label by docs/label_policy.txt; model scores are not shown on purpose.`
+  );
+  if (todo.length === 0) return;
+
+  const today = new Date().toISOString().slice(0, 10);
+  const labelKeys = { 1: 'social_casino', 2: 'gambling_operator', 3: 'non_gambling' };
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  let backedUp = null;
+  const tally = { confirmed: 0, corrected: 0, flagged: 0, skipped: 0 };
+  const flagged = [];
+  const save = () => {
+    if (!backedUp) backedUp = backupOnce(filePath, today);
+    writeJsonlAtomic(filePath, rows);
+  };
+
+  for (let n = 0; n < todo.length; n++) {
+    const { row, index } = todo[n];
+    const { rule, url } = describeNotes(row.notes);
+    console.log(`\n${'='.repeat(WRAP_WIDTH)}`);
+    console.log(`[${n + 1}/${todo.length}]  row ${index + 1}  labeled_by: ${row.labeled_by || '—'}  rule: ${rule}`);
+    console.log(`source: ${url}`);
+    console.log('-'.repeat(WRAP_WIDTH));
+    wrapText(String(row.text || ''), WRAP_WIDTH).forEach((line) => console.log(line));
+    console.log('-'.repeat(WRAP_WIDTH));
+    const subs = (row.sub_tags || []).length ? ` [${row.sub_tags.join(', ')}]` : '';
+    console.log(`current label: ${row.label}${subs}`);
+
+    const answer = await prompt(
+      rl,
+      '[enter/y] correct as is  [1] social_casino  [2] gambling_operator  [3] non_gambling  [f] flag ambiguous  [s] skip  [n] show notes  [q] quit\n> '
+    );
+    if (answer === 'q') break;
+    if (answer === 'n') {
+      console.log(`notes: ${row.notes || '—'}`);
+      n--; // show the same row again
+      continue;
+    }
+    if (answer === '' || answer === 'y') {
+      row.reviewed = true;
+      row.reviewed_date = today;
+      tally.confirmed++;
+      save();
+      continue;
+    }
+    if (answer === 'f') {
+      row.review_flag = 'ambiguous';
+      flagged.push(index + 1);
+      tally.flagged++;
+      save();
+      continue;
+    }
+    const newLabel = labelKeys[answer];
+    if (!newLabel) {
+      if (answer !== 's') console.log('(not recognized — skipped)');
+      tally.skipped++;
+      continue;
+    }
+    if (newLabel === row.label) {
+      row.reviewed = true;
+      row.reviewed_date = today;
+      tally.confirmed++;
+      save();
+      continue;
+    }
+    const subAnswer = await prompt(rl, `sub_tag? [enter] keep ${JSON.stringify(row.sub_tags || [])}  [x] none  [g] gambling_news  [a] anti_gambling\n> `);
+    if (subAnswer === 'x') row.sub_tags = [];
+    else if (SUB_TAGS[subAnswer]) row.sub_tags = [SUB_TAGS[subAnswer]];
+    const oldLabel = row.label;
+    row.label = newLabel;
+    row.labeled_by = 'human';
+    row.reviewed = true;
+    row.reviewed_date = today;
+    row.notes = `${row.notes ? `${row.notes}; ` : ''}human review ${today}: was ${oldLabel}`;
+    tally.corrected++;
+    save();
+  }
+
+  rl.close();
+  const nowReviewed = rows.filter((row) => row.reviewed === true).length;
+  console.log(
+    `\n[review] session: ${tally.confirmed} confirmed, ${tally.corrected} corrected, ${tally.flagged} flagged, ${tally.skipped} skipped.` +
+      ` ${nowReviewed}/${rows.length} rows reviewed in total.`
+  );
+  if (flagged.length) console.log(`[review] flagged ambiguous (rows): ${flagged.join(', ')} — decide separately whether they leave the test set.`);
+  if (backedUp) console.log(`[review] original backed up to ${backedUp}`);
+  if (tally.corrected) console.log('[review] labels changed: re-run training/threshold_eval/evaluate.js so reported test scores use the corrected labels.');
+}
+
+const cliArgs = process.argv.slice(2);
+(cliArgs.includes('--review') ? reviewMain(cliArgs.filter((a) => a !== '--review')) : main()).catch((err) => {
   console.error('[label] fatal error:', err);
   process.exit(1);
 });
