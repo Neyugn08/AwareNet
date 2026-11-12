@@ -45,6 +45,15 @@ const chk = (n, c, x) => { if (!c) failures++; console.log(`${c ? 'PASS' : 'FAIL
       kwFlag: decideTextFlag([kw]),
       kwPair: decideTextFlag([kw, res('Poker night returns next Friday again', 0.3, 0.2, 0.5)]),
       cleanBadge: badge([clean]),
+      // R144: only a downloadable model gets the toolbar instruction; other failures a plain note.
+      notes: (() => {
+        renderBadges(aggregate([clean]), null, null, null, 2, 'en', new Set(), () => {}, undefined, 3);
+        return document.getElementById('__risk_ext_badge_container').textContent;
+      })(),
+      uncheckedOnly: (() => {
+        renderBadges(aggregate([clean]), null, null, null, 0, 'vi', new Set(), () => {}, undefined, 1);
+        return document.getElementById('__risk_ext_badge_container').textContent;
+      })(),
       borderlineBadge: badge([borderline]),
       flaggedBadge: badge([split])
     };
@@ -56,7 +65,12 @@ const chk = (n, c, x) => { if (!c) failures++; console.log(`${c ? 'PASS' : 'FAIL
   chk('missing neutral (winner-only shape) sums gambling labels instead of reading neutral as 0', Math.abs(r.winnerOnlyG.score - 0.6) < 1e-9, JSON.stringify(r.winnerOnlyG));
   chk('keyword path: one segment at 0.50 + "poker" qualifies but does not flag alone', r.kwFlag === null);
   chk('keyword path: two such segments flag the page', !!r.kwPair, JSON.stringify(r.kwPair));
-  chk('clean page -> "no risk detected" badge (P140 makes it reachable)', !!r.cleanBadge && /no risk detected/i.test(r.cleanBadge) && r.cleanBadge.includes('10%'), r.cleanBadge);
+  chk('clean page -> "no gambling content detected" badge (P140 makes it reachable; wording R146)', !!r.cleanBadge && /no gambling content detected/i.test(r.cleanBadge) && r.cleanBadge.includes('10%'), r.cleanBadge);
+  chk('clean badge has no "top:" (R142)', !!r.cleanBadge && !r.cleanBadge.includes('top:'), r.cleanBadge);
+  chk('R144 2 needing a download -> toolbar instruction; 3 others -> "could not be checked"',
+    r.notes.includes('2 segments need on-device translation') && r.notes.includes('toolbar icon') && r.notes.includes('3 segments could not be checked'), r.notes);
+  chk('R144 only failed/unsupported segments -> plain VI note, no toolbar instruction',
+    r.uncheckedOnly.includes('1 đoạn văn bản chưa kiểm tra được') && !r.uncheckedOnly.includes('thanh công cụ') && !r.uncheckedOnly.includes('mức cao nhất'), r.uncheckedOnly);
   chk('gambling 0.50 vs neutral 0.50, no keyword -> "borderline" badge', !!r.borderlineBadge && /borderline/i.test(r.borderlineBadge), r.borderlineBadge);
   chk('flagged badge shows the combined score (90%)', !!r.flaggedBadge && r.flaggedBadge.includes('90%') && /gambling operator/i.test(r.flaggedBadge), r.flaggedBadge);
 

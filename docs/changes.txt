@@ -248,6 +248,62 @@ R138 (10-08) Docs condensed (shared docs ~2,830 -> ~2,100 lines): edu proposal r
     badges/explainer section restructured; README, testing.md, new_feature_plan status updated.
     Stale names fixed in code comments and test labels ("Why?" -> CTA strip, "Chiêu" -> "Thủ đoạn",
     "Another tip" -> "Xem thẻ khác", "proposal 6b" / "improvements 1.10" refs). run-all: 12/12 pass.
+R139 (10-10) Docs only: label_policy.txt D15 — BOILERPLATE KEYWORD CHECK (section 1) now governs N2 and N3:
+    operator indicator -> operator; social-casino wording -> social_casino; gambling keyword ->
+    operator; else non. Relabel of existing N2/N3 rows pending (rough scan: ~3 rows with social
+    wording, ~26 non_gambling N2/N3 rows with a keyword to re-check, 4 of them in the test set).
+R140 (10-31) Vietnamese in the English card UI (user report: "Source: UK CMA, 2018; ví dụ tính
+    toán"): a card `source` was one string for both languages. It may now be {en, vi}; content.js
+    shows source[cardLang]. Bilingual sources: decree_147_social, ads_economics, bonus_wagering,
+    rikvip, house_edge. English text of social_casino (game names) and loss_chasing (Quang Ninh)
+    written without diacritics. Test L1c (edu-explainer): no Vietnamese letters in any English
+    card field or source; it also caught the two text cases. run-all: all suites pass.
+R141 (11-01) Renamed the extension "Digital Risk Awareness" -> "AwareNet" (user): manifest name and
+    action title, popup header and <title>, welcome <title>, i18n toolbar titles and welcome text
+    (VI + EN), README and architecture.txt headings. run-all: all suites pass.
+R142 (11-04) Shorter clean/borderline badges (user): VI "không phát hiện rủi ro ({score}%)" and
+    "chưa đủ chắc chắn ({score}%, {label}, độ tin cậy thấp)" (no "mức cao nhất là"); EN drops "top:".
+R143 Explainer: the trigger quote is collapsed behind a "See what triggered the warning ›" / "Xem nội
+    dung kích hoạt cảnh báo ›" toggle (ad/canvas variants), reset on each opening (user: the card is
+    the lesson, the trigger is evidence on demand). Tests C2a, T1b; C2, A1, T2 open it first.
+R144 Translation-needed badge sent users to the popup when it had nothing to offer (user report:
+    "3 đoạn văn bản chưa thể kiểm tra… nhấp vào biểu tượng" with an empty popup, both UI
+    languages). Root cause: every translation failure (unsupported language, degenerate output,
+    runtime error) was counted as untranslatable, but only "model not downloaded" records anything
+    for the popup; and looksNonEnglish() flagged ANY non-ASCII character, so English with "£/€10" or
+    emoji went through vi->en translation and could fail. Fix: offscreen returns untranslatableCount
+    (download needed, keeps the toolbar instruction) and uncheckedCount (plain "N could not be
+    checked" / "N đoạn văn bản chưa kiểm tra được"); looksNonEnglish() tests for non-ASCII letters or
+    combining marks only. New tests/offscreen-language.test.js (fails on the old test: "£" counted);
+    text-decision R144 checks. Reasoned from code, not reproduced live on the reported pages.
+    run-all: 13/13 suites pass.
+R145 Trigger toggle restyled as a pill button (light blue, border, 🔍 icon, ▾/▴ arrow, hover shade): as plain
+    grey text with "›" it read as a caption, not a control (user). Tests C2a/T1b match by "includes".
+R146 (11-04) Clean badge "no risk detected" -> "no gambling content detected" / "không phát hiện nội
+    dung cờ bạc" (user, from an outside review of the field-trip plan): AwareNet only looks for
+    gambling, so "no risk" could teach users that an unflagged site is safe. README, testing.md,
+    text-decision test updated.
+R147 (11-05) Two live bugs (user, field-trip prep). (1) Ad false positives: the loose brand regex ran
+    over whole src/link URLs incl. base64 data: URIs and random IDs (blogger "AVvXsEgN0lL…"), so a
+    fragment like "xyQd12" counted as a brand and a generic second signal (doubleclick link,
+    "Banner" in a file name) completed the match; hidden 1x1 Floodlight iframes and 18x18 icons were
+    candidates too. Fix: brand on URLs = whole readable tokens only (<= 13 chars, no lower->upper
+    case change; urlHasBrandToken), the loose regex only on alt/title/id/class; data: URIs dropped;
+    display:none / <= 32 px creatives skipped (isTrackingPixelOrIcon, attributes + decoded size, never
+    layout). (2) Own badge text extracted as page content on sparse pages (leaf-text tier; "… ✓ No
+    gambling content detected (40%)"), which also retriggered reclassification: #__risk_ext_badge_container
+    excluded from text extraction (all tiers) and ad scans. New tests/page-scan.test.js (5 FP shapes +
+    5 real-ad controls + own-UI; the FP and own-UI checks fail on the old content.js). Reconstructed
+    from truncated log lines, not re-checked on the reported sites. run-all: 14/14 suites pass.
+R148 (11-05) Correction to R147's URL brand test (user question). R147 rejected any URL token with a
+    lowercase->uppercase switch; simulated on random 60-char base64url IDs it barely helped (false
+    "brand" 0.77% old whole-URL regex -> 0.69%) and it missed camel-case brands (SunWin, HitClub,
+    BayVip). R147's reported cases were fixed by the data: and pixel/icon rules, not by this. Now: a
+    URL segment (between / ? & = ; #) with 2+ such switches is an opaque ID and skipped whole; no
+    per-token case rule. Simulated false brand on random IDs: 0.000% at 60 chars, 0.003% at 40,
+    ~0.12% at 22, ~0.7% at 12 (a brand alone never qualifies). page-scan tests: two R147 cases used
+    an invented short token ("xyQd12"), replaced by long random IDs hiding "-abcd12-"; + SunWin /
+    HitClub88 URL cases. The new FP and TP checks fail on an R147 copy. run-all: 14/14 pass.
 
 NOT IMPLEMENTED (see improvements.txt sections 2-3 and new_feature_plan.txt)
 P9, P11, P14b/c, P20-P23 speed, P26, P99, P139, P151; risk-scoring tiers 1-3 (PR-3..PR-5) = education

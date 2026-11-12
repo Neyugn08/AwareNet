@@ -1,4 +1,4 @@
-# Digital Risk Awareness
+# AwareNet
 
 A Manifest V3 Chrome extension that detects gambling-related content, gambling ads and
 canvas-rendered social casino games on web pages. Everything runs on-device; nothing leaves the
@@ -61,7 +61,7 @@ cd test-pages && python3 -m http.server 8000
 ```
 - `http://localhost:8000/test-gambling-ad.html` — expect a flag
 - `http://localhost:8000/test-social-casino.html` — expect a flag
-- `http://localhost:8000/test-safe-control.html` — expect "no risk detected"
+- `http://localhost:8000/test-safe-control.html` — expect "no gambling content detected"
 
 ## Tests
 

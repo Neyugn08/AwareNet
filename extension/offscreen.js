@@ -148,6 +148,15 @@ async function clearTranslationGestureNeeded({ languageDetector, sourceLanguage 
   }
 }
 
+// The only failure the popup can fix (its Enable button downloads the model). Every other failure
+// (language unsupported, degenerate output, runtime error) leaves nothing in the popup, so the badge
+// must not send the user there (R144).
+function needsDownloadError(message) {
+  const err = new Error(message);
+  err.needsDownload = true;
+  return err;
+}
+
 let languageDetectorPromise = null;
 async function getLanguageDetector() {
   if (!languageDetectorPromise) {
@@ -160,7 +169,7 @@ async function getLanguageDetector() {
         // Not cached (unlike 'unavailable'): retryable once the popup's gesture starts the download; this
         // document is never torn down on a schedule.
         languageDetectorPromise = null;
-        throw new Error(
+        throw needsDownloadError(
           'LanguageDetector model is not downloaded yet — click the extension toolbar icon to enable on-device translation'
         );
       }
@@ -201,7 +210,7 @@ async function getChromeTranslator(sourceLanguage) {
           // popup and keep the entry retryable.
           await markTranslationGestureNeeded({ sourceLanguage });
           chromeTranslators.delete(sourceLanguage);
-          throw new Error(
+          throw needsDownloadError(
             `Translator for ${sourceLanguage}->en is not downloaded yet — click the extension toolbar icon to enable on-device translation`
           );
         }
@@ -255,13 +264,14 @@ async function translateWithBuiltInApi(text) {
   return { text: translated, path: 'builtin' };
 }
 
-// Typographic punctuation common in English copy (smart quotes, dashes, ellipsis, TM/R/C, nbsp,
-// bullets) says nothing about language. Treating it as non-English sent English ad copy through
-// the vi->en translator (P40, root cause P). Stripped before the non-ASCII test.
-const NON_LANGUAGE_PUNCTUATION = /[‘’“”–—…™®© •·]/g;
+// Only a non-ASCII LETTER (or combining mark: NFD Vietnamese) says the text may not be English.
+// Symbols and punctuation (smart quotes, dashes, £ € ¥, ™, bullets, emoji) say nothing about
+// language; treating them as non-English sent English copy through the vi->en translator (P40,
+// root cause P; widened from a punctuation list to letters in R144: "£10" and emoji did it too).
+const NON_ASCII_LETTER = /(?![A-Za-z])[\p{L}\p{M}]/u;
 
 function looksNonEnglish(text) {
-  return /[^\x00-\x7F]/.test(text.replace(NON_LANGUAGE_PUNCTUATION, ''));
+  return NON_ASCII_LETTER.test(text);
 }
 
 // ---------- orchestrator ----------
@@ -286,7 +296,7 @@ async function translateIfNeeded(text) {
       '[offscreen] built-in translation unavailable (model not downloaded yet, or a runtime error) — skipping this segment:',
       err
     );
-    return { text: null, path: 'unavailable' };
+    return { text: null, path: err && err.needsDownload ? 'needs-download' : 'unavailable' };
   }
 }
 
@@ -299,27 +309,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     try {
       const segments = (message.payload && message.payload.segments) || [];
       if (segments.length === 0) {
-        sendResponse({ ok: true, results: [], untranslatableCount: 0 });
+        sendResponse({ ok: true, results: [], untranslatableCount: 0, uncheckedCount: 0 });
         return;
       }
 
       console.log(`[offscreen] classifying ${segments.length} segment(s)…`);
 
       const translated = [];
+      // untranslatableCount: fixable from the popup (model not downloaded). uncheckedCount: anything
+      // else (R144). Both are skipped, never classified untranslated.
       let untranslatableCount = 0;
+      let uncheckedCount = 0;
       for (const raw of segments) {
         const original = (raw || '').slice(0, 500);
         if (!original.trim()) continue;
         const { text, path } = await translateIfNeeded(original);
         if (text === null) {
-          untranslatableCount++;
+          if (path === 'needs-download') untranslatableCount++;
+          else uncheckedCount++;
           continue;
         }
         translated.push({ text, path });
       }
-      if (untranslatableCount > 0) {
+      if (untranslatableCount + uncheckedCount > 0) {
         console.log(
-          `[offscreen] ${untranslatableCount} segment(s) needed translation but the built-in API couldn't provide it — skipped, not classified`
+          `[offscreen] skipped, not classified: ${untranslatableCount} segment(s) waiting for a translation model download, ${uncheckedCount} that could not be translated (unsupported language or failed translation)`
         );
       }
 
@@ -340,7 +354,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return r;
       });
       console.log('[offscreen] segment results:', results);
-      sendResponse({ ok: true, results, untranslatableCount });
+      sendResponse({ ok: true, results, untranslatableCount, uncheckedCount });
     } catch (err) {
       console.error('[offscreen] classification error:', err);
       sendResponse({ ok: false, error: String(err) });

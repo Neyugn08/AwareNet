@@ -1,5 +1,5 @@
-ARCHITECTURE — Digital Risk Awareness (AwareNet)
-================================================
+ARCHITECTURE — AwareNet
+=======================
 
 Chrome MV3 extension that detects gambling / social-casino content and gambling ads, badges
 the page, removes gambling ads, and reverts click-hijack redirects. Everything runs on-device.
@@ -103,6 +103,7 @@ the label strings (content.js <-> the model's config.json id2label). Since P150 
 3. TEXT PIPELINE (content.js -> offscreen.js -> worker)
 -------------------------------------------------------
 extractSegments() (max 20 segments, each cut to 500 chars in offscreen.js):
+  (AwareNet's own badge container is excluded from every tier, R147.)
   1. h1/h2/h3/p outside UI chrome (nav/header/footer/button/aside): a heading is chunked with ALL
      following paragraphs until the next heading, up to MAX_CHUNK_WORDS (300). document.title is
      folded into the first unit. Units under MIN_SEGMENT_WORDS (4) are dropped.
@@ -110,13 +111,15 @@ extractSegments() (max 20 segments, each cut to 500 chars in offscreen.js):
   3. Sparse pages only (<= 1 part so far): leaf-text tier (bare div/span UI text, merged into
      chunks; skips script/style/etc. and code-like text; scans <= 4000 elements).
   4. Nothing found: sentence-split of body text.
-offscreen.js translateIfNeeded(): pure-ASCII text skips translation. Otherwise LanguageDetector
-+ Translator (built-in API only). If the detector says en/und but text has non-Latin/diacritic
-characters, the source is forced to Vietnamese. Typographic punctuation (smart quotes, dashes,
-TM, bullets) is stripped before the non-ASCII test. Degenerate translations (empty, <0.3x or >3x
-length) are rejected. If translation is needed but impossible (API missing, model not
-downloaded) the segment is SKIPPED (never classified untranslated) and counted in
-untranslatableCount, shown in the badge and the toolbar "!".
+offscreen.js translateIfNeeded(): text with no non-ASCII LETTER or combining mark skips
+translation (symbols such as £ €, emoji and typographic punctuation do not count, R144). Otherwise
+LanguageDetector + Translator (built-in API only). If the detector says en/und but text has
+non-Latin/diacritic characters, the source is forced to Vietnamese. Degenerate translations
+(empty, <0.3x or >3x length) are rejected. If translation is needed but impossible the segment is
+SKIPPED (never classified untranslated) and counted as either untranslatableCount (a model the
+popup can download: badge says "click the toolbar icon", toolbar "!") or uncheckedCount (API
+missing, language unsupported, degenerate or failed translation: badge says only "N could not be
+checked", R144).
 Pooling: post-translation segments < 8 words are concatenated up to 40 words; a pool still
 under 4 words is dropped. Pooled results carry pooled:true (badge caveat).
 Classifier (R84; live model run24_final since R112): fine-tuned distilbert-base-uncased (ONNX/int8,
@@ -157,7 +160,9 @@ HOSTNAME), path (AD_PATH_PATTERN: /ads/, banner, popup, promo), generic ad-netwo
 IAB banner dimensions (width/height attributes; parseInt), suspicious image CDN
 (lh1-6.googleusercontent.com). An element qualifies if:
   (brand && path) || (dimension && (brand||path)) || (generic && (brand||path)) || (cdn && brand)
-Generic signals never flag alone. Cluster inference: the nearest ancestor (<= 3 levels up, holding
+Generic signals never flag alone. Since R147/R148 the brand test on URLs uses whole tokens of
+<= 13 chars, skipping opaque segments with 2+ lowercase->uppercase switches (data: URIs never match), and hidden or <= 32 px elements (tracking pixels,
+icons) are not candidates. Cluster inference: the nearest ancestor (<= 3 levels up, holding
 <= 15 candidates) containing another candidate is an "ad block"; all its candidates qualify.
 Bare click-trap anchors (empty <a target=_blank> with a brand hostname + ad path or
 rel=sponsored) are detected separately.
@@ -221,9 +226,10 @@ the i18n labels stay lowercase because badge_borderline uses them mid-sentence).
 makeButton(), which resets page <button> CSS (R122).
 Explainer (E1/E2, docs/edu_intervention_proposal.txt section 3): FLAGGED badges (ad, canvas game,
 flagged text; not borderline/clean; top frame only) end in a CTA footer strip with a question
-(badge_why / badge_why_ad). It opens a panel under the badge: the trigger quoted (segment text /
-removed ad's alt-title-src / canvas identity + "một khung game lớn"; textContent only, ~3 lines with
-its own scroll bar), then ONE edu-cards.js card for the category (ad / social / operator): series
+(badge_why / badge_why_ad). It opens a panel under the badge: a collapsed "🔍 Xem nội dung kích
+hoạt cảnh báo ▾" pill button (R143/R145; reset on every opening) that reveals the trigger quote (segment
+text / removed ad's alt-title-src / canvas identity + "một khung game lớn"; textContent only, ~3
+lines with its own scroll bar), then ONE edu-cards.js card for the category (ad / social / operator): series
 tag + number (eduSeriesNumber), icon + title, visible text, efficacy line with an arrow, "Xem thêm"
 toggle -> detail + source; buttons "Xem thẻ khác" and "Đóng". Card order per opening =
 orderEduCards() (unseen first, then least recently shown, never the last-shown card first) from an

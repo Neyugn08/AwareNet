@@ -25,6 +25,12 @@ const badCards = EDU_CARDS.filter((c) =>
     !c.efficacy || !c.efficacy[l] || sentences(c.efficacy[l]) > 2 || !c.more || !c.more[l] || sentences(c.more[l]) > 3) ||
   words(c.text.en) > 40);
 chk('L1 every card: icon, source + ref, VI+EN title, visible <= 2 sentences (EN <= 40 words), efficacy line, Xem thêm <= 3 sentences', badCards.length === 0, badCards.map((c) => c.id).join(' '));
+// R140: a source with words to translate is {en, vi}; nothing Vietnamese may show in the English UI.
+const viLetters = /[ạảãầấậẩẫăằắặẳẵđềếệểễồốộổỗơờớợởỡưừứựửữịỉĩọỏụủũỳỵỷỹ]/i;
+const sourceOf = (c, l) => (typeof c.source === 'string' ? c.source : c.source && c.source[l]);
+const viInEn = EDU_CARDS.filter((c) => !sourceOf(c, 'vi') || !sourceOf(c, 'en') ||
+  viLetters.test([c.title.en, c.text.en, c.efficacy.en, c.more.en, sourceOf(c, 'en')].join(' ')));
+chk('L1c English card text and source contain no Vietnamese; every source exists in VI and EN', viInEn.length === 0, viInEn.map((c) => c.id).join(' '));
 const slotVi = EDU_CARDS.filter((c) => /\bslot\b/i.test(`${c.title.vi} ${c.text.vi} ${c.efficacy.vi} ${c.more.vi}`));
 chk('L1b no "slot" in Vietnamese card text (user, R131)', slotVi.length === 0, slotVi.map((c) => c.id).join(' '));
 chk('L2 every category has >= 2 cards (so "Xem thẻ khác" has somewhere to go)', EDU_CATEGORIES.every((k) => eduCardsFor(k).length >= 2),
@@ -109,6 +115,11 @@ const PLAIN = '<!doctype html><html><head><meta charset="utf-8"><title>t</title>
   let { c, p, errors } = await open(GAME);
   chk('C1 canvas badge has the CTA "Trang này có thể đang thao túng bạn thế nào?", panel closed by default', (await clickWhy(p, 'Trang này có thể đang thao túng bạn thế nào?')) && true);
   let s = await panel(p);
+  const trigToggle = await p.evaluate(() => document.querySelector('#__risk_ext_explainer .__risk_ext_explainer_trigger_toggle')?.textContent || null);
+  chk('C2a trigger collapsed by default: "Xem dấu hiệu…" toggle, no quote yet (R143)',
+    !!s && s.trigger === null && (trigToggle || '').includes('Xem dấu hiệu cho thấy đây là game kiểu casino') && (trigToggle || '').endsWith('▾'), trigToggle);
+  await clickIn(p, '__risk_ext_explainer_trigger_toggle');
+  s = await panel(p);
   chk('C2 panel quotes the canvas trigger (title + canvas), no label explanation repeating the badge (R133)',
     !!s && s.trigger.includes('"Mega Slots"') && s.trigger.includes('khung game lớn') && !s.text.includes('Trang này có vẻ là'), s && s.trigger);
   const cap = await p.evaluate(() => {
@@ -181,6 +192,7 @@ const PLAIN = '<!doctype html><html><head><meta charset="utf-8"><title>t</title>
   // The CTA footer strip is taller (padding + 2-line wrap on narrow badges); plain buttons stay small.
   const badBtns = btns.filter((b) => b.upper || b.h > (b.why ? 60 : 32) || (b.m !== '0px' && !b.why));
   chk('Y2 every badge/panel button ignores hostile page CSS (no uppercase, no 50px min-height, no margins)', btns.length >= 5 && badBtns.length === 0, JSON.stringify(badBtns.length ? badBtns : btns.map((b) => b.t)));
+  await clickIn(p, '__risk_ext_explainer_trigger_toggle');
   s = await panel(p);
   chk('A1 ad panel quotes the removed ad\'s alt text', !!s && s.trigger === 'uk88 nạp đầu tặng 100%', s && s.trigger);
   chk('A2 ad panel: ads_economics first, no explanation line repeating the badge (R133)', s && s.card === 'ads_economics' && !s.text.includes('chưa chắc đã là trang cờ bạc'), s && s.card);
@@ -193,7 +205,13 @@ const PLAIN = '<!doctype html><html><head><meta charset="utf-8"><title>t</title>
   ({ c, p, errors } = await open(PLAIN, 'en'));
   const r = await p.evaluate(() => {
     const flag = { label: 'gambling_operator', score: 0.9, sequence: '<img src=x onerror="window.__xss=1"> Bet now   on football,\n deposit bonus 200%', source: 'text' };
-    const state = { openKind: 'content', cardOffset: 1 };
+    const closedState = { openKind: 'content', cardOffset: 1 };
+    renderBadges({ gambling_operator: { score: 0.9, neutralScore: 0.05 } }, null, flag, null, 0, 'en', new Set(), () => {}, { ...closedState, onToggle() {}, onNextCard() {}, onClose() {} });
+    const closedTrigger = {
+      quote: !!document.querySelector('#__risk_ext_explainer .__risk_ext_explainer_trigger'),
+      toggle: document.querySelector('#__risk_ext_explainer .__risk_ext_explainer_trigger_toggle')?.textContent || ''
+    };
+    const state = { openKind: 'content', cardOffset: 1, triggerOpen: true };
     const explainer = { ...state, onToggle() {}, onNextCard() {}, onClose() {} };
     renderBadges({ gambling_operator: { score: 0.9, neutralScore: 0.05 } }, null, flag, null, 0, 'en', new Set(), () => {}, explainer);
     const e = document.getElementById('__risk_ext_explainer');
@@ -206,12 +224,15 @@ const PLAIN = '<!doctype html><html><head><meta charset="utf-8"><title>t</title>
       trigger: e.querySelector('.__risk_ext_explainer_trigger').textContent,
       card: e.querySelector('.__risk_ext_explainer_card').dataset.cardId,
       text: e.textContent,
+      closedTrigger,
       noPanelNow: !document.getElementById('__risk_ext_explainer')
     };
   });
   await p.waitForTimeout(200);
   const xssLater = await p.evaluate(() => window.__xss === 1);
   chk('T1 flagged text badge has the explainer CTA (English UI)', r.why);
+  chk('T1b trigger collapsed unless triggerOpen: "See what triggered the warning" toggle, no quote (R143)',
+    !r.closedTrigger.quote && r.closedTrigger.toggle.includes('See what triggered the warning'), JSON.stringify(r.closedTrigger));
   chk('T2 page text is quoted as TEXT (whitespace collapsed), never parsed: no <img>, no script ran',
     r.trigger.startsWith('<img src=x onerror=') && r.trigger.includes('Bet now on football, deposit bonus 200%') && r.imgs === 0 && !r.xss && !xssLater, r.trigger);
   chk('T3 cardOffset 1 -> second operator card (losses_disguised_as_wins); no label explanation', !r.text.includes('real-money gambling site') && r.card === 'losses_disguised_as_wins', r.card);

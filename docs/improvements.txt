@@ -125,6 +125,12 @@ Standing caveats (apply to everything below):
   corroboration is required. The brand regex is intentionally loose (2-10 letters + vip/win/bet/
   digits) and the requirement of a second signal tightens it. Hostname variant has no trailing \b
   because real ads glue the brand to more letters ("uk88chinhhang.com").
+- R147/R148: the brand test runs on human-written text (alt/title/id/class) with the loose \b regex,
+  and on URLs as whole tokens <= 13 chars, skipping any URL segment with 2+ lowercase->uppercase
+  switches (an opaque machine ID; camel-case brands like SunWin have one); data: URIs and
+  hidden / <= 32 px creatives (tracking pixels, icons) are never ad candidates. Open gap: path +
+  dimension or path + generic still qualifies with NO gambling-specific signal (a site's own
+  "banner.jpg" at 728x90 would be removed).
 - Cluster inference (P48, V: "one gambling ad implies its neighbours"): depth 6 -> 3 (P53) and
   candidate cap 15 (P52) after it swept two unrelated movie posters (Y). Still the largest
   false-positive blast radius, and removal is irreversible.
@@ -561,7 +567,8 @@ fine-tuned classifier (P134) — this exact pair is now train.py's automated acc
   yet; they never leave the device.
 - Popup "does not open" report (YY): the Worker is the current mitigation, not a confirmed fix.
 - The in-page "N segments need translation" note still counts segments of any language, including
-  ones whose panel prompt the user hid.
+  ones whose panel prompt the user hid. Since R144 it counts only segments whose model the popup can
+  download; other failures show "N could not be checked" (not watched live).
 - i18n first-run flow (welcome.html click-through) and the async uiLanguage/first-render race were
   never watched live (reasoned to self-correct by a second render).
 - README/docs claims about live behavior were reasoned from code unless changes.txt says CONFIRMED.

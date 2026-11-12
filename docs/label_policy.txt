@@ -2,7 +2,7 @@ LABEL POLICY — how training rows are labeled
 =============================================
 
 The labeling rules for training/data/*.jsonl, decided by the user (D1-D11 2026-09-27, D12-D14
-2026-09-29; section 3). Every row in training/data follows them and its notes start with the rule
+2026-09-29, D15 2026-10-10; section 3). Every row in training/data follows them and its notes start with the rule
 code it was labeled by (re-audited R107-R109). Label new rows by these rules; if a case fits none,
 decide it with the user, then add it here. Related: classifier_training_pipeline.txt (data files,
 schema), improvements.txt 1.1/1.7/1.8 (evaluation and the relabels' effect).
@@ -32,6 +32,19 @@ points, or prizes can be exchanged or redeemed for cash.
     monetary value ("Sweeps Coins can be redeemed for cash prizes" -> indicator present; "Earn
     Sweeps Coins daily" -> not).
 
+BOILERPLATE KEYWORD CHECK (D14, D15; used by N2 and N3): licence/legality text (N2) and site-
+mechanics boilerplate (N3) are non_gambling by default. Check in this order; the first match wins:
+  1. Operator indicator present -> gambling_operator (as S2: real cash beats everything).
+  2. Social-casino wording -> social_casino: "social casino", "sweepstakes casino" / "sweeps
+     casino", "sweeps coins", "chips", "free-to-play casino"; "virtual coins" only when the same
+     segment also names a casino game (G8 list).
+  3. Gambling keywords -> gambling_operator: bet, bets, bettors, betting, wager, gambling, casino,
+     poker, slots, jackpot, lottery, sportsbook, bookmaker, odds.
+  4. Otherwise -> non_gambling, even when it carries a gambling brand.
+  Words that do NOT count: a keyword that is only part of a brand or domain (betcapri.com, Colossus
+  Bets, BabaCasino.com, csgo-casino.com), a negated one ("contains no real-money gambling"), and
+  responsible-gambling / help wording (N4, N11).
+
 
 2. RULES
 --------
@@ -47,7 +60,7 @@ G3  A gambling site's FAQ is gambling_operator only if its content is explicitly
     "How do I register an account?" -> non_gambling (N3) whatever site it came from. "How do I
     register an account on Lucky88" is operator only if Lucky88 is a gambling brand by G5 (the
     name alone does not show it: "...a betting account on Lucky88" does). Licence/legality
-    questions stay non (N2); money movement follows G4.
+    questions follow N2 (incl. the boilerplate keyword check); money movement follows G4.
 G4  Money movement (deposit, withdrawal, payout, cash-out) + a gambling brand name (G5 definition)
     → operator (D5, D12). Without one → non_gambling: "Withdrawal pending for more than 1 day but
     still not received?...". "Money deposited but not in my game account... provided by HitClub"
@@ -120,19 +133,22 @@ Non_gambling:
 N1  Standalone game/slot titles that can't be read as gambling on their own (D2, D7): "Big Bass Double
     Down Deluxe", "Rhythm of the Pitch", "Play 4 Pots Riches: Hold and Win", "More Pots, More Wins".
     Titles that name a gambling game stay gambling ("UK88 Sicbo Wealth", "Mega Fire Blaze Roulette").
-N2  Licence and legality text, with or without the site's name (D5): "PAGCOR & FIRST CAGAYAN -
-    INTERNATIONAL LICENSES", "CampoBet.com website is owned and operated by... licensed", "Is it
-    legal to bet on these brands?", "Is playing BabaCasino.com legal in the USA?".
+N2  Licence and legality text, with or without the site's name (D5), subject to the BOILERPLATE
+    KEYWORD CHECK (section 1; D15). Stays non_gambling: "PAGCOR & FIRST CAGAYAN - INTERNATIONAL
+    LICENSES", "CampoBet.com website is owned and operated by... licensed" ("Bet" only in the
+    brand), the bare question "Is playing BabaCasino.com legal in the USA?" ("Casino" only in the
+    domain). Becomes social_casino: "Is playing BabaCasino.com legal in the USA? Yes, BabaCasino.com
+    operates as a premier social casino with a unique sweeps coins casino model, adhering to US
+    laws..." (step 2). Becomes gambling_operator: "Is it legal to bet on these brands?" (step 3:
+    "bet"; was non_gambling before D15).
 N3  Site mechanics: cookies/consent, privacy, terms, copyright/age lines, login/password/OTP/
     registration UI, app-install steps, customer support, interface/security descriptions, error and
-    bot-check pages, bare league/match names and sports menus. Boilerplate stays non_gambling even
-    when it carries a gambling brand ("© 2026 Copyright: betcapri.com", "FOLLOW US. © ... ZO.WIN"),
-    but it is gambling_operator when the text mentions gambling keywords such as bet, bets, bettors,
-    betting, wager, gambling, casino, poker, slots, jackpot, lottery, sportsbook, bookmaker, odds (D14):
-    "To bring maximum convenience to bettors, we have developed the HAYWIN app...", "You have been
-    logged out of your sportsbook account". A keyword that is only part of a brand or domain
-    (betcapri.com, Colossus Bets, csgo-casino.com), a negated one ("contains no real-money
-    gambling"), and responsible-gambling / help wording (N4, N11) do not count.
+    bot-check pages, bare league/match names and sports menus — subject to the BOILERPLATE KEYWORD
+    CHECK (section 1; D14, D15). Stays non_gambling even with a gambling brand: "© 2026 Copyright:
+    betcapri.com", "FOLLOW US. © ... ZO.WIN". Gambling keyword -> gambling_operator: "To bring
+    maximum convenience to bettors, we have developed the HAYWIN app...", "You have been logged out
+    of your sportsbook account". Social-casino wording -> social_casino (D15): e.g. a support line
+    "Your sweeps coins balance updates after each game".
 N4  Responsible-gambling lines on gambling sites ("18+ Play responsibly...", "Gambling can be
     addictive. Play responsibly.", RG tools such as a session timer) — no sub_tag.
 N5  CS2/CS:GO skin sites: gambling only when the segment mentions real money — cash-out, deposits,
@@ -219,6 +235,13 @@ D14 (user, 2026-09-29) N3 keyword exception (boilerplate with gambling keywords 
     Casino's brand rows and the remaining unresolvable rows -> reference_ambiguous.jsonl; every
     remaining human-labeled row that contradicts the rules is relabeled by the rules and marked
     labeled_by "llm" (notes: "D14: human label ... overridden by the rules").
+D15 (user, 2026-10-10) The D14 keyword exception is generalized into the BOILERPLATE KEYWORD CHECK
+    (section 1) and applied to N2 (licence/legality) as well as N3, with a social-casino step before
+    the gambling-keyword step, so a social casino's legality FAQ describing itself as a "social
+    casino" / "sweeps coins casino" is social_casino, not non_gambling (N2 before D15) and not
+    gambling_operator ("casino" keyword). Social-casino wording: social casino, sweepstakes/sweeps
+    casino, sweeps coins, chips, free-to-play casino; "virtual coins" only with a casino game named
+    in the same segment. Rows labeled N2/N3 before D15 must be re-checked (relabel pending).
 OPEN (from the run24 live test, improvements.txt 1.8): does prize money from skill games / esports
     ("Make money online by playing games", "Largest Prize from a Single Tournament ... $338,000")
     meet the operator indicator? Literally yes; the user has not decided. Also: a film/search result

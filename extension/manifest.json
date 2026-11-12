@@ -1,13 +1,13 @@
 {
   "manifest_version": 3,
-  "name": "Digital Risk Awareness",
+  "name": "AwareNet",
   "version": "0.1.0",
   "description": "Detects gambling content, gambling ads and social casino games on-device. Non-English text is translated locally. Only the one-time model download uses the network.",
   "permissions": ["storage", "offscreen", "webNavigation"],
   "host_permissions": ["<all_urls>"],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Digital Risk Awareness — click to enable on-device translation"
+    "default_title": "AwareNet — click to enable on-device translation"
   },
   "background": {
     "service_worker": "background.js"

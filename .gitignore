@@ -1,6 +1,9 @@
 docs/product_story.txt
 docs/research_direction.txt
 docs/research.txt
+docs/research_proposal.txt
+
+i_utemex_2026*
 
 # training/: the collector source is committed; data, deps and artifacts are not.
 training/.venv/
@@ -12,3 +15,4 @@ training/threshold_eval/out/
 # interactive.js keeps its browser profile OUTSIDE the repo (~/.risk-ext-collector/); this line only
 # covers an old in-repo copy that its auto-migration has not yet moved.
 training/collector/.chrome-profile/
+docs/field_trip/

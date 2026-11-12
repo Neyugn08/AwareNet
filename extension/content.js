@@ -13,12 +13,16 @@ const MIN_SEGMENT_WORDS = 4;
 // Late-booting SPAs render a loading placeholder first, so the debounced rescan reclassifies
 // changed text — at most this many times per page/route, to bound live-ticker pages. (P91)
 const TEXT_RECLASSIFY_MAX_ATTEMPTS = 5;
+// AwareNet's own badge stack (and the explainer panel inside it). Never page content: on a sparse
+// page the leaf-text tier read the badge's own words ("✓ No gambling content detected (40%)") into
+// a segment, and the badge appearing changed the page text, which triggered a reclassify (R147).
+const OWN_UI_SELECTOR = '#__risk_ext_badge_container';
 // UI chrome excluded from TEXT extraction. Ad detection uses the narrower selector below.
-const EXCLUDED_ANCESTOR_SELECTOR = 'nav, header, footer, button, aside, [role="button"]';
+const EXCLUDED_ANCESTOR_SELECTOR = `nav, header, footer, button, aside, [role="button"], ${OWN_UI_SELECTOR}`;
 // Ad detection excludes only <nav> (real ad slots often sit in aside/header/footer/button
 // wrappers, P66) and anything under an overlay already hidden by hideOverlayElement()
 // (data-risk-ext-hidden), which would otherwise re-qualify on every scan (P76).
-const AD_EXCLUDED_ANCESTOR_SELECTOR = 'nav, [data-risk-ext-hidden]';
+const AD_EXCLUDED_ANCESTOR_SELECTOR = `nav, [data-risk-ext-hidden], ${OWN_UI_SELECTOR}`;
 
 function wordCount(text) {
   return text.split(/\s+/).filter(Boolean).length;
@@ -92,7 +96,9 @@ function extractSegments() {
   // add near-duplicates). (P109)
   if (parts.length === 0 && document.body) {
     // Last resort: split body text into sentence-sized chunks.
-    const bodyText = document.body.innerText || '';
+    let bodyText = document.body.innerText || '';
+    const ownUi = document.querySelector(OWN_UI_SELECTOR);
+    if (ownUi && ownUi.innerText) bodyText = bodyText.replace(ownUi.innerText, ' '); // R147
     bodyText.split(/(?<=[.!?])\s+/).forEach((s) => {
       const t = s.trim();
       if (t.length > 15 && isSubstantial(t) && !looksLikeCodeOrData(t)) parts.push(t);
@@ -286,6 +292,45 @@ const AD_BRAND_PATTERN = /\b[a-z]{2,10}(vip|win|bet|8{1,2}|9{1,2}|\d{2,3})\b/i;
 // for a wrapping anchor's hostname only; in flowing text it would false-positive ("reviews"
 // -> review+bet). (P68)
 const AD_BRAND_PATTERN_HOSTNAME_PREFIX = /\b[a-z]{2,10}(vip|win|bet|8{1,2}|9{1,2}|\d{2,3})/i;
+// Brand test for URLs (src, wrapping link), segment by segment (R147, corrected R148). Run over a
+// whole URL, the loose pattern above matched fragments of machine-generated text: base64 data: URIs
+// and random path IDs (blogger/googleusercontent "AVvXsEgN0lL…"), which then qualified with any
+// second signal (a doubleclick link, "Banner" in a file name). Now:
+//  - data: URIs carry no brand at all;
+//  - a URL segment (between / ? & = ; #) with 2+ lowercase->uppercase switches is an opaque
+//    machine ID and is skipped whole (readable names have at most one: "VSbet-khuyen-mai", "SunWin");
+//  - in the remaining segments a brand must be a whole token of <= 13 characters.
+// No per-token case rule: R147 rejected any token with a lowercase->uppercase switch, which missed
+// camel-case brands (SunWin, HitClub, BayVip) and barely helped on random IDs (simulated false
+// brand rate on 60-char base64url IDs: 0.77% old whole-URL regex, 0.69% R147, 0.000% R148; on
+// 12-char IDs R148 still matches ~0.7%, and a brand alone never qualifies).
+const AD_BRAND_TOKEN_PATTERN = /^[a-z]{2,10}(vip|win|bet|8{1,2}|9{1,2}|\d{2,3})$/i;
+const AD_URL_OPAQUE_SEGMENT_MIN_SWITCHES = 2;
+function isOpaqueUrlSegment(segment) {
+  return (segment.match(/[a-z][A-Z]/g) || []).length >= AD_URL_OPAQUE_SEGMENT_MIN_SWITCHES;
+}
+function urlHasBrandToken(url) {
+  if (!url || /^\s*data:/i.test(url)) return false;
+  return url
+    .split(/[\/?&=;#]/)
+    .filter((segment) => !isOpaqueUrlSegment(segment))
+    .some((segment) => segment.split(/[^A-Za-z0-9]+/).some((token) => token.length <= 13 && AD_BRAND_TOKEN_PATTERN.test(token)));
+}
+// A creative this small or hidden is a tracking pixel or an icon, never a gambling banner (R147:
+// a display:none 1x1 doubleclick Floodlight iframe and 18x18 "opens in a new window" icons were
+// removed as gambling ads). Uses attributes, inline style and an image's decoded size only, never
+// layout, so a lazy-loading ad with no size yet is still evaluated.
+const AD_MIN_CREATIVE_SIZE_PX = 32;
+function isTrackingPixelOrIcon(el) {
+  const style = el.getAttribute('style') || '';
+  if (/display\s*:\s*none|visibility\s*:\s*hidden/i.test(style)) return true;
+  const w = parseInt(el.getAttribute('width'), 10);
+  const h = parseInt(el.getAttribute('height'), 10);
+  if (w && h && w <= AD_MIN_CREATIVE_SIZE_PX && h <= AD_MIN_CREATIVE_SIZE_PX) return true;
+  if (el.tagName === 'IMG' && el.complete && el.naturalWidth > 0 &&
+      el.naturalWidth <= AD_MIN_CREATIVE_SIZE_PX && el.naturalHeight <= AD_MIN_CREATIVE_SIZE_PX) return true;
+  return false;
+}
 // Ad-creative path naming. Must accompany the brand pattern, which alone matches "web3",
 // "iphone15", "office365".
 const AD_PATH_PATTERN = /(\/ads\/|banner|popup|-cta-\d*\.|promo)/i;
@@ -523,6 +568,9 @@ function removeAdElements(elements) {
 // Shared with watchForLateAds()'s synchronous fast path so both apply the same qualification
 // logic. (P57)
 function evaluateAdCandidate(el) {
+  if ((el.tagName === 'IMG' || el.tagName === 'IFRAME') && isTrackingPixelOrIcon(el)) {
+    return { qualifies: false, genericMatch: false, signal: null }; // R147
+  }
   const alt = (el.getAttribute('alt') || '').trim();
   const title = (el.getAttribute('title') || '').trim();
   const src = el.getAttribute('src') || '';
@@ -534,7 +582,11 @@ function evaluateAdCandidate(el) {
   const anchorIdAndClass = wrappingAnchor
     ? `${wrappingAnchor.id || ''} ${wrappingAnchor.getAttribute('class') || ''}`
     : '';
-  const haystack = `${alt} ${title} ${src} ${idAndClass} ${anchorHref} ${anchorIdAndClass}`;
+  // data: URIs are dropped from the haystack: base64 is not words (R147).
+  const srcForText = /^\s*data:/i.test(src) ? '' : src;
+  const haystack = `${alt} ${title} ${srcForText} ${idAndClass} ${anchorHref} ${anchorIdAndClass}`;
+  // Brand: the loose \b pattern over human-written text (alt, title, id/class), token-wise over URLs.
+  const textForBrand = `${alt} ${title} ${idAndClass} ${anchorIdAndClass}`;
 
   // The haystack test needs a trailing \b; a brand glued to more hostname text
   // ("uk88chinhhang.com") needs the relaxed hostname check. (P68)
@@ -547,7 +599,8 @@ function evaluateAdCandidate(el) {
     }
   }
 
-  const brandMatch = AD_BRAND_PATTERN.test(haystack) || anchorHostnameBrandMatch;
+  const brandMatch =
+    AD_BRAND_PATTERN.test(textForBrand) || urlHasBrandToken(src) || urlHasBrandToken(anchorHref) || anchorHostnameBrandMatch;
   const pathMatch = AD_PATH_PATTERN.test(haystack);
   const genericMatch = GENERIC_AD_MARKERS.test(haystack);
   const dimensionMatch = brandMatch || pathMatch ? looksLikeAdBannerCreative(el) : false;
@@ -1181,7 +1234,7 @@ function eduCategoryFor(kind, flag) {
   return flag && flag.label === SOCIAL_CASINO_LABEL ? 'social' : 'operator';
 }
 
-function buildExplainerPanel({ kind, trigger, category, cardOffset, cardOrder, moreOpen, lang, onNextCard, onToggleMore, onClose }) {
+function buildExplainerPanel({ kind, trigger, category, cardOffset, cardOrder, moreOpen, triggerOpen, lang, onNextCard, onToggleMore, onToggleTrigger, onClose }) {
   const panel = document.createElement('div');
   panel.id = '__risk_ext_explainer';
   panel.setAttribute('role', 'region');
@@ -1210,18 +1263,44 @@ function buildExplainerPanel({ kind, trigger, category, cardOffset, cardOrder, m
 
   line(t('edu_heading', lang), { fontWeight: '700', fontSize: '15px' });
   if (trigger) {
+    // Collapsed by default (R143): the card is the lesson; the trigger is evidence, one click away
+    // for anyone who wants to check why (e.g. on a false alarm).
     const triggerKey = kind === 'ad' ? 'edu_trigger_ad' : kind === 'canvas_game' ? 'edu_trigger_canvas' : 'edu_trigger_text';
-    line(t(triggerKey, lang), { margin: '0 0 2px 0', color: '#4b5563' });
-    // Capped at ~3 lines with its own scroll bar (R133: a long quote pushed the card down).
-    const quote = line(trigger, {
-      background: '#f3f4f6',
-      borderLeft: '3px solid #9ca3af',
-      padding: '4px 6px',
-      fontStyle: 'italic',
-      maxHeight: '4.6em',
-      overflowY: 'auto'
+    // A pill with an icon and a down/up arrow, so it reads as a control, not a caption (R145: plain
+    // grey text looked like a label).
+    const toggle = makeButton(`🔍 ${t(triggerKey, lang)} ${triggerOpen ? '▴' : '▾'}`, {
+      display: 'inline-block',
+      color: '#1d4ed8',
+      background: '#eff6ff',
+      border: '1px solid #bfdbfe',
+      borderRadius: '999px',
+      padding: '3px 12px',
+      fontSize: '13px',
+      fontWeight: '600',
+      textAlign: 'left',
+      cursor: 'pointer'
     });
-    quote.className = '__risk_ext_explainer_trigger';
+    toggle.addEventListener('mouseenter', () => { toggle.style.background = '#dbeafe'; });
+    toggle.addEventListener('mouseleave', () => { toggle.style.background = '#eff6ff'; });
+    toggle.className = '__risk_ext_explainer_trigger_toggle';
+    toggle.setAttribute('aria-expanded', triggerOpen ? 'true' : 'false');
+    if (onToggleTrigger) toggle.addEventListener('click', onToggleTrigger);
+    const toggleRow = document.createElement('div'); // spacing lives here: buttons keep margin 0
+    toggleRow.style.margin = '0 0 6px 0';
+    toggleRow.appendChild(toggle);
+    panel.appendChild(toggleRow);
+    if (triggerOpen) {
+      // Capped at ~3 lines with its own scroll bar (R133: a long quote pushed the card down).
+      const quote = line(trigger, {
+        background: '#f3f4f6',
+        borderLeft: '3px solid #9ca3af',
+        padding: '4px 6px',
+        fontStyle: 'italic',
+        maxHeight: '4.6em',
+        overflowY: 'auto'
+      });
+      quote.className = '__risk_ext_explainer_trigger';
+    }
   }
   // (The "what this label means" line was removed in R133: it repeated the badge text.)
 
@@ -1285,7 +1364,8 @@ function buildExplainerPanel({ kind, trigger, category, cardOffset, cardOrder, m
         more.textContent = card.more[cardLang];
         Object.assign(more.style, { margin: '4px 0 0 0', color: '#374151' });
         const source = document.createElement('div');
-        source.textContent = t('edu_source', lang, { source: card.source });
+        const sourceText = typeof card.source === 'string' ? card.source : card.source[cardLang];
+        source.textContent = t('edu_source', lang, { source: sourceText });
         Object.assign(source.style, { fontSize: '12px', color: '#6b7280', marginTop: '4px' });
         cardBox.append(more, source);
       }
@@ -1330,7 +1410,7 @@ function capitalizeFirst(text) {
 // `explainer` (optional, top frame only; E1): { openKind, cardOffset, cardOrder, canvasSignals, onToggle(kind),
 // onNextCard(), onClose() } — caller-owned for the same reason. Without it (iframes, tests, or
 // edu-cards.js not loaded) no explainer CTA is shown.
-function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCount, lang, dismissedKinds, onDismissBadge, explainer) {
+function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCount, lang, dismissedKinds, onDismissBadge, explainer, uncheckedCount = 0) {
   const existingContainer = document.getElementById('__risk_ext_badge_container');
   if (existingContainer) existingContainer.remove();
 
@@ -1349,6 +1429,8 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
         cardOrder: explainer.cardOrder,
         moreOpen: !!explainer.moreOpen,
         onToggleMore: explainer.onToggleMore,
+        triggerOpen: !!explainer.triggerOpen,
+        onToggleTrigger: explainer.onToggleTrigger,
         lang,
         onNextCard: explainer.onNextCard,
         onClose: explainer.onClose
@@ -1424,10 +1506,14 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
     );
     // Segments that needed translation but could not get it are skipped (root cause O), so the
     // reading may be incomplete. Appended to _textEl.
+    // Only untranslatableCount (a model the popup can download) gets the "click the toolbar icon"
+    // instruction; other failures (unsupported language, failed translation) get a plain note (R144).
+    const countPhraseFor = (n) => (lang === 'vi' ? `${n} đoạn văn bản` : `${n} segment${n > 1 ? 's' : ''}`);
     if (untranslatableCount > 0) {
-      const countPhrase =
-        lang === 'vi' ? `${untranslatableCount} đoạn văn bản` : `${untranslatableCount} segment${untranslatableCount > 1 ? 's' : ''}`;
-      contentBadge._textEl.textContent += t('badge_untranslatable', lang, { countPhrase });
+      contentBadge._textEl.textContent += t('badge_untranslatable', lang, { countPhrase: countPhraseFor(untranslatableCount) });
+    }
+    if (uncheckedCount > 0) {
+      contentBadge._textEl.textContent += t('badge_unchecked', lang, { countPhrase: countPhraseFor(uncheckedCount) });
     }
     // Pooled caveat (P31, P70): shown only if the DISPLAYED segment was pooled.
     const displayIsPooled = isFlagged ? !!textFlag.pooled : topPooled;
@@ -1722,6 +1808,7 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
     const relayedCanvasGameSignals = new Map();
     let latestResults = [];
     let latestUntranslatableCount = 0;
+    let latestUncheckedCount = 0; // R144
     // Guards the 'flagged' check so a page/route considers counting at most once; reset on SPA
     // route change (P96). Whether it actually counts is decided by the background (P152).
     let exposureLoggedForThisPage = false;
@@ -1749,6 +1836,7 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
     let explainerOpenedAt = 0;
     // Card v2: is the shown card's "Xem thêm" open? Reset whenever the shown card changes.
     let explainerMoreOpen = false;
+    let explainerTriggerOpen = false; // R143: trigger quote collapsed by default
     removeAdElements(initialAds.elements); // P49 — see removeAdElements()'s own comment
 
     // Flagged visible time (P142, Initiative 2 PR-1): accrues only while the page/route's CONTENT is
@@ -1854,6 +1942,11 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
           cardOffset: explainerCardOffset,
           cardOrder: explainerCardOrder,
           moreOpen: explainerMoreOpen,
+          triggerOpen: explainerTriggerOpen,
+          onToggleTrigger: () => {
+            explainerTriggerOpen = !explainerTriggerOpen;
+            render();
+          },
           onToggleMore: () => {
             explainerMoreOpen = !explainerMoreOpen;
             const cardId = shownExplainerCardId();
@@ -1882,7 +1975,8 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
             closeExplainer();
             render();
           }
-        }
+        },
+        latestUncheckedCount
       );
     }
 
@@ -1927,6 +2021,7 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
       explainerOpenKind = kind;
       explainerCardOffset = 0;
       explainerMoreOpen = false;
+      explainerTriggerOpen = false;
       explainerCardOrder = null;
       explainerOpenedAt = Date.now();
       if (!eduEnabled) return;
@@ -1955,6 +2050,7 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
       explainerOpenKind = null;
       explainerCardOrder = null;
       explainerMoreOpen = false;
+      explainerTriggerOpen = false;
     }
 
     chrome.storage.local.get(UI_LANGUAGE_STORAGE_KEY, (result) => {
@@ -2123,6 +2219,7 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
       latestCanvasGameSignals = []; // P109: a new SPA route is a new page for this too
       latestResults = [];
       latestUntranslatableCount = 0;
+      latestUncheckedCount = 0;
       // New route = new page: exposure logging. (P96)
       exposureLoggedForThisPage = false;
       // Badges closed on the old route come back on the new one.
@@ -2131,6 +2228,7 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
       explainerCardOffset = 0;
       explainerCardOrder = null;
       explainerMoreOpen = false;
+      explainerTriggerOpen = false;
       // Fresh late-boot reclassify budget. (P91)
       textReclassifyAttemptsRemaining = TEXT_RECLASSIFY_MAX_ATTEMPTS;
       const fresh = extractAdSignals();
@@ -2183,6 +2281,7 @@ function renderBadges(best, adFlag, textFlag, canvasGameFlag, untranslatableCoun
             console.log('[risk-ext] per-segment results:', response.results);
             latestResults = response.results;
             latestUntranslatableCount = response.untranslatableCount || 0;
+            latestUncheckedCount = response.uncheckedCount || 0;
             render();
           }
         );

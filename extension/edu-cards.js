@@ -9,7 +9,8 @@
 //   efficacy  VISIBLE: one "you can do something" line, shown on its own line with an arrow
 //             (harm without efficacy breeds defensive avoidance; proposal section 5, [28][29])
 //   more      behind "Xem thêm": mechanism, experiment, numbers; ruin stories only here
-//   source    short citation shown under "more"; ref = full reference + every assumption
+//   source    short citation shown under "more" (a string, or {en, vi} when it has words to
+//             translate); ref = full reference + every assumption
 // Writing workflow (user, R131): write the ENGLISH card first, note its content, then COMPOSE the
 // Vietnamese from those notes — never translate sentence by sentence. No "slot" in Vietnamese
 // ("game cờ bạc", "game quay thưởng", "nổ hũ"). Address the reader as "bạn"; never "em"/"con".
@@ -34,7 +35,7 @@ const EDU_CARDS = [
     icon: '🃏',
     title: { en: 'Virtual coins, real risk', vi: 'Xu là ảo, rủi ro là thật' },
     text: {
-      en: "Social casino games, like Thập Thành, Tá lả or Tiến lên miền Nam on Facebook, are gambling games played with virtual coins you can't cash out. Yet 1 in 4 players moves on to real-money gambling within 6 months.",
+      en: "Social casino games, like Thap Thanh, Ta La or Tien Len Mien Nam on Facebook, are gambling games played with virtual coins you can't cash out. Yet 1 in 4 players moves on to real-money gambling within 6 months.",
       vi: 'Game casino xã hội cho phép bạn chơi cờ bạc bằng xu ảo và không thể rút thành tiền thật, giống như Thập Thành, Tá lả hay Tiến lên miền Nam trên Facebook. Vậy mà cứ 4 người chơi thì có 1 người chuyển sang cờ bạc thật chỉ sau 6 tháng.'
     },
     efficacy: { en: 'The clearest warning sign: starting to pay for coins.', vi: 'Dấu hiệu đáng lo nhất: bắt đầu bỏ tiền mua xu.' },
@@ -110,7 +111,7 @@ const EDU_CARDS = [
       en: "Decree 147/2024/ND-CP; ZingPlay closed its card games on 15/2/2025, leaving no licensed card game. Playing with virtual coins is not a crime for you; the company releasing the game is the one breaking the law.",
       vi: 'Theo Nghị định 147/2024/NĐ-CP. ZingPlay đã đóng game bài từ 15/2/2025, nên hiện không còn game bài nào được cấp phép. Chơi bằng xu ảo thì bạn không phạm luật; bên phát hành game mới là bên làm trái phép.'
     },
-    source: 'Nghị định 147/2024/NĐ-CP',
+    source: { en: 'Decree No. 147/2024/ND-CP', vi: 'Nghị định 147/2024/NĐ-CP' },
     // "trái phép" (illegal to RELEASE), aimed at the provider: playing a free card game is not a
     // crime, and saying so would be false and frighten the anxious reader (proposal section 5).
     ref: 'Decree 147/2024/ND-CP (effective 25/12/2024); Thanh Niên 14/11/2024 and CafeF 17/2/2025 on the ZingPlay closure'
@@ -129,7 +130,7 @@ const EDU_CARDS = [
       en: '5,900 billion / (7.7 million VND a month x 12). A gambling site will pay 0.9-3 million VND to win one new player, and a US operator earns that back from the player in about a month.',
       vi: 'Lấy 5.900 tỷ chia cho thu nhập bình quân 7,7 triệu đồng/tháng × 12 tháng. Nhà cái sẵn sàng chi 0,9-3 triệu đồng để có thêm một người chơi, và một nhà cái ở Mỹ chỉ cần khoảng một tháng để thu lại khoản đó.'
     },
-    source: 'DigiPlus 2024; Tổng cục Thống kê 2024; DraftKings 2024',
+    source: { en: 'DigiPlus 2024; General Statistics Office of Vietnam 2024; DraftKings 2024', vi: 'DigiPlus 2024; Tổng cục Thống kê 2024; DraftKings 2024' },
     // 13.383 bn PHP x ~440 VND/PHP = ~5,890 bn VND; / (7.7 M x 12 = 92.4 M VND) = ~63,700 years.
     // Revenue 75.2 bn PHP / 13.4 bn = 5.6x. CPA 35-120 USD and ARPMUP 106 USD at ~25,000 VND/USD.
     ref: 'DigiPlus 2024 results release (revenue PHP 75.2 bn); DigiPlus investor presentation March 2025 (advertising and promotion PHP 13.383 bn; not opened in the dev environment, R124); ~440 VND/PHP (2024); Vietnam Statistics Office: 2024 average worker income 7.7 M VND/month; scaleo.io (cost per depositing player 35-120 USD, industry estimate); DraftKings 2024 10-K (ARPMUP 106 USD); ~25,000 VND/USD'
@@ -145,7 +146,7 @@ const EDU_CARDS = [
     },
     efficacy: { en: "Money you've lost is gone. Not chasing it is how you beat this trick.", vi: 'Tiền thua rồi là mất rồi. Không cố gỡ chính là cách thắng chiêu này.' },
     more: {
-      en: 'Researchers see chasing as the clearest sign that gambling for fun has turned harmful. In 2024 a young man in Quảng Ninh sent 5.03 billion VND to a poker app in 4 days, lost it all, and was charged with gambling.',
+      en: 'Researchers see chasing as the clearest sign that gambling for fun has turned harmful. In 2024 a young man in Quang Ninh sent 5.03 billion VND to a poker app in 4 days, lost it all, and was charged with gambling.',
       vi: 'Giới nghiên cứu coi việc cố gỡ là dấu hiệu rõ nhất cho thấy chơi cho vui đã thành cờ bạc gây hại. Năm 2024, một thanh niên ở Quảng Ninh chuyển 5,03 tỷ đồng vào một app poker chỉ trong 4 ngày, thua sạch và bị khởi tố tội đánh bạc.'
     },
     source: 'Tversky & Kahneman, 1992; Zhang & Clark, 2020; CafeF, 2026',
@@ -182,7 +183,7 @@ const EDU_CARDS = [
       en: "With a 30x requirement you bet 30 million; even at roulette you'd lose about 810,000 VND on average. The UK competition regulator found such terms made people play longer than they wanted before they could get their own money out.",
       vi: 'Với điều kiện cược 30 lần, bạn cần cược đủ 30 triệu, và kể cả chơi roulette thì trung bình cũng mất khoảng 810.000 đồng. Cơ quan cạnh tranh của Anh từng kết luận nhiều điều khoản kiểu này khiến người chơi phải chơi lâu hơn ý muốn mới rút được tiền của chính mình.'
     },
-    source: 'UK CMA, 2018; ví dụ tính toán',
+    source: { en: 'UK CMA, 2018; worked example', vi: 'UK CMA, 2018; ví dụ tính toán' },
     // 30x is a worked example, not one site's terms. 30,000,000 x 1/37 = ~810,800 VND.
     ref: 'UK Competition and Markets Authority, online gambling investigation (2017-2018); "1 million for new accounts" and 30x are worked examples; roulette edge 1/37'
   },
@@ -200,7 +201,7 @@ const EDU_CARDS = [
       en: "From the police investigation's conclusions. The Rikvip name still shows up on new gambling sites today.",
       vi: 'Theo kết luận điều tra của cơ quan công an. Đến nay cái tên Rikvip vẫn xuất hiện trên các trang cờ bạc mới.'
     },
-    source: 'Kết luận điều tra vụ án Rikvip',
+    source: { en: 'Investigation conclusion, Rikvip case', vi: 'Kết luận điều tra vụ án Rikvip' },
     ref: 'RikVip / Tip.Club case (18/4/2015-29/8/2017): 42,956,718 accounts, revenue > 9,853 bn VND, individuals profited > 4,713 bn VND (investigation conclusions, suckhoedoisong.vn); "still shows up": this project\'s hijack data (rikvip.forex, training/data)'
   },
   {
@@ -251,7 +252,7 @@ const EDU_CARDS = [
       en: 'At roulette, of every 1,000,000 VND bet, the house keeps about 27,000 VND on average.',
       vi: 'Với roulette, cứ 1 triệu đồng được cược thì trung bình nhà cái giữ lại khoảng 27.000 đồng.'
     },
-    source: 'Roulette: 1/37 = 2,7%',
+    source: { en: 'Roulette: 1/37 = 2.7%', vi: 'Roulette: 1/37 = 2,7%' },
     ref: 'European roulette: 1 zero in 37 pockets = 2.7% house edge (law of large numbers); jackpot boasts in gambling ads: observation, no number'
   },
   {

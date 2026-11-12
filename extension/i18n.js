@@ -25,9 +25,14 @@ const STRINGS = {
     badge_ad_flagged: 'gambling-related ad detected — this page itself may not be a gambling site — {score}%',
     badge_canvas_game_flagged: 'social casino game detected — {score}%',
     badge_content_flagged: '{label} — {score}%',
-    badge_borderline: 'borderline — top: {score}% ({label}, low confidence)',
-    badge_clean: 'no risk detected — top: {score}%',
+    badge_borderline: 'borderline — {score}% ({label}, low confidence)',
+    // "No gambling content", not "no risk": AwareNet only looks for gambling; no warning must not
+    // read as "this site is safe" (R146).
+    badge_clean: 'no gambling content detected — {score}%',
     badge_untranslatable: ' ({countPhrase} need on-device translation to check — click the toolbar icon to enable)',
+    // Translation failed for a reason the user cannot fix from the popup (language not supported,
+    // degenerate output, runtime error), so no instruction (R144).
+    badge_unchecked: ' ({countPhrase} could not be checked)',
     badge_pooled: ' (this reading combined multiple short page fragments)',
     badge_dismiss: "Not gambling content? Don't check this site again",
     // Explainer (E1/E2, docs/edu_intervention_proposal.txt). Badge CTA = a question per kind
@@ -35,9 +40,10 @@ const STRINGS = {
     badge_why: 'How might this page be manipulating you?',
     badge_why_ad: 'What trick is this ad using?',
     edu_heading: 'Why am I seeing this?',
-    edu_trigger_text: 'What triggered the warning:',
-    edu_trigger_ad: 'The ad that was removed:',
-    edu_trigger_canvas: 'Signs of a casino-style game:',
+    // Toggle labels: the trigger is collapsed until asked for (R143).
+    edu_trigger_text: 'See what triggered the warning',
+    edu_trigger_ad: 'See the ad that was removed',
+    edu_trigger_canvas: 'See the signs of a casino-style game',
     edu_canvas_frame: 'a large game canvas',
     // Card v2 series tags (R132): "{n}" = the card's fixed number in its series.
     edu_series_social: 'Social casino games #{n}',
@@ -48,8 +54,8 @@ const STRINGS = {
     edu_next_tip: 'Show another',
     edu_close: 'Close',
     edu_source: 'Source: {source}',
-    toolbar_title_default: 'Digital Risk Awareness',
-    toolbar_title_pending: 'Digital Risk Awareness — click to enable on-device translation (needed to classify some pages)',
+    toolbar_title_default: 'AwareNet',
+    toolbar_title_pending: 'AwareNet — click to enable on-device translation (needed to classify some pages)',
 
     popup_h1: 'On-device translation',
     popup_intro:
@@ -80,7 +86,7 @@ const STRINGS = {
     popup_panel_dismiss: 'Hide this — the detected languages may be wrong',
 
     welcome_done_heading: "You're all set!",
-    welcome_done_body: 'Digital Risk Awareness is ready to go. This tab will close automatically.'
+    welcome_done_body: 'AwareNet is ready to go. This tab will close automatically.'
   },
   vi: {
     label_gambling_operator: 'trang của nhà cái cờ bạc, hoặc có nội dung quảng cáo cho nhà cái',
@@ -89,18 +95,19 @@ const STRINGS = {
     badge_ad_flagged: 'phát hiện quảng cáo liên quan đến cờ bạc ({score}%), nhưng bản thân trang này có thể không phải trang cờ bạc',
     badge_canvas_game_flagged: 'phát hiện game casino xã hội ({score}%)',
     badge_content_flagged: '{label} ({score}%)',
-    badge_borderline: 'chưa đủ chắc chắn, mức cao nhất là {score}% ({label}, độ tin cậy thấp)',
-    badge_clean: 'không phát hiện rủi ro, mức cao nhất là {score}%',
+    badge_borderline: 'chưa đủ chắc chắn ({score}%, {label}, độ tin cậy thấp)',
+    badge_clean: 'không phát hiện nội dung cờ bạc ({score}%)',
     badge_untranslatable: ' ({countPhrase} chưa thể kiểm tra vì cần bật tính năng dịch trên thiết bị. Nhấp vào biểu tượng trên thanh công cụ để bật)',
+    badge_unchecked: ' ({countPhrase} chưa kiểm tra được)',
     badge_pooled: ' (kết quả được tổng hợp từ nhiều đoạn văn bản ngắn trên trang)',
     badge_dismiss: 'Không phải nội dung cờ bạc? Đừng kiểm tra trang này nữa',
     // Wording history: R127 (natural Vietnamese), R131 (question CTA), R133 (series name, trigger label).
     badge_why: 'Trang này có thể đang thao túng bạn thế nào?',
     badge_why_ad: 'Quảng cáo này đang dùng chiêu gì?',
     edu_heading: 'Vì sao có cảnh báo này?',
-    edu_trigger_text: 'Nội dung kích hoạt cảnh báo:',
-    edu_trigger_ad: 'Quảng cáo vừa được tiện ích gỡ đi:',
-    edu_trigger_canvas: 'Dấu hiệu cho thấy đây là game kiểu casino:',
+    edu_trigger_text: 'Xem nội dung kích hoạt cảnh báo',
+    edu_trigger_ad: 'Xem quảng cáo vừa được tiện ích gỡ đi',
+    edu_trigger_canvas: 'Xem dấu hiệu cho thấy đây là game kiểu casino',
     edu_canvas_frame: 'một khung game lớn',
     edu_series_social: 'Game casino xã hội #{n}',
     edu_series_operator: 'Thủ đoạn của nhà cái #{n}',
@@ -110,8 +117,8 @@ const STRINGS = {
     edu_next_tip: 'Xem thẻ khác',
     edu_close: 'Đóng',
     edu_source: 'Nguồn: {source}',
-    toolbar_title_default: 'Digital Risk Awareness',
-    toolbar_title_pending: 'Digital Risk Awareness: nhấp để bật tính năng dịch trên thiết bị (cần thiết để kiểm tra một số trang)',
+    toolbar_title_default: 'AwareNet',
+    toolbar_title_pending: 'AwareNet: nhấp để bật tính năng dịch trên thiết bị (cần thiết để kiểm tra một số trang)',
 
     popup_h1: 'Dịch trên thiết bị',
     popup_intro:
@@ -142,7 +149,7 @@ const STRINGS = {
     popup_panel_dismiss: 'Ẩn mục này vì ngôn ngữ được nhận diện có thể không chính xác',
 
     welcome_done_heading: 'Mọi thứ đã sẵn sàng!',
-    welcome_done_body: 'Digital Risk Awareness đã sẵn sàng. Tab này sẽ tự động đóng.'
+    welcome_done_body: 'AwareNet đã sẵn sàng. Tab này sẽ tự động đóng.'
   }
 };
 
