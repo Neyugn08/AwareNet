@@ -40,11 +40,11 @@ const EDU_CARDS = [
     },
     efficacy: { en: 'The clearest warning sign: starting to pay for coins.', vi: 'Dấu hiệu đáng lo nhất: bắt đầu bỏ tiền mua xu.' },
     more: {
-      en: 'Following 409 people who had never gambled online, a study found that within just 6 months 26% had fallen into real gambling, and paying for coins in social casino games was the clearest early sign. Teens who play at 16-17 are 40% more likely to gamble with money at 18-19. If coins can be swapped for cash or phone cards, it is already gambling.',
-      vi: 'Theo dõi 409 người chưa từng chơi cờ bạc online, một nghiên cứu phát hiện: chỉ sau 6 tháng, 26% đã sập bẫy cờ bạc thật, và việc nạp tiền mua xu trong game casino xã hội chính là dấu hiệu báo trước rõ nhất. Ở tuổi teen, ai chơi lúc 16-17 tuổi thì đến 18-19 tuổi có nguy cơ cờ bạc bằng tiền cao hơn 40%. Còn nếu xu đổi được ra tiền hay thẻ cào thì đó đã là cờ bạc rồi.'
+      en: 'Following 409 people who had never gambled online, a study found that within just 6 months 26% had fallen into real gambling, and paying for coins in social casino games was the clearest early sign. Teens who play at 16-17 are 40 percentage points more likely to gamble with money at 18-19. If coins can be swapped for cash or phone cards, it is already gambling.',
+      vi: 'Theo dõi 409 người chưa từng chơi cờ bạc online, một nghiên cứu phát hiện: chỉ sau 6 tháng, 26% đã sập bẫy cờ bạc thật, và việc nạp tiền mua xu trong game casino xã hội chính là dấu hiệu báo trước rõ nhất. Ở tuổi teen, ai chơi lúc 16-17 tuổi thì đến 18-19 tuổi có nguy cơ cờ bạc bằng tiền cao hơn 40 điểm phần trăm. Còn nếu xu đổi được ra tiền hay thẻ cào thì đó đã là cờ bạc rồi.'
     },
     source: 'Kim et al., 2015; LSAC review, 2026',
-    ref: 'Kim, Wohl, Salmon, Gupta & Derevensky, J Gambling Studies 2015: 409 adult social casino gamers, 26% migrated to online gambling in 6 months, micro-transactions the only predictor; "Simulated gambling games: an integrative review" (Longitudinal Study of Australian Children: 16-17 -> 40% more likely at 18-19); examples Thập Thành, Tá lả, Tiến lên miền Nam on Facebook: user observation (R134), no number'
+    ref: 'Kim, Wohl, Salmon, Gupta & Derevensky, J Gambling Studies 2015: 409 adult social casino gamers, 26% migrated to online gambling in 6 months, micro-transactions the only predictor; "Simulated gambling games: an integrative review" (Longitudinal Study of Australian Children: 16-17 -> 40 percentage points more likely at 18-19); examples Thập Thành, Tá lả, Tiến lên miền Nam on Facebook: user observation (R134), no number'
   },
   {
     id: 'random_rewards_social',

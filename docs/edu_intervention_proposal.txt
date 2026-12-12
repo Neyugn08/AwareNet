@@ -38,7 +38,7 @@ history before trendScore counts, or raise the baseline floor.
 - School programs: modest effects; skills (fallacies, probability) beat information [14][15][16].
   -> Cards name specific tricks and cognitive errors.
 - Inoculation: showing the manipulation technique builds resistance [18].
-- Social casino -> money gambling: LSAC teens 40% more likely [19]; 28.8% of German teens within a
+- Social casino -> money gambling: LSAC teens 40 percentage points more likely [19]; 28.8% of German teens within a
   year [20]; spending money in-game is the strongest predictor [21][33].
 - Ad exposure is associated with pro-gambling attitudes (weak causal evidence) [22]. -> Ads are an
   insight, never a score input (R117).
