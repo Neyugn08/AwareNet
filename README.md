@@ -94,3 +94,14 @@ model checkpoints — which is exactly why it's not inside `extension/`).
   labels real-money casinos "social casino".
 - Redirect protection is gambling-specific and shows a brief flash before reverting.
 - See `docs/improvements.txt` section 5 for the full list.
+
+## License
+
+Copyright (C) 2026 Neyugn08.
+
+AwareNet is free software: you can redistribute it and/or modify it under the terms of the
+GNU General Public License as published by the Free Software Foundation, version 3 or (at your
+option) any later version. It is distributed WITHOUT ANY WARRANTY; see [LICENSE](LICENSE).
+
+Versions released before the switch to GPL-3.0 (January 2027) were published under the MIT License.
+Third-party components keep their own licenses: see [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).

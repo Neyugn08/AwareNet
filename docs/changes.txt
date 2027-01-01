@@ -310,6 +310,11 @@ R149 (12-03) Social casino card "more" text (user-approved): the LSAC figure is 
     hơn 40 điểm phần trăm"; EN "40% more likely" -> "40 percentage points more likely"; ref and
     edu_intervention_proposal.txt line 41 to match. Synced to the study site (tools/sync-cards.js).
     Source is still secondary (AIFS report); read the full paper before citing.
+R150 (01-01) License MIT -> GPL-3.0 before making the repo public (author; keeps dual-licensing
+    open, stops closed clones). LICENSE + extension/LICENSE (shipped in the store package),
+    THIRD_PARTY_NOTICES.txt (+ copy in extension/): ONNX Runtime 1.24.3 (MIT), Transformers.js
+    4.2.0 (Apache-2.0), DistilBERT base model (Apache-2.0). README License section. Two committed
+    .pyc files untracked; .gitignore now ignores __pycache__/ and *.pyc everywhere.
 
 NOT IMPLEMENTED (see improvements.txt sections 2-3 and new_feature_plan.txt)
 P9, P11, P14b/c, P20-P23 speed, P26, P99, P139, P151; risk-scoring tiers 1-3 (PR-3..PR-5) = education

@@ -8,7 +8,8 @@ training/.venv/
 training/checkpoints/
 training/collector/node_modules/
 training/data/
-training/__pycache__/
+__pycache__/
+*.pyc
 training/threshold_eval/out/
 # interactive.js keeps its browser profile OUTSIDE the repo (~/.risk-ext-collector/); this line only
 # covers an old in-repo copy that its auto-migration has not yet moved.
